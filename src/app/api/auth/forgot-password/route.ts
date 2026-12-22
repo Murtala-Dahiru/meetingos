@@ -1,49 +1,37 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import { createServerSupabase } from "@/lib/server/supabase";
 import { writeAudit } from "@/lib/server/audit";
-import { getSessionUser } from "@/lib/server/session";
-
-/**
- * Password reset requires sending an email — and email delivery (SMTP or a
- * transactional provider) is not configured in this environment. The endpoint
- * validates the request, records it, and returns an honest
- * `email-delivery-unavailable` result. Never a fake "check your inbox".
- */
+import { appOrigin, fail, limited } from "@/lib/server/auth-http";
 
 const bodySchema = z.object({ email: z.string().trim().toLowerCase().email() });
 
-const DELIVERY_UNAVAILABLE =
-  "Password reset links are sent by email, and email delivery isn't configured in this environment yet. This flow goes live with the email provider — nothing was sent.";
-
+/**
+ * Sends a Supabase password-recovery email. The response never reveals whether
+ * the address has an account.
+ */
 export async function POST(request: Request) {
-  const limit = rateLimit(`forgot-password:${clientIp(request)}`, 5, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json(
-      { ok: false, code: "rate-limited", message: "Too many attempts. Wait a minute and try again." },
-      { status: 429 },
-    );
-  }
+  const blocked = limited(request, "forgot-password", 5);
+  if (blocked) return blocked;
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    return NextResponse.json(
-      { ok: false, code: "invalid-credentials", message: "Enter a valid email address." },
-      { status: 400 },
-    );
+    return fail("invalid-credentials", "Enter a valid email address.", 400);
   }
 
-  const user = await getSessionUser();
-  await writeAudit({
-    userId: user?.id ?? null,
-    action: "auth.reset-requested",
-    outcome: "error",
-    metadata: { reason: "email-delivery-unavailable" },
+  const supabase = await createServerSupabase();
+  const { error } = await supabase.auth.resetPasswordForEmail(parsed.data.email, {
+    redirectTo: `${appOrigin(request)}/auth/callback?next=/reset-password`,
   });
 
-  return NextResponse.json({
-    ok: false,
-    code: "email-delivery-unavailable",
-    message: DELIVERY_UNAVAILABLE,
-  });
+  if (error) {
+    await writeAudit({ action: "auth.reset-requested", outcome: "error", metadata: { code: error.code ?? error.status } });
+    if (error.status === 429) {
+      return fail("rate-limited", "We've sent too many emails recently. Wait a few minutes and try again.", 429);
+    }
+    return fail("network", "We couldn't send the reset email right now. Try again in a moment.", 502);
+  }
+
+  await writeAudit({ action: "auth.reset-requested" });
+  return NextResponse.json({ ok: true });
 }

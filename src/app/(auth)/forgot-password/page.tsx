@@ -9,7 +9,12 @@ export const metadata: Metadata = {
   description: "Reset your MeetingOS password.",
 };
 
-export default function ForgotPasswordPage() {
+export default async function ForgotPasswordPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ expired?: string }>;
+}) {
+  const { expired } = await searchParams;
   return (
     <AuthShell
       title="Reset your password"
@@ -26,7 +31,7 @@ export default function ForgotPasswordPage() {
         </p>
       }
     >
-      <ForgotPasswordForm />
+      <ForgotPasswordForm expired={expired === "1"} />
     </AuthShell>
   );
 }

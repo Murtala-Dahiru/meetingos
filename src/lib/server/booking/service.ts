@@ -275,6 +275,10 @@ export async function bookSlot(
   const tokenHash = hashSessionToken(manageToken);
 
   const result = await prisma.$transaction(async (tx) => {
+    // Serialize bookings per organizer for the length of this transaction.
+    // Postgres runs READ COMMITTED, so two concurrent check-then-insert
+    // transactions could both pass revalidation and double-book the slot.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'booking:' + organizerId}))`;
     const now = new Date();
 
     // Duplicate guard: same guest, same start, confirmed or recent.
@@ -527,6 +531,10 @@ export async function rescheduleBooking(
   );
 
   const result = await prisma.$transaction(async (tx) => {
+    // Serialize bookings per organizer for the length of this transaction.
+    // Postgres runs READ COMMITTED, so two concurrent check-then-insert
+    // transactions could both pass revalidation and double-book the slot.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'booking:' + booking.organizerUserId}))`;
     const now = new Date();
     const busy = await loadBusyIntervals(tx, booking.organizerUserId, slotStart, slotEnd, [booking.eventId]);
     const confirmedBookings = await tx.booking.findMany({

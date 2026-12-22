@@ -6,7 +6,6 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/server/db";
-import { hashPassword } from "@/lib/server/crypto";
 import {
   createEvent,
   updateEvent,
@@ -36,7 +35,6 @@ beforeAll(async () => {
     data: {
       email: `cal-a-${Date.now()}@test.local`,
       name: "Calendar A",
-      passwordHash: hashPassword("test-pass-1"),
       memberships: { create: { organizationId: org.id, role: "owner" } },
     },
   });
@@ -44,7 +42,6 @@ beforeAll(async () => {
     data: {
       email: `cal-b-${Date.now()}@test.local`,
       name: "Calendar B",
-      passwordHash: hashPassword("test-pass-1"),
       memberships: { create: { organizationId: org.id, role: "member" } },
     },
   });

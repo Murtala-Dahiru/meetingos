@@ -1,10 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/server/db";
-import { hashPassword } from "@/lib/server/crypto";
-import { createSession } from "@/lib/server/session";
+import { createServerSupabase } from "@/lib/server/supabase";
 import { writeAudit } from "@/lib/server/audit";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import { appOrigin, fail, limited } from "@/lib/server/auth-http";
 
 const bodySchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -18,57 +16,48 @@ const bodySchema = z.object({
     }),
 });
 
+/**
+ * Registration through Supabase Auth. Email confirmation is required: no
+ * session is issued until the user opens the link in the confirmation email
+ * (/auth/callback). The response is identical whether or not the address is
+ * already registered, so the endpoint can't be used to enumerate accounts.
+ */
 export async function POST(request: Request) {
-  const limit = rateLimit(`sign-up:${clientIp(request)}`, 10, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json(
-      { ok: false, code: "rate-limited", message: "Too many attempts. Wait a minute and try again." },
-      { status: 429 },
-    );
-  }
+  const blocked = limited(request, "sign-up", 10);
+  if (blocked) return blocked;
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    return NextResponse.json(
-      { ok: false, code: "invalid-credentials", message: parsed.error.issues[0]?.message ?? "Check the form and try again." },
-      { status: 400 },
-    );
+    return fail("invalid-credentials", parsed.error.issues[0]?.message ?? "Check the form and try again.", 400);
   }
 
   const { name, email, password } = parsed.data;
-  const existing = await prisma.user.findUnique({ where: { email } });
-  if (existing) {
-    return NextResponse.json(
-      {
-        ok: false,
-        code: "email-exists",
-        message: "An account with this email already exists. Try signing in instead.",
-      },
-      { status: 409 },
-    );
-  }
-
-  // Every account owns a personal organization from day one. Organization
-  // membership never grants mailbox access — connected mailboxes are owned by
-  // the user who connected them (enforced in every inbox query).
-  const user = await prisma.user.create({
-    data: {
-      email,
-      name,
-      passwordHash: hashPassword(password),
-      memberships: {
-        create: {
-          role: "owner",
-          organization: { create: { name: "Personal Workspace" } },
-        },
-      },
+  const supabase = await createServerSupabase();
+  const { data, error } = await supabase.auth.signUp({
+    email,
+    password,
+    options: {
+      data: { name },
+      emailRedirectTo: `${appOrigin(request)}/auth/callback?next=/onboarding`,
     },
   });
 
-  // Email verification requires a delivery provider that isn't configured in
-  // this environment; the account is usable immediately and the verify-email
-  // screen explains the limitation honestly.
-  await createSession(user.id, true);
-  await writeAudit({ userId: user.id, action: "auth.sign-up" });
-  return NextResponse.json({ ok: true });
+  if (error) {
+    await writeAudit({ action: "auth.sign-up", outcome: "error", metadata: { code: error.code ?? error.status } });
+    if (error.code === "over_email_send_rate_limit" || error.status === 429) {
+      return fail("rate-limited", "We've sent too many emails recently. Wait a few minutes and try again.", 429);
+    }
+    if (error.code === "weak_password") {
+      return fail("invalid-credentials", "Choose a stronger password — that one is too easy to guess.", 400);
+    }
+    if (error.code === "user_already_exists" || error.code === "email_exists") {
+      return fail("email-exists", "An account with this email already exists. Try signing in instead.", 409);
+    }
+    return fail("network", "We couldn't create your account right now. Try again in a moment.", 502);
+  }
+
+  // If email confirmation were ever disabled, Supabase returns a session here.
+  const confirmed = Boolean(data.session);
+  await writeAudit({ userId: confirmed ? data.user?.id : null, action: "auth.sign-up", metadata: { confirmationRequired: !confirmed } });
+  return NextResponse.json({ ok: true, data: { confirmationRequired: !confirmed } });
 }

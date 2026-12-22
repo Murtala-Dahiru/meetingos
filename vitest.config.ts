@@ -5,12 +5,15 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/unit/**/*.test.ts"],
+    globalSetup: ["tests/unit/global-setup.ts"],
     setupFiles: ["tests/unit/setup.ts"],
-    testTimeout: 30_000,
+    testTimeout: 60_000,
+    hookTimeout: 120_000,
   },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
+      "server-only": path.resolve(__dirname, "tests/unit/server-only-stub.ts"),
     },
   },
 });

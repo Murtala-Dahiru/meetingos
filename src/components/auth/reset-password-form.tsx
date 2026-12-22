@@ -8,6 +8,7 @@ import { PasswordInput } from "@/components/auth/password-input";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { EmptyState } from "@/components/ui/empty-state";
+import { useRouter } from "next/navigation";
 import { authGateway } from "@/lib/auth";
 import { routes } from "@/lib/routes";
 import {
@@ -15,21 +16,22 @@ import {
   validatePasswordMatch,
 } from "@/lib/validation";
 
-export function ResetPasswordForm({ token }: { token?: string }) {
+export function ResetPasswordForm({ ready }: { ready: boolean }) {
+  const router = useRouter();
   const [password, setPassword] = React.useState("");
   const [confirm, setConfirm] = React.useState("");
   const [errors, setErrors] = React.useState<{ password?: string; confirm?: string }>({});
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
 
-  // No token in the link — nothing to reset against.
-  if (!token) {
+  // No recovery session — the link was missing, expired or already used.
+  if (!ready) {
     return (
       <div>
         <EmptyState
           icon={Link2Off}
-          title="This reset link is incomplete"
-          description="Password reset links carry a one-time token. Open the link from your email, or request a fresh one."
+          title="This reset link is not valid"
+          description="Reset links work once and expire after a short time. Request a fresh link to continue."
           actions={
             <Link
               href={routes.forgotPassword}
@@ -43,9 +45,6 @@ export function ResetPasswordForm({ token }: { token?: string }) {
     );
   }
 
-  // Narrow once so the submit closure keeps the non-optional type.
-  const resetToken: string = token;
-
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const nextErrors = {
@@ -56,9 +55,14 @@ export function ResetPasswordForm({ token }: { token?: string }) {
     if (nextErrors.password || nextErrors.confirm) return;
 
     setSubmitting(true);
-    const result = await authGateway.resetPassword({ token: resetToken, password });
+    const result = await authGateway.resetPassword({ password });
+    if (result.ok) {
+      router.replace(routes.app.home);
+      router.refresh();
+      return;
+    }
     setSubmitting(false);
-    if (!result.ok) setFailure(result.message);
+    setFailure(result.message);
   }
 
   return (

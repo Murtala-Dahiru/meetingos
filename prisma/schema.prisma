@@ -7,16 +7,20 @@
 // - Provider-specific identifiers are kept alongside stable internal ids
 //   (`external*Id` columns, unique per connected account) so re-syncs are
 //   idempotent upserts, never duplicate rows.
-// - SQLite has no enums: status/kind columns are strings validated by the
-//   TypeScript unions in src/lib/inbox/model.ts.
+// - Status/kind columns are strings validated by the TypeScript unions in
+//   src/lib/inbox/model.ts (kept from the SQLite era; enums are a later step).
+// - Identity: User.id equals the Supabase auth.users id (uuid). Passwords and
+//   sessions live in Supabase Auth only; this schema stores neither.
 
 generator client {
   provider = "prisma-client-js"
 }
 
 datasource db {
-  provider = "sqlite"
-  url      = env("DATABASE_URL")
+  provider  = "postgresql"
+  // Runtime: Supabase transaction pooler. Migrations: session pooler / direct.
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
 }
 
 /**
@@ -25,15 +29,14 @@ datasource db {
 
 model User {
   meetingParticipants MeetingParticipant[]
-  id                  String               @id @default(cuid())
+  // Equals auth.users.id (Supabase Auth). Provisioned on first verified session.
+  id                  String               @id @default(uuid())
   email               String               @unique
   name                String
-  passwordHash        String
   emailVerifiedAt     DateTime?
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
 
-  sessions               Session[]
   memberships            Membership[]
   connectedAccounts      ConnectedAccount[]
   conversations          Conversation[]
@@ -232,17 +235,6 @@ model AiPreference {
   updatedAt       DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-}
-
-model Session {
-  // The cookie stores a random token; only its SHA-256 hash is persisted.
-  id        String   @id
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  expiresAt DateTime
-  createdAt DateTime @default(now())
-
-  @@index([userId])
 }
 
 model Organization {

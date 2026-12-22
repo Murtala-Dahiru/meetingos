@@ -58,12 +58,12 @@ export async function listDirectory(userId: string, filters: DirectoryFilters): 
       ...(term
         ? {
             OR: [
-              { name: { contains: term } },
-              { emailAddress: { contains: term } },
-              { organization: { contains: term } },
-              { title: { contains: term } },
-              { identities: { some: { value: { contains: term } } } },
-              { tagAssignments: { some: { tag: { labelKey: { contains: term } } } } },
+              { name: { contains: term, mode: "insensitive" } },
+              { emailAddress: { contains: term, mode: "insensitive" } },
+              { organization: { contains: term, mode: "insensitive" } },
+              { title: { contains: term, mode: "insensitive" } },
+              { identities: { some: { value: { contains: term, mode: "insensitive" } } } },
+              { tagAssignments: { some: { tag: { labelKey: { contains: term, mode: "insensitive" } } } } },
             ],
           }
         : {}),

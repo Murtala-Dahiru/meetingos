@@ -1,7 +1,6 @@
 import { promises as fs } from "node:fs";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { prisma } from "@/lib/server/db";
-import { hashPassword } from "@/lib/server/crypto";
 import { connectDevAccount } from "@/lib/server/inbox/accounts";
 import { runSync } from "@/lib/server/inbox/sync";
 import { getConversationDetail, getInboxData } from "@/lib/server/inbox/queries";
@@ -22,11 +21,11 @@ const createdRemoteStores: string[] = [];
 
 beforeAll(async () => {
   userA = await prisma.user.create({
-    data: { email: `a-${Date.now()}@test.local`, name: "User A", passwordHash: hashPassword("test-pass-1") },
+    data: { email: `a-${Date.now()}@test.local`, name: "User A" },
     select: { id: true },
   });
   userB = await prisma.user.create({
-    data: { email: `b-${Date.now()}@test.local`, name: "User B", passwordHash: hashPassword("test-pass-1") },
+    data: { email: `b-${Date.now()}@test.local`, name: "User B" },
     select: { id: true },
   });
 });

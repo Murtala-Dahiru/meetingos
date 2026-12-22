@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/server/db";
-import { verifyPassword } from "@/lib/server/crypto";
-import { createSession } from "@/lib/server/session";
+import { createServerSupabase } from "@/lib/server/supabase";
+import { getSessionUser } from "@/lib/server/session";
 import { writeAudit } from "@/lib/server/audit";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import { fail, limited } from "@/lib/server/auth-http";
 
 const bodySchema = z.object({
   email: z.string().trim().toLowerCase().email(),
@@ -13,46 +12,37 @@ const bodySchema = z.object({
 });
 
 export async function POST(request: Request) {
-  const limit = rateLimit(`sign-in:${clientIp(request)}`, 10, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json(
-      {
-        ok: false,
-        code: "rate-limited",
-        message: "Too many attempts. Wait a minute and try again.",
-      },
-      { status: 429, headers: { "Retry-After": String(Math.ceil(limit.retryAfterMs / 1000)) } },
-    );
-  }
+  const blocked = limited(request, "sign-in", 10);
+  if (blocked) return blocked;
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    return NextResponse.json(
-      { ok: false, code: "invalid-credentials", message: "Enter a valid email and password." },
-      { status: 400 },
-    );
+    return fail("invalid-credentials", "Enter a valid email and password.", 400);
   }
 
-  const { email, password, remember } = parsed.data;
-  const user = await prisma.user.findUnique({ where: { email } });
+  const { email, password } = parsed.data;
+  const supabase = await createServerSupabase();
+  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
 
-  if (!user || !verifyPassword(password, user.passwordHash)) {
-    await writeAudit({
-      action: "auth.sign-in",
-      outcome: "denied",
-      metadata: { reason: "invalid-credentials" },
-    });
-    return NextResponse.json(
-      {
-        ok: false,
-        code: "invalid-credentials",
-        message: "That email and password combination doesn't match our records.",
-      },
-      { status: 401 },
-    );
+  if (error || !data.user) {
+    const reason = error?.code ?? "unknown";
+    await writeAudit({ action: "auth.sign-in", outcome: "denied", metadata: { reason } });
+    if (reason === "email_not_confirmed") {
+      return fail(
+        "email-not-confirmed",
+        "Confirm your email address first — open the link we sent you, or request a new one.",
+        403,
+      );
+    }
+    if (error?.status === 429) {
+      return fail("rate-limited", "Too many attempts. Wait a minute and try again.", 429);
+    }
+    return fail("invalid-credentials", "That email and password combination doesn't match our records.", 401);
   }
 
-  await createSession(user.id, remember);
-  await writeAudit({ userId: user.id, action: "auth.sign-in" });
+  // Provision the application profile now rather than on the first page load.
+  // (getSessionUser reads the cookies just written by signInWithPassword.)
+  const user = await getSessionUser().catch(() => null);
+  await writeAudit({ userId: user?.id ?? data.user.id, action: "auth.sign-in" });
   return NextResponse.json({ ok: true });
 }

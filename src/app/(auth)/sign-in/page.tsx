@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AuthShell } from "@/components/auth/auth-shell";
+import { AuthNotice } from "@/components/auth/auth-notice";
 import { SignInForm } from "@/components/auth/sign-in-form";
 import { DemoSignInButton } from "@/components/auth/demo-sign-in-button";
 import { routes } from "@/lib/routes";
@@ -10,7 +11,15 @@ export const metadata: Metadata = {
   description: "Sign in to your MeetingOS workspace.",
 };
 
-export default function SignInPage() {
+export default async function SignInPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ next?: string; link?: string }>;
+}) {
+  const { next, link } = await searchParams;
+  const demoEnabled = process.env.DEMO_MODE_ENABLED === "true";
+  const safeNext = next && next.startsWith("/") && !next.startsWith("//") ? next : undefined;
+
   return (
     <AuthShell
       title="Welcome back"
@@ -27,8 +36,13 @@ export default function SignInPage() {
         </p>
       }
     >
-      <SignInForm />
-      <DemoSignInButton />
+      {link === "expired" ? (
+        <div className="mb-5">
+          <AuthNotice message="That link has expired or was already used. Sign in, or request a new confirmation email." />
+        </div>
+      ) : null}
+      <SignInForm next={safeNext} />
+      {demoEnabled ? <DemoSignInButton /> : null}
     </AuthShell>
   );
 }

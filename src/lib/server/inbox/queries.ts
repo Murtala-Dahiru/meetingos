@@ -203,7 +203,7 @@ export async function getInboxData(userId: string, params: InboxListParams): Pro
     const matches = await prisma.message.findMany({
       where: {
         conversation: { userId },
-        OR: [{ bodyPlain: { contains: q } }],
+        OR: [{ bodyPlain: { contains: q, mode: "insensitive" } }],
       },
       select: { conversationId: true, bodyPlain: true, sentAt: true },
       orderBy: { sentAt: "desc" },

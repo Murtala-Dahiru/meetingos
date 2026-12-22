@@ -1,15 +1,9 @@
 /**
- * Authentication boundary for MeetingOS.
+ * Authentication boundary for MeetingOS (client side).
  *
- * Phase 2 connects the Phase 1 screens to a real backend: the gateway below
- * calls the /api/auth/* route handlers (sessions live in HttpOnly cookies,
- * accounts in the MeetingOS database). The screens and their validation are
- * unchanged — this file remains the single seam.
- *
- * Blocked in this environment: password-reset emails and email verification
- * require an email delivery provider (SMTP/transactional email), which is not
- * configured. Those flows return `email-delivery-unavailable` with honest
- * copy instead of pretending to send mail.
+ * The screens call the /api/auth/* route handlers, which talk to Supabase
+ * Auth on the server. Session tokens live in HttpOnly cookies set by those
+ * handlers; the browser never handles them directly.
  */
 
 export interface SignInInput {
@@ -25,13 +19,14 @@ export interface SignUpInput {
 }
 
 export interface ResetPasswordInput {
-  token: string;
   password: string;
 }
 
 export type AuthErrorCode =
   | "invalid-credentials"
   | "email-exists"
+  | "email-not-confirmed"
+  | "invalid-link"
   | "email-delivery-unavailable"
   | "rate-limited"
   | "network"
@@ -39,7 +34,7 @@ export type AuthErrorCode =
 
 export type AuthResult<T = undefined> =
   | { ok: true; data?: T }
-  | { ok: false; code: AuthErrorCode; message: string };
+  | { ok: false; code: AuthErrorCode | (string & {}); message: string };
 
 export interface AuthGateway {
   signIn(input: SignInInput): Promise<AuthResult>;

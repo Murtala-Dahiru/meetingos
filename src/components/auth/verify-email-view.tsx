@@ -10,20 +10,24 @@ import { routes } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 /**
- * Honest verification state for this environment: accounts are active
- * immediately after sign-up. Verification *emails* require a delivery
- * provider that isn't configured yet — this screen says so instead of
- * pretending a link was sent.
+ * Shown after registration (and when signing in with an unconfirmed email).
+ * Supabase Auth sends the confirmation email; the account has no session
+ * until the link is opened (/auth/callback).
  */
 export function VerifyEmailView({ email }: { email?: string }) {
   const [resending, setResending] = React.useState(false);
-  const [notice, setNotice] = React.useState<string | null>(null);
+  const [notice, setNotice] = React.useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   async function handleResend() {
+    if (!email) return;
     setResending(true);
-    const result = await authGateway.resendVerification(email ?? "");
+    const result = await authGateway.resendVerification(email);
     setResending(false);
-    if (!result.ok) setNotice(result.message);
+    setNotice(
+      result.ok
+        ? { tone: "ok", text: "A new confirmation link is on its way." }
+        : { tone: "error", text: result.message },
+    );
   }
 
   return (
@@ -32,38 +36,34 @@ export function VerifyEmailView({ email }: { email?: string }) {
         <MailCheck className="size-6" aria-hidden="true" />
       </div>
 
+      <p className="text-sm leading-relaxed text-muted-foreground">
+        {email ? (
+          <>
+            We sent a confirmation link to{" "}
+            <span className="font-medium text-foreground">{email}</span>. Open it on this device to
+            activate your account — the link works once and expires after a short time.
+          </>
+        ) : (
+          "Open the confirmation link we emailed you to activate your account. The link works once and expires after a short time."
+        )}
+      </p>
+
       {notice ? (
-        <AuthNotice message={notice}>
-          <Link
-            href={routes.signIn}
-            className="text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
-          >
-            Back to sign in
-          </Link>
-        </AuthNotice>
-      ) : (
-        <p className="text-sm leading-relaxed text-muted-foreground">
-          {email ? (
-            <>
-              <span className="font-medium text-foreground">{email}</span> is active — you can
-              sign in right away. Verification emails arrive once the email provider is connected
-              in this environment; nothing was sent.
-            </>
-          ) : (
-            "Your account is active — you can sign in right away. Verification emails arrive once the email provider is connected in this environment; nothing was sent."
-          )}
-        </p>
-      )}
+        notice.tone === "error" ? (
+          <AuthNotice message={notice.text} />
+        ) : (
+          <p role="status" className="text-sm text-success-700">
+            {notice.text}
+          </p>
+        )
+      ) : null}
 
       <div className="flex flex-col gap-2.5">
-        <Button
-          variant="outline"
-          className="w-full"
-          loading={resending}
-          onClick={handleResend}
-        >
-          {resending ? "Checking…" : "Resend verification email"}
-        </Button>
+        {email ? (
+          <Button variant="outline" className="w-full" loading={resending} onClick={handleResend}>
+            {resending ? "Sending…" : "Resend confirmation email"}
+          </Button>
+        ) : null}
         <Link
           href={routes.signIn}
           className={cn(

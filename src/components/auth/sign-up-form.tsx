@@ -77,7 +77,13 @@ export function SignUpForm() {
     setSubmitting(true);
     const result = await authGateway.signUp({ name, email, password });
     if (result.ok) {
-      router.push(routes.onboarding);
+      const data = result.data as { confirmationRequired?: boolean } | undefined;
+      if (data?.confirmationRequired === false) {
+        router.replace(routes.onboarding);
+        router.refresh();
+      } else {
+        router.push(`${routes.verifyEmail}?email=${encodeURIComponent(email)}&sent=1`);
+      }
       return;
     }
     setSubmitting(false);

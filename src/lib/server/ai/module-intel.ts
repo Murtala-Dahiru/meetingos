@@ -190,7 +190,7 @@ export async function generateRelationshipBriefing(
       where: {
         meetingRecordId: { in: allIds },
         status: { in: ["proposed", "assigned", "accepted", "blocked"] },
-        OR: [{ ownerName: { equals: contact.name } }, { ownerName: { in: emails } }, { ownerName: { contains: nameLower } }],
+        OR: [{ ownerName: { equals: contact.name } }, { ownerName: { in: emails } }, { ownerName: { contains: nameLower, mode: "insensitive" } }],
       },
       take: 6,
     }),

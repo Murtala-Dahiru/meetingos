@@ -14,7 +14,7 @@ import { authGateway } from "@/lib/auth";
 import { routes } from "@/lib/routes";
 import { validateEmail, validatePassword } from "@/lib/validation";
 
-export function SignInForm() {
+export function SignInForm({ next }: { next?: string }) {
   const router = useRouter();
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -22,6 +22,7 @@ export function SignInForm() {
   const [errors, setErrors] = React.useState<{ email?: string; password?: string }>({});
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
+  const [unconfirmed, setUnconfirmed] = React.useState(false);
 
   function validateField(field: "email" | "password") {
     const error =
@@ -41,10 +42,12 @@ export function SignInForm() {
     setSubmitting(true);
     const result = await authGateway.signIn({ email, password, remember });
     if (result.ok) {
-      router.push(routes.app.home);
+      router.replace(next ?? routes.app.home);
+      router.refresh();
       return;
     }
     setSubmitting(false);
+    setUnconfirmed(result.code === "email-not-confirmed");
     setFailure(result.message);
   }
 
@@ -52,6 +55,14 @@ export function SignInForm() {
     <form noValidate onSubmit={handleSubmit} className="space-y-5">
       {failure ? (
         <AuthNotice message={failure}>
+          {unconfirmed ? (
+            <Link
+              href={`${routes.verifyEmail}?email=${encodeURIComponent(email)}`}
+              className="text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
+            >
+              Resend the confirmation email
+            </Link>
+          ) : (
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <Link
               href={routes.signUp}
@@ -61,13 +72,14 @@ export function SignInForm() {
               <ArrowRight className="size-3.5" aria-hidden="true" />
             </Link>
             <Link
-              href={routes.app.home}
+              href={routes.forgotPassword}
               className="inline-flex items-center gap-1 text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
             >
-              Explore the workspace preview
+              Reset your password
               <ArrowRight className="size-3.5" aria-hidden="true" />
             </Link>
           </span>
+          )}
         </AuthNotice>
       ) : null}
 
