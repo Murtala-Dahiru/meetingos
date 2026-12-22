@@ -140,3 +140,123 @@ errors in the live room / workspace components remain (none introduced). `npm au
 **10/10 files, 102/102 tests passed** (2026-12-22). Earlier runs in this checkpoint failed
 on (a) the booking double-booking race — fixed with an advisory lock — and (b) session-pooler
 connection exhaustion from parallel workers — fixed by capping each worker's pool at 3.
+
+---
+
+## Checkpoint 2 — 2026-12-22: Organization tenancy
+
+Design and rationale: [TENANCY-ARCHITECTURE.md](TENANCY-ARCHITECTURE.md).
+
+### Architecture implemented
+
+- **Organization data vs personal data.** Meetings (and everything inside them), calendar events
+  and bookings belong to an organization. Mailboxes, inbox, drafts, follow-ups, connected
+  calendars, notifications, scheduling settings, AI preferences and the People directory stay
+  personal to the user (contacts are derived from private mail; sharing them automatically would
+  disclose an employee's correspondents).
+- **Roles** owner / admin / member with a single permission matrix (`src/lib/server/tenant.ts`).
+  Meeting-level roles (organizer, host, co-host, participant, guest) are unchanged and still
+  allow invited external people and guests into meetings.
+- **Meeting authority** (`meetingAuthority`): the organizer only while still a member of the
+  meeting's organization; org owners/admins get host-level access. Applied to all 14 organizer
+  checks (join, host controls, recordings, transcript, recording files, state, workspace, AI).
+- **Active organization**: HttpOnly cookie, re-validated against `Membership` on every request
+  (`getTenantContext`), fallback to the personal workspace. Decides where new meetings/events
+  are created, the Meetings list, and the org shown in Settings. Calendar and Home show the
+  user's time across all orgs they currently belong to.
+- **Organization service** (`src/lib/server/orgs/service.ts`): create, rename, delete (owner,
+  exact-name confirmation), members, role changes, remove/leave, invitations (create, list,
+  revoke, preview, accept), audit log. Membership mutations hold a per-org advisory lock;
+  every call re-checks membership and role in the database.
+- **Removal revokes access** in the same transaction: participant seats and meeting invitations
+  in that org's meetings are revoked; organizer access ends because it requires membership;
+  the organization keeps the data.
+- **HTTP API**: `/api/orgs`, `/api/orgs/active`, `/api/orgs/[id]`, `/api/orgs/[id]/members[/userId]`,
+  `/api/orgs/[id]/invitations[/invitationId]`, `/api/orgs/[id]/audit`, `/api/invitations/accept`;
+  page `/invite/[token]`. Non-members receive 404 (no existence leak).
+- **UI wired to real data (no redesign)**: workspace switcher lists real memberships and switches
+  server-side; Settings → Members (roster, roles, remove/leave, invite with one-time link,
+  revoke); Settings → Organization (rename, create, delete). "Organization type" stays a
+  device-local display preference and is labelled as such.
+
+### Database changes
+
+| Migration | Content |
+|---|---|
+| `20261222010000_org_tenancy` | `Organization.personal`, `.createdById`; `AuditEvent.organizationId`; `MeetingRecord.organizationId` (backfilled, NOT NULL); FKs `MeetingRecord`/`CalendarEvent`/`Booking` → `Organization` (cascade); `OrganizationInvitation` table (RLS on, no API grants); role CHECK constraints; indexes on tenant FKs; repair of calendar `orgId` values that pointed at no organization |
+| `20261222010100_tenant_guards_rls` | `app` schema helpers (`is_org_member`, `has_org_role`, `is_meeting_participant`, `assert_org_member`); tenant-guard triggers on `MeetingRecord`, `CalendarEvent`, `Booking`; personal-workspace single-member trigger; RLS policies + SELECT-only grants on `Organization`, `Membership`, `OrganizationInvitation` (no `tokenHash`), `MeetingRecord` (no `prepNotes`), `CalendarEvent`; account deletion also removes the user's personal workspaces |
+
+Both are additive. Rollback script (not run; needs approval because it drops the invitation
+table): `prisma/rollback/checkpoint2_down.sql`.
+
+**Backup before migrating**: `node scripts/db/backup.mjs` → `backups/2026-12-22T01-10-47-580Z/`
+(84 tables; non-empty: AuditEvent 36, Organization 7, _prisma_migrations 3; 0 auth users).
+The 7 organizations were empty personal workspaces left by my checkpoint-1 test accounts (the
+lifecycle gap fixed in this checkpoint) and were deleted after the backup.
+
+### RLS / permission model (direct database access with a user's JWT)
+
+| Table | Readable by | Columns withheld | Writes |
+|---|---|---|---|
+| Organization | members | – | none |
+| Membership | members of the same org | – | none |
+| OrganizationInvitation | org owners/admins | `tokenHash` | none |
+| MeetingRecord | organizer while a member; org owners/admins; active participants | `prepNotes` | none |
+| CalendarEvent | owner while a member of its org | – | none |
+| User / Notification | self (checkpoint 1) | – | none |
+| all other 78 tables | nobody (no grants) | – | none |
+
+### Evidence
+
+| Suite | Command | Result |
+|---|---|---|
+| Tenancy end-to-end (real Supabase, HTTP + Data API + triggers) | `node scripts/e2e/tenancy.mjs http://localhost:3001` | **61/61** |
+| Auth regression (checkpoint 1) | `node scripts/e2e/auth-isolation.mjs http://localhost:3001` | **31/31** |
+| Tenancy service integration (Postgres) | `npx vitest run tests/unit/tenancy.test.ts` | **16/16** |
+| Full unit suite | `npx vitest run` | **11/11 files, 118/118 tests** (102 existing + 16 tenancy) |
+| Typecheck / build | `tsc --noEmit`, `next build` | clean / succeeds |
+| Lint | `eslint .` | 20 pre-existing errors (live room/workspace); 0 in new code |
+
+The tenancy e2e covers: two orgs; owner/admin/member and an outsider; invitations (wrong account
+403, single use 410, expiry 410, forged token 404); member cannot invite or self-promote; admin
+cannot invite an owner or demote the owner; last owner cannot leave; audit log restricted to
+admins; every cross-org mutation (rename, delete, remove member, list) → 404; switching into a
+foreign org refused; forged active-org cookie ignored; new meetings land in the active org;
+cross-org workspace/passport access denied; RLS reads scoped as in the table above, withheld
+columns unreadable, all direct writes refused and verified unchanged; triggers reject a meeting
+in a foreign org, moving a meeting across orgs, joining someone's personal workspace, and
+unknown roles; demotion removes rights immediately; removal revokes workspace access, the
+membership, switching back and RLS visibility at once while the org keeps the data; leaving;
+full cleanup with nothing left behind.
+
+**Browser** (built-in browser): sign-in with `next` returns to Settings → Organization; creating
+an organization makes it active in the switcher; the switcher lists Personal + the new org;
+Members shows the real roster; invite produces a one-time link; the invite page refuses a
+signed-in account whose email doesn't match. (The two settings components were refactored
+afterwards for lint rules only — same requests, verified by typecheck/lint, not re-clicked.)
+
+### Security issues found and fixed during this checkpoint
+
+1. A revoked meeting participant (`removedAt` set) still counted as "existing participant" at
+   join time and skipped the passcode and waiting room. Fixed.
+2. Organizer rights were "owns the record" with no tenant check — a departed member kept full
+   control of the organization's meetings. Fixed via `meetingAuthority`.
+3. Calendar sync could write `orgId = "unknown"`. Fixed (personal workspace) and backed by a FK.
+4. Deleting an account left its personal workspace behind. Fixed in the lifecycle trigger.
+5. Caught before running: a Prisma diff against the production URL as "shadow database" would
+   have reset production. The migration was generated offline from the previous schema file
+   instead; never point a shadow database at a live project.
+
+### Remaining limitations
+
+- People directory is personal per user; a shared org directory needs an explicit "share" model.
+- If an account is deleted while it is the **sole owner** of a shared organization, that
+  organization is left without members. No account-deletion UI exists yet; when it is built it
+  must require transferring ownership first.
+- Meetings organized by a deleted account are deleted with it (`MeetingRecord.userId` cascades).
+  Org-owned meetings should survive; requires an ownership-transfer step or nullable organizer.
+- Org admins get host-level access to org meetings in the product; AI/memory features stay at
+  organizer/participant level (more conservative).
+- Invitations are delivered by copying a link (no email provider yet).
+- No "projects" model exists; none was invented.
+- Bookings from public pages go to the organizer's personal workspace.

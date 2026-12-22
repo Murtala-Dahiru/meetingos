@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser } from "@/lib/server/session";
 import { clientIp } from "@/lib/server/rate-limit";
@@ -23,7 +24,7 @@ async function loadRecording(id: string) {
     include: {
       meetingRoom: {
         include: {
-          meetingRecord: { select: { userId: true, title: true } },
+          meetingRecord: { select: { userId: true, organizationId: true, title: true } },
           participants: true,
         },
       },
@@ -46,7 +47,7 @@ export async function GET(
   }
   const room = recording.meetingRoom;
   const isParticipant = room.participants.some((p) => p.userId === user.id);
-  const isOrganizer = room.meetingRecord.userId === user.id;
+  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
   if (!isParticipant && !isOrganizer) {
     await meetingAudit(room.id, user.id, "recording.playback", "denied", { recordingId: id }, clientIp(_request));
     return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
@@ -89,7 +90,7 @@ export async function DELETE(
   }
   const room = recording.meetingRoom;
   const me = room.participants.find((p) => p.userId === user.id);
-  const isHost = room.meetingRecord.userId === user.id || me?.role === "cohost";
+  const isHost = (await meetingAuthority(user.id, room.meetingRecord)) !== null || me?.role === "cohost";
   if (!isHost) {
     await meetingAudit(room.id, user.id, "recording.delete", "denied", { recordingId: id }, clientIp(_request));
     return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });

@@ -27,6 +27,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { ownedEventsWhere } from "@/lib/server/tenant";
+import { organizedMeetingsWhere } from "@/lib/server/tenant";
+import { isActiveOrganizer } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 
 export type MemorySourceType =
@@ -462,7 +465,7 @@ export async function enumerateUserSources(user: { id: string; email: string }):
 
   // 1) Own meetings + their items.
   const ownMeetings = await prisma.meetingRecord.findMany({
-    where: { userId: user.id },
+    where: organizedMeetingsWhere(user.id),
     include: { room: { select: { id: true, participants: { select: { name: true, userId: true, role: true } } } }, series: { select: { title: true } } },
     orderBy: { updatedAt: "desc" },
     take: 200,
@@ -533,7 +536,7 @@ export async function enumerateUserSources(user: { id: string; email: string }):
   // 4) Calendar events (own), bounded recent window.
   const since = new Date(Date.now() - 1000 * 60 * 60 * 24 * 365 * 2);
   const events = await prisma.calendarEvent.findMany({
-    where: { ownerUserId: user.id, deletedAt: null, startUtc: { gte: since } },
+    where: { ...ownedEventsWhere(user.id), deletedAt: null, startUtc: { gte: since } },
     orderBy: { startUtc: "desc" },
     take: EVENT_WINDOW,
     include: { participants: { select: { name: true, emailAddress: true } } },
@@ -594,7 +597,7 @@ export async function enumerateMeetingSourcesForUser(
   });
   if (!record) return [];
 
-  if (record.userId === user.id) {
+  if (await isActiveOrganizer(user.id, record)) {
     const docs = [meetingDoc(record as unknown as MeetingRow, record.series?.title ?? null)];
     docs.push(...(await meetingItemsFor([meetingRecordId], () => ({ includeInternal: true, hostDocuments: true, transcriptAllowed: true }))));
     docs.push(...(await noteDocs([meetingRecordId], user.id)));

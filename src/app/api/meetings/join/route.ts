@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { z } from "zod";
 import { prisma } from "@/lib/server/db";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
@@ -88,8 +89,8 @@ export async function POST(request: Request) {
     );
   }
 
-  // Organizer (owner of the canonical record) — always admitted as host.
-  const isOrganizer = requester.userId === ctx.record.userId;
+  // Organizer (still a member of the meeting's org) or org owner/admin — admitted as host.
+  const isOrganizer = (await meetingAuthority(requester.userId, ctx.record)) !== null;
 
   const decision = await evaluateJoin(ctx, requester, passcode, isOrganizer);
 

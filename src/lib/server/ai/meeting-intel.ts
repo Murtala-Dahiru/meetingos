@@ -16,6 +16,7 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { isActiveOrganizer } from "@/lib/server/tenant";
 import { logAiUsage } from "./gateway";
 import { BRIEF_SYSTEM, CATCHUP_SYSTEM, SUMMARY_SYSTEM, SOURCE_LABELS } from "./prompts";
 import { groundedCompletion } from "./rag";
@@ -74,7 +75,7 @@ export async function loadMeetingIntel(
     },
   });
 
-  const isOrganizer = record.userId === user.id;
+  const isOrganizer = await isActiveOrganizer(user.id, record);
   const isGuest = access.role === "guest";
 
   // Readiness (preparation gaps) — computed, never invented.
@@ -218,7 +219,7 @@ async function collectBriefSources(
   // Series history — previous occurrences with their decisions, actions, outcomes.
   if (record.seriesId && !isGuest) {
     const previousMeetings = await prisma.meetingRecord.findMany({
-      where: { seriesId: record.seriesId, id: { not: record.id } },
+      where: { seriesId: record.seriesId, organizationId: record.organizationId, id: { not: record.id } },
       orderBy: { scheduledStartUtc: "desc" },
       take: 3,
       include: { decisions: true, actions: true, outcome: true, questions: { where: { status: "open" } } },

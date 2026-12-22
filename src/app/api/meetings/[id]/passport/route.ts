@@ -40,6 +40,7 @@ export async function GET(
       ? await prisma.meetingRecord.findMany({
           where: {
             seriesId: record.seriesId,
+            organizationId: record.organizationId,
             id: { not: record.id },
             scheduledStartUtc: record.scheduledStartUtc
               ? { lt: record.scheduledStartUtc }

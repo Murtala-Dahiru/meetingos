@@ -15,6 +15,8 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { ownedEventsWhere } from "@/lib/server/tenant";
+import { isActiveOrganizer } from "@/lib/server/tenant";
 import { aiAvailable, assertAiBudget, logAiUsage, runLlm, streamLlm } from "./gateway";
 import {
   COPILOT_SYSTEM,
@@ -195,10 +197,10 @@ async function authorizedMeetingContext(
 ): Promise<string | null> {
   const record = await prisma.meetingRecord.findUnique({
     where: { id: contextId },
-    select: { userId: true, title: true },
+    select: { userId: true, organizationId: true, title: true },
   });
   if (!record) return null;
-  if (record.userId === user.id) return record.title;
+  if (await isActiveOrganizer(user.id, record)) return record.title;
   const participant = await prisma.meetingParticipant.findFirst({
     where: { meetingRoom: { meetingRecordId: contextId }, userId: user.id, removedAt: null },
     select: { id: true },
@@ -239,7 +241,7 @@ async function authorizedContactContext(
     prisma.eventParticipant.findFirst({
       where: {
         OR: [{ contactId: contact.id }, { emailAddress: { in: emails } }],
-        event: { ownerUserId: user.id, deletedAt: null, status: "confirmed", startUtc: { gte: now } },
+        event: { ...ownedEventsWhere(user.id), deletedAt: null, status: "confirmed", startUtc: { gte: now } },
       },
       orderBy: { event: { startUtc: "asc" } },
       select: { event: { select: { title: true, startUtc: true } } },

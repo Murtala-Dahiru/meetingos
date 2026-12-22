@@ -10,6 +10,7 @@
  */
 
 import { cookies } from "next/headers";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser, type SessionUser } from "@/lib/server/session";
 import { GUEST_COOKIE } from "@/lib/server/meetings/authorization";
@@ -90,17 +91,20 @@ export async function resolveWorkspaceAccess(
 ): Promise<WorkspacePermissions> {
   const record = await prisma.meetingRecord.findUnique({
     where: { id: meetingRecordId },
-    select: { id: true, userId: true, room: { select: { id: true } } },
+    select: { id: true, userId: true, organizationId: true, room: { select: { id: true } } },
   });
   if (!record) throw new WorkspaceAccessError("not-found", "Meeting not found.");
+
+  // Organization authority: the organizer (while still a member of the
+  // meeting's org) gets organizer access; org owners/admins get host access.
+  const authority = await meetingAuthority(viewer.userId, record);
+  if (authority === "organizer") return organizerAccess(viewer);
+  if (authority === "org-admin") return buildAccess("host", viewer, record);
+
   if (!record.room) {
     // No media room yet → only the organizer may prepare.
-    if (viewer.userId && viewer.userId === record.userId) return organizerAccess(viewer);
     throw new WorkspaceAccessError("forbidden", "This meeting is not open yet.");
   }
-
-  // Organizer?
-  if (viewer.userId && viewer.userId === record.userId) return organizerAccess(viewer);
 
   const participant = await prisma.meetingParticipant.findFirst({
     where: {

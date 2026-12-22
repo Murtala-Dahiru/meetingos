@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { resolveRequester } from "@/lib/server/meetings/authorization";
 import { isRoomLocked } from "@/lib/server/meetings/authorization";
@@ -61,7 +62,7 @@ export async function GET(
       purpose: record.purpose,
       status: record.status,
       scheduledStartUtc: record.scheduledStartUtc?.toISOString() ?? null,
-      isOrganizer: requester.userId === record.userId,
+      isOrganizer: (await meetingAuthority(requester.userId, record)) !== null,
       requiresPasscode: Boolean(record.accessPolicy?.passcodeHash),
       waitingRoomEnabled: record.accessPolicy?.waitingRoomEnabled ?? true,
       guestsAllowed: record.accessPolicy?.guestsAllowed ?? true,

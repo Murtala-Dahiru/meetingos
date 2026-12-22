@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/server/db";
+import { organizedMeetingsWhere } from "@/lib/server/tenant";
 import { labelKey, type OrganizationCreateInput } from "./model";
 
 /**
@@ -190,7 +191,7 @@ export async function getOrganizationProfile(
   const memberMeetingRecords = allEmails.length
     ? await prisma.meetingRecord.findMany({
         where: {
-          userId,
+          ...organizedMeetingsWhere(userId),
           OR: [
             { calendarEvent: { participants: { some: { emailAddress: { in: allEmails } } } } },
             { invitations: { some: { email: { in: allEmails } } } },

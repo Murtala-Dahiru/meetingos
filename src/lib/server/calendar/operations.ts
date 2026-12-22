@@ -10,6 +10,7 @@
  */
 
 import { z } from "zod";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import type { CalendarEvent } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import { writeAudit } from "@/lib/server/audit";
@@ -204,7 +205,7 @@ async function writeReminders(
 
 async function upsertMeetingRecord(
   userId: string,
-  event: { id: string; title: string; startUtc: Date; conversationId: string | null },
+  event: { id: string; orgId: string; title: string; startUtc: Date; conversationId: string | null },
   input: { agenda?: string[]; description?: string; meetingKind?: EventInput["meetingKind"]; source?: string },
 ): Promise<void> {
   const source = input.source ?? "calendar";
@@ -229,6 +230,8 @@ async function upsertMeetingRecord(
   const created = await prisma.meetingRecord.create({
     data: {
       userId,
+      // The meeting belongs to the event's organization (DB-enforced).
+      organizationId: event.orgId,
       calendarEventId: event.id,
       title: event.title,
       purpose: input.description ?? "",
@@ -436,7 +439,7 @@ export async function updateEvent(
     return { ok: false, code: "invalid", message: parsed.error.issues[0]?.message ?? "Invalid input" };
   }
   const patch = parsed.data;
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ownerUserId: userId, deletedAt: null } });
+  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
   if (!row) return { ok: false, code: "not-found", message: "Event not found." };
 
   const isSeries = row.recurrenceFreq !== null;
@@ -604,7 +607,7 @@ export async function updateEvent(
     if (patch.reminders) {
       await writeReminders(userId, row.id, { startUtc: new Date(merged.startUtc), recurrenceFreq: patch.recurrence ? patch.recurrence.freq : row.recurrenceFreq } as CalendarEvent, patch.reminders);
     }
-    await upsertMeetingRecord(userId, { id: row.id, title: merged.title, startUtc: new Date(merged.startUtc), conversationId: row.conversationId }, {
+    await upsertMeetingRecord(userId, { id: row.id, orgId: row.orgId, title: merged.title, startUtc: new Date(merged.startUtc), conversationId: row.conversationId }, {
       agenda: patch.agenda,
       description: patch.description,
       meetingKind: merged.meetingKind,
@@ -656,7 +659,7 @@ export async function moveEvent(
   newStartUtc: string,
   newEndUtc: string,
 ): Promise<OpResult<{ warnings: ConflictWarning[] }>> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ownerUserId: userId, deletedAt: null } });
+  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
   if (!row) return { ok: false, code: "not-found", message: "Event not found." };
   if (new Date(newEndUtc) <= new Date(newStartUtc)) {
     return { ok: false, code: "invalid", message: "The event would have a non-positive duration." };
@@ -707,7 +710,7 @@ export async function cancelEvent(
   scope: EventScope,
   options: { notifyParticipants?: boolean } = {},
 ): Promise<OpResult> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ownerUserId: userId, deletedAt: null } });
+  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
   if (!row) return { ok: false, code: "not-found", message: "Event not found." };
 
   if (row.recurrenceFreq && occurrenceStartUtc && scope === "single") {
@@ -744,7 +747,7 @@ export async function deleteEvent(
   occurrenceStartUtc: string | null,
   scope: EventScope,
 ): Promise<OpResult> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ownerUserId: userId, deletedAt: null } });
+  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
   if (!row) return { ok: false, code: "not-found", message: "Event not found." };
 
   if (row.recurrenceFreq && occurrenceStartUtc && scope === "single") {
@@ -770,7 +773,7 @@ export async function deleteEvent(
 }
 
 export async function duplicateEvent(userId: string, eventId: string): Promise<OpResult<{ eventId: string }>> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ownerUserId: userId, deletedAt: null } });
+  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
   if (!row) return { ok: false, code: "not-found", message: "Event not found." };
 
   const duration = row.endUtc.getTime() - row.startUtc.getTime();

@@ -13,6 +13,8 @@ export interface AuditInput {
   targetId?: string;
   outcome?: "success" | "denied" | "error";
   metadata?: Record<string, unknown>;
+  /** Set for organization-administrative events (shown in the org audit log). */
+  organizationId?: string | null;
 }
 
 export async function writeAudit(input: AuditInput): Promise<void> {
@@ -29,6 +31,7 @@ export async function writeAudit(input: AuditInput): Promise<void> {
         targetId: input.targetId ?? null,
         outcome: input.outcome ?? "success",
         metadata,
+        organizationId: input.organizationId ?? null,
       },
     });
   } catch (error) {

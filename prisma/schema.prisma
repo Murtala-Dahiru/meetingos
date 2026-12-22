@@ -58,16 +58,16 @@ model User {
   meetingRecords         MeetingRecord[]
   bookings               Booking[]
   // Phase 6 — AI Intelligence & Connected Professional Memory
-  aiConversations  AiConversation[]
-  aiMemoryDocs      AiMemoryDoc[]
-  aiActivities      AiActivity[]
-  aiActionProposals AiActionProposal[]
-  aiPreference      AiPreference?
-  aiIndexJobs       AiIndexJob[]
+  aiConversations        AiConversation[]
+  aiMemoryDocs           AiMemoryDoc[]
+  aiActivities           AiActivity[]
+  aiActionProposals      AiActionProposal[]
+  aiPreference           AiPreference?
+  aiIndexJobs            AiIndexJob[]
   // Phase 8 — People & Relationships
-  contactOrganizations ContactOrganization[]
-  contactTags          ContactTag[]
-  contactMergeRecords  ContactMergeRecord[]
+  contactOrganizations   ContactOrganization[]
+  contactTags            ContactTag[]
+  contactMergeRecords    ContactMergeRecord[]
 }
 
 // ---------------------------------------------------------------------------
@@ -93,9 +93,9 @@ model AiConversation {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  messages   AiMessage[]
-  proposals  AiActionProposal[]
+  user      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages  AiMessage[]
+  proposals AiActionProposal[]
 
   @@index([userId, updatedAt])
 }
@@ -131,25 +131,25 @@ model AiMessage {
 /// shared meetings are indexed per-user with their own visibility applied.
 /// `status`: "ok" | "stale" | "failed" | "excluded" (user opted the source out).
 model AiMemoryDoc {
-  id             String   @id @default(cuid())
-  ownerId        String
+  id              String   @id @default(cuid())
+  ownerId         String
   /// "meeting" | "agenda-item" | "decision" | "action" | "note" | "document"
   /// | "transcript" | "message" | "event" | "contact" | "poll" | "question"
   /// | "parking" | "outcome"
-  sourceType     String
-  sourceId       String
+  sourceType      String
+  sourceId        String
   /// Meeting this source belongs to (for meeting-scoped retrieval + re-checks).
   meetingRecordId String?
-  title          String
-  excerpt        String   @default("")
+  title           String
+  excerpt         String   @default("")
   /// Normalized searchable text (lowercase, collapsed whitespace).
-  searchText     String
+  searchText      String
   /// Type-specific metadata: status, owner names, dates, participants…
-  metaJson       String   @default("{}")
-  contentHash    String   @default("")
-  status         String   @default("ok")
+  metaJson        String   @default("{}")
+  contentHash     String   @default("")
+  status          String   @default("ok")
   sourceUpdatedAt DateTime
-  indexedAt      DateTime @default(now())
+  indexedAt       DateTime @default(now())
 
   owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
 
@@ -225,25 +225,55 @@ model AiActionProposal {
 /// Per-user AI preferences. Explicit settings only — no inferred sensitive
 /// characteristics. `memoryEnabled` false stops both indexing and retrieval.
 model AiPreference {
-  userId          String   @id
+  userId         String   @id
   /// "concise" | "standard" | "detailed"
-  responseLength  String   @default("standard")
+  responseLength String   @default("standard")
   /// "bullets" | "narrative" | "hybrid"
-  briefingStyle   String   @default("bullets")
-  language        String   @default("en")
-  memoryEnabled   Boolean  @default(true)
-  updatedAt       DateTime @updatedAt
+  briefingStyle  String   @default("bullets")
+  language       String   @default("en")
+  memoryEnabled  Boolean  @default(true)
+  updatedAt      DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
+/// A tenant. Personal workspaces are organizations with personal=true and
+/// exactly one member. See docs/TENANCY-ARCHITECTURE.md.
 model Organization {
-  id        String   @id @default(cuid())
-  name      String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id          String   @id @default(cuid())
+  name        String
+  personal    Boolean  @default(false)
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
 
-  memberships Membership[]
+  memberships    Membership[]
+  invitations    OrganizationInvitation[]
+  meetingRecords MeetingRecord[]
+  calendarEvents CalendarEvent[]
+  bookings       Booking[]
+  auditEvents    AuditEvent[]
+}
+
+/// Invitation to join an organization. The raw token is shown once; only its
+/// SHA-256 hash is stored. Single use, expires.
+model OrganizationInvitation {
+  id             String    @id @default(cuid())
+  organizationId String
+  email          String
+  role           String    @default("member") // "owner" | "admin" | "member"
+  tokenHash      String    @unique
+  invitedById    String?
+  createdAt      DateTime  @default(now())
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  acceptedById   String?
+  revokedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([email])
 }
 
 model Membership {
@@ -547,33 +577,33 @@ model AISummary {
 /// Follow-ups: confirmed commitments, AI-suggested candidates, and
 /// user-created reminders share one auditable record.
 model FollowUp {
-  id              String    @id @default(cuid())
-  userId          String
-  conversationId  String?
-  sourceMessageId String?
+  id                 String    @id @default(cuid())
+  userId             String
+  conversationId     String?
+  sourceMessageId    String?
   // "confirmed" (user committed) | "ai-suggested" (detected, unconfirmed) | "user" (manual reminder)
-  origin          String
-  title           String
-  detail          String?
-  dueAt           DateTime?
+  origin             String
+  title              String
+  detail             String?
+  dueAt              DateTime?
   // "open" | "done" | "dismissed" | "snoozed"
-  status          String    @default("open")
-  snoozedUntil    DateTime?
-  completedAt     DateTime?
-  completionNotes String?
+  status             String    @default("open")
+  snoozedUntil       DateTime?
+  completedAt        DateTime?
+  completionNotes    String?
   // Stable key for idempotent re-detection (origin ai-suggested only).
-  dedupeKey       String?
+  dedupeKey          String?
   // Phase 8 — optional person link so People follow-ups flow into the
   // relationship view and Home priorities without a second task system.
-  contactId       String?
+  contactId          String?
   /// Due-reminder dedupe marker for the existing notification engine.
   reminderNotifiedAt DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
   user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
-  contact      Contact?     @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  contact      Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
 
   @@unique([userId, dedupeKey])
   @@index([userId, status, dueAt])
@@ -627,17 +657,21 @@ model Notification {
 /// Privacy-aware audit trail. Metadata never includes message bodies or
 /// credential material — only action names, targets, and outcomes.
 model AuditEvent {
-  id         String   @id @default(cuid())
-  userId     String?
-  action     String // "auth.sign-in", "account.connect", "message.send", …
-  targetType String?
-  targetId   String?
-  outcome    String   @default("success") // "success" | "denied" | "error"
-  metadata   String   @default("{}") // JSON, scrubbed
-  createdAt  DateTime @default(now())
+  id             String   @id @default(cuid())
+  userId         String?
+  action         String // "auth.sign-in", "account.connect", "message.send", …
+  targetType     String?
+  targetId       String?
+  outcome        String   @default("success") // "success" | "denied" | "error"
+  metadata       String   @default("{}") // JSON, scrubbed
+  // Set for organization-administrative events (membership, invitations, settings).
+  organizationId String?
+  createdAt      DateTime @default(now())
 
-  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user         User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  organization Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
 
+  @@index([organizationId, createdAt])
   @@index([userId, createdAt])
   @@index([action, createdAt])
 }
@@ -740,6 +774,7 @@ model Calendar {
 /// instances are concrete rows (providerEventId unique per calendar).
 model CalendarEvent {
   id                 String    @id @default(cuid())
+  // Tenant (FK). The owner must be a member (DB trigger enforced).
   orgId              String
   ownerUserId        String
   // Null = MeetingOS internal personal calendar (never synced outward).
@@ -790,12 +825,14 @@ model CalendarEvent {
   mappings      CalendarProviderMapping[]
   bookings      Booking[]
   meetingRecord MeetingRecord?
+  organization  Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@unique([calendarId, providerEventId])
   @@index([ownerUserId, startUtc])
   @@index([ownerUserId, status, startUtc])
   @@index([calendarId, startUtc])
   @@index([conversationId])
+  @@index([orgId])
 }
 
 /// Per-occurrence edits of a series: cancellations and field patches applied
@@ -862,10 +899,10 @@ model Contact {
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  user              User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user              User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
   eventParticipants EventParticipant[]
-  mergedInto        Contact?              @relation("ContactMerges", fields: [mergedIntoId], references: [id], onDelete: SetNull)
-  mergedFrom        Contact[]             @relation("ContactMerges")
+  mergedInto        Contact?               @relation("ContactMerges", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom        Contact[]              @relation("ContactMerges")
   identities        ContactIdentity[]
   affiliations      ContactAffiliation[]
   tagAssignments    ContactTagAssignment[]
@@ -986,14 +1023,16 @@ model Booking {
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  organizer   User          @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
-  meetingType MeetingType   @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
-  event       CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  previous    Booking?      @relation("RescheduleChain", fields: [previousBookingId], references: [id], onDelete: SetNull, onUpdate: SetNull)
-  chain       Booking[]     @relation("RescheduleChain")
+  organizer    User          @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
+  meetingType  MeetingType   @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
+  event        CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  previous     Booking?      @relation("RescheduleChain", fields: [previousBookingId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  chain        Booking[]     @relation("RescheduleChain")
+  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@index([organizerUserId, eventStartUtc])
   @@index([meetingTypeId, status])
+  @@index([orgId])
 }
 
 /// Per-user reminders. `dueAt` is computed at save time; delivery happens on
@@ -1086,6 +1125,8 @@ model CalendarSyncState {
 /// `calendarEventId` is 1:1 when the meeting came from Calendar.
 model MeetingRecord {
   id                String    @id @default(cuid())
+  // Tenant. The organizer (userId) must be a member (DB trigger enforced).
+  organizationId    String
   userId            String
   // Null = instant/personal meeting with no calendar event.
   calendarEventId   String?   @unique
@@ -1112,6 +1153,7 @@ model MeetingRecord {
   updatedAt         DateTime  @updatedAt
 
   user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization  Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   calendarEvent CalendarEvent?       @relation(fields: [calendarEventId], references: [id], onDelete: Cascade)
   series        MeetingSeries?       @relation(fields: [seriesId], references: [id], onDelete: SetNull)
   room          MeetingRoom?
@@ -1131,6 +1173,7 @@ model MeetingRecord {
   outcome       MeetingOutcome?
 
   @@index([userId, scheduledStartUtc])
+  @@index([organizationId, scheduledStartUtc])
 }
 
 // ---------------------------------------------------------------------------
@@ -1955,7 +1998,7 @@ model ContactOrganization {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
-  user         User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
   affiliations ContactAffiliation[]
 
   @@unique([userId, nameKey])
@@ -1977,7 +2020,7 @@ model ContactAffiliation {
   createdAt      DateTime  @default(now())
   updatedAt      DateTime  @updatedAt
 
-  contact      Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  contact      Contact             @relation(fields: [contactId], references: [id], onDelete: Cascade)
   organization ContactOrganization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([contactId, organizationId])
@@ -1995,7 +2038,7 @@ model ContactTag {
   colorToken String   @default("brand")
   createdAt  DateTime @default(now())
 
-  user        User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
   assignments ContactTagAssignment[]
 
   @@unique([userId, labelKey])
@@ -2008,7 +2051,7 @@ model ContactTagAssignment {
   tagId     String
   createdAt DateTime @default(now())
 
-  contact Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  contact Contact    @relation(fields: [contactId], references: [id], onDelete: Cascade)
   tag     ContactTag @relation(fields: [tagId], references: [id], onDelete: Cascade)
 
   @@unique([contactId, tagId])

@@ -12,6 +12,7 @@ import type {
   CalendarListEntry,
   ParticipantView,
 } from "@/lib/calendar/model";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import type {
   CalendarEvent,
   EventException,
@@ -101,7 +102,7 @@ function baseView(row: EventRow, occurrenceStartUtc: Date, overrides: Partial<Ca
 async function fetchRows(userId: string, rangeStart: Date, rangeEnd: Date): Promise<EventRow[]> {
   const rows = (await prisma.calendarEvent.findMany({
     where: {
-      ownerUserId: userId,
+      ...ownedEventsWhere(userId),
       deletedAt: null,
       status: { not: "cancelled" },
       OR: [
@@ -243,7 +244,7 @@ export async function getCalendarList(userId: string): Promise<CalendarListEntry
 /** Full event detail (owner scope). `occurrenceStartUtc` selects a series occurrence. */
 export async function getEventDetail(userId: string, eventId: string): Promise<CalendarEventView | null> {
   const row = (await prisma.calendarEvent.findFirst({
-    where: { id: eventId, ownerUserId: userId, deletedAt: null },
+    where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null },
     include: eventInclude,
   })) as unknown as EventRow | null;
   if (!row) return null;
@@ -267,7 +268,7 @@ export async function searchEvents(userId: string, query: string, limit = 20): P
   if (term.length < 2) return [];
   const rows = (await prisma.calendarEvent.findMany({
     where: {
-      ownerUserId: userId,
+      ...ownedEventsWhere(userId),
       deletedAt: null,
       status: { not: "cancelled" },
       OR: [

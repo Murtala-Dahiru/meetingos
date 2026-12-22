@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser } from "@/lib/server/session";
+import { getTenantContext } from "@/lib/server/tenant";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
 import { ensureMeetingRoom } from "@/lib/server/meetings/authorization";
 import { ensureProviderRoom, meetingAudit } from "@/lib/server/meetings/livekit";
@@ -46,8 +46,9 @@ export async function POST(request: Request) {
     );
   }
 
-  const user = await getSessionUser();
-  if (!user) {
+  const tenant = await getTenantContext();
+  const user = tenant?.user ?? null;
+  if (!tenant || !user) {
     return NextResponse.json(
       { ok: false, code: "unauthorized", message: "Sign in to create a meeting." },
       { status: 401 },
@@ -71,6 +72,8 @@ export async function POST(request: Request) {
     const record = await prisma.meetingRecord.create({
       data: {
         userId: user.id,
+        // New meetings belong to the active organization (membership verified).
+        organizationId: tenant.organization.id,
         // Instant meetings carry no calendar event; scheduled ones may link
         // one later through the Calendar UI.
         calendarEventId: null,

@@ -28,3 +28,4 @@ prisma/*.db-journal
 storage/
 *.log
 .next-*/
+backups/

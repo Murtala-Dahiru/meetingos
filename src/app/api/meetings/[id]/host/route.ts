@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { z } from "zod";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser } from "@/lib/server/session";
@@ -65,7 +66,7 @@ export async function POST(
   const room = await prisma.meetingRoom.findUnique({
     where: { meetingRecordId },
     include: {
-      meetingRecord: { select: { userId: true, title: true, status: true } },
+      meetingRecord: { select: { userId: true, organizationId: true, title: true, status: true } },
       participants: true,
       admissions: true,
     },
@@ -75,7 +76,7 @@ export async function POST(
   }
 
   const me = room.participants.find((p) => p.userId === user.id);
-  const isOrganizer = room.meetingRecord.userId === user.id;
+  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
   const isCoHost = me?.role === "cohost";
   if (!isOrganizer && !isCoHost) {
     await meetingAudit(room.id, user.id, `host.${action}`, "denied", { reason: "not-host" }, ip);
@@ -223,12 +224,12 @@ export async function GET(
   }
   const room = await prisma.meetingRoom.findUnique({
     where: { meetingRecordId },
-    include: { meetingRecord: { select: { userId: true } }, admissions: true },
+    include: { meetingRecord: { select: { userId: true, organizationId: true } }, admissions: true },
   });
   if (!room) {
     return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
   }
-  const isOrganizer = room.meetingRecord.userId === user.id;
+  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
   const me = await prisma.meetingParticipant.findFirst({
     where: { meetingRoomId: room.id, userId: user.id },
   });

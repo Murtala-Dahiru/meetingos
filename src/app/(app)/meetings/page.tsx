@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser } from "@/lib/server/session";
+import { getTenantContext, organizedMeetingsWhere } from "@/lib/server/tenant";
 import { MeetingsHome } from "@/components/meetings/meetings-home";
 import { PageContainer, PageHeader } from "@/components/app/page-header";
 
@@ -11,19 +11,23 @@ export const metadata: Metadata = {
 };
 
 export default async function MeetingsPage() {
-  const user = await getSessionUser();
-  if (!user) redirect("/sign-in");
+  const tenant = await getTenantContext();
+  if (!tenant) redirect("/sign-in");
+  const { user } = tenant;
+  // Meetings of the active organization (membership verified by getTenantContext).
+  const orgId = tenant.organization.id;
 
   const now = new Date();
   const [upcomingRecords, pastRecords, personalRecord] = await Promise.all([
     prisma.meetingRecord.findMany({
-      where: { userId: user.id, status: "scheduled", scheduledStartUtc: { gte: now } },
+      where: { organizationId: orgId, userId: user.id, status: "scheduled", scheduledStartUtc: { gte: now } },
       include: { room: { select: { status: true } }, calendarEvent: { include: { participants: true } } },
       orderBy: { scheduledStartUtc: "asc" },
       take: 25,
     }),
     prisma.meetingRecord.findMany({
       where: {
+        organizationId: orgId,
         userId: user.id,
         OR: [{ status: { not: "scheduled" } }, { scheduledStartUtc: { lt: now } }],
       },
@@ -33,7 +37,7 @@ export default async function MeetingsPage() {
     }),
     // Personal meeting link: the user's stable personal-room record.
     prisma.meetingRecord.findFirst({
-      where: { userId: user.id, purpose: "personal-room" },
+      where: { ...organizedMeetingsWhere(user.id), purpose: "personal-room" },
       orderBy: { createdAt: "asc" },
     }),
   ]);

@@ -414,6 +414,7 @@ export async function bookSlot(
     await tx.meetingRecord.create({
       data: {
         userId: organizerId,
+        organizationId: orgId,
         calendarEventId: event.id,
         title: event.title,
         purpose: meetingType.description || "Booked meeting",

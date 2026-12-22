@@ -6,14 +6,22 @@
 import { prisma } from "@/lib/server/db";
 import { randomKey } from "@/lib/server/crypto";
 
-/** The user's primary organization id (first membership), if any. */
+/**
+ * Organization that new calendar records for `userId` belong to: the active
+ * organization when `userId` is the signed-in requester (membership already
+ * verified by getTenantContext), otherwise the user's personal workspace
+ * (public booking pages, provider sync and other non-interactive paths).
+ */
 export async function getOrgId(userId: string): Promise<string | null> {
-  const membership = await prisma.membership.findFirst({
-    where: { userId },
-    orderBy: { createdAt: "asc" },
-    select: { organizationId: true },
-  });
-  return membership?.organizationId ?? null;
+  try {
+    const { getTenantContext } = await import("@/lib/server/tenant");
+    const ctx = await getTenantContext();
+    if (ctx && ctx.user.id === userId) return ctx.organization.id;
+  } catch {
+    // No request scope (tests, background work) — fall through.
+  }
+  const { personalOrganizationId } = await import("@/lib/server/tenant");
+  return personalOrganizationId(userId);
 }
 
 /**

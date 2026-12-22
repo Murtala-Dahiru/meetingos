@@ -107,6 +107,7 @@ export interface MeetingContext {
   record: {
     id: string;
     userId: string;
+    organizationId: string;
     title: string;
     purpose: string;
     status: string;
@@ -141,6 +142,7 @@ export async function loadMeetingContext(meetingRecordId: string): Promise<Meeti
     record: {
       id: row.id,
       userId: row.userId,
+      organizationId: row.organizationId,
       title: row.title,
       purpose: row.purpose,
       status: row.status,
@@ -211,8 +213,8 @@ export async function evaluateJoin(
     return { allowed: false, reason: "cancelled" };
   }
 
-  // Organizer / host always passes (their own meeting).
-  if (isOrganizer || requester.userId === ctx.record.userId) {
+  // Organizer (still an org member) / org admin always passes.
+  if (isOrganizer) {
     return { allowed: true };
   }
 
@@ -229,9 +231,12 @@ export async function evaluateJoin(
   if (blocked) return { allowed: false, reason: blocked.state === "removed" ? "removed" : "denied" };
 
   // Locked meetings reject everyone new (existing participants may reconnect).
+  // Revoked seats (removedAt) don't count: a removed org member re-joining by
+  // link is treated like anyone else (passcode, waiting room).
   const existingParticipant = await prisma.meetingParticipant.findFirst({
     where: {
       meetingRoomId: ctx.room.id,
+      removedAt: null,
       OR: [{ userId: requester.userId ?? "" }, { guestKey: requester.guestKey ?? "" }],
     },
   });

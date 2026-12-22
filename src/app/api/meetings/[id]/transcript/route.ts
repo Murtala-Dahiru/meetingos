@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser } from "@/lib/server/session";
 
@@ -20,7 +21,7 @@ export async function GET(
   const room = await prisma.meetingRoom.findUnique({
     where: { meetingRecordId },
     include: {
-      meetingRecord: { select: { userId: true } },
+      meetingRecord: { select: { userId: true, organizationId: true } },
       participants: true,
       transcripts: { orderBy: { offsetMs: "asc" } },
     },
@@ -29,7 +30,7 @@ export async function GET(
     return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
   }
   const isParticipant = room.participants.some((p) => p.userId === user.id);
-  const isOrganizer = room.meetingRecord.userId === user.id;
+  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
   if (!isParticipant && !isOrganizer) {
     return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
   }

@@ -7,6 +7,7 @@
  */
 
 import type { CalendarEvent } from "@prisma/client";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { decryptSecret, encryptSecret } from "@/lib/server/crypto";
 import { writeAudit } from "@/lib/server/audit";
@@ -231,7 +232,8 @@ export async function syncCalendarAccount(
         } else {
           const created = await prisma.calendarEvent.create({
             data: {
-              orgId: (await resolveOrgId(userId)) ?? "unknown",
+              // Events from a personal provider calendar are personal data.
+              orgId: await personalOrgFor(userId),
               ownerUserId: userId,
               calendarId: calendar.id,
               provider: account.provider,
@@ -326,9 +328,9 @@ export async function syncCalendarAccount(
   }
 }
 
-async function resolveOrgId(userId: string): Promise<string | null> {
-  const { getOrgId } = await import("./context");
-  return getOrgId(userId);
+async function personalOrgFor(userId: string): Promise<string> {
+  const { personalOrganizationId } = await import("@/lib/server/tenant");
+  return personalOrganizationId(userId);
 }
 
 /**
@@ -340,7 +342,7 @@ export async function pushEventToProvider(
   eventId: string,
 ): Promise<{ ok: true; providerEventId: string | null } | { ok: false; message: string }> {
   const event = await prisma.calendarEvent.findFirst({
-    where: { id: eventId, ownerUserId: userId },
+    where: { id: eventId, ...ownedEventsWhere(userId) },
     include: { calendar: { include: { account: true } }, participants: true },
   });
   if (!event || !event.calendar) return { ok: false, message: "The event is not on an external calendar." };
@@ -414,7 +416,7 @@ export async function pushEventToProvider(
 /** Pending/failed mappings for the user (surfaced in the calendar UI). */
 export async function getSyncIssues(userId: string) {
   return prisma.calendarProviderMapping.findMany({
-    where: { event: { ownerUserId: userId }, status: { not: "synced" } },
+    where: { event: { ...ownedEventsWhere(userId) }, status: { not: "synced" } },
     include: { event: { select: { id: true, title: true } } },
     orderBy: { updatedAt: "desc" },
     take: 20,

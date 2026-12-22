@@ -8,6 +8,7 @@
  */
 
 import { createHmac } from "node:crypto";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
 import { randomKey } from "@/lib/server/crypto";
 import { sendDraft } from "@/lib/server/inbox/operations";
@@ -54,7 +55,7 @@ export async function queueInvitations(
   kind: InvitationKind,
 ): Promise<{ ok: true; sent: number } | { ok: false; message: string }> {
   const event = await prisma.calendarEvent.findFirst({
-    where: { id: eventId, ownerUserId: userId, deletedAt: null },
+    where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null },
     include: { participants: true },
   });
   if (!event) return { ok: false, message: "Event not found." };

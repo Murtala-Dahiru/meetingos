@@ -5,6 +5,7 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { isActiveOrganizer } from "@/lib/server/tenant";
 
 export interface MeetingAccessResult {
   allowed: boolean;
@@ -17,10 +18,10 @@ export async function canSeeMeeting(
 ): Promise<MeetingAccessResult> {
   const record = await prisma.meetingRecord.findUnique({
     where: { id: meetingRecordId },
-    select: { userId: true },
+    select: { userId: true, organizationId: true },
   });
   if (!record) return { allowed: false, role: null };
-  if (record.userId === user.id) return { allowed: true, role: "organizer" };
+  if (await isActiveOrganizer(user.id, record)) return { allowed: true, role: "organizer" };
 
   const participant = await prisma.meetingParticipant.findFirst({
     where: { meetingRoom: { meetingRecordId }, userId: user.id, removedAt: null },

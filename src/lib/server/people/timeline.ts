@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/server/db";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import { accessibleMeetingIds } from "@/lib/server/ai/memory/retrieval";
 import { normalizeEmail, type TimelineEventType } from "./model";
 
@@ -142,7 +143,7 @@ export async function getRelationshipTimeline(
       where: {
         OR: [{ contactId: contact.id }, { emailAddress: { in: emails } }],
         event: {
-          ownerUserId: user.id,
+          ...ownedEventsWhere(user.id),
           deletedAt: null,
           startUtc: { gte: from ?? new Date(0), ...(upperBound ? { lt: upperBound } : {}) },
         },

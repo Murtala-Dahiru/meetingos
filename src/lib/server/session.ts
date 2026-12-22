@@ -88,7 +88,10 @@ async function provisionUser(claims: SessionClaims): Promise<SessionUser> {
         name: claims.name ?? fallbackName,
         emailVerifiedAt: new Date(),
         memberships: {
-          create: { role: "owner", organization: { create: { name: "Personal Workspace" } } },
+          create: {
+            role: "owner",
+            organization: { create: { name: "Personal Workspace", personal: true, createdById: claims.sub } },
+          },
         },
       },
     });

@@ -2,11 +2,22 @@
 
 import * as React from "react";
 
-/** The signed-in account, resolved on the server (null for guests). */
+export type OrgRole = "owner" | "admin" | "member";
+
+export interface OrgSummary {
+  organizationId: string;
+  name: string;
+  personal: boolean;
+  role: OrgRole;
+}
+
+/** The signed-in account and its organizations, resolved on the server (null for guests). */
 export interface Account {
   id: string;
   name: string;
   email: string;
+  activeOrganization: OrgSummary;
+  memberships: OrgSummary[];
 }
 
 const AccountContext = React.createContext<Account | null>(null);

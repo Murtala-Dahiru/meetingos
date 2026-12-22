@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser } from "@/lib/server/session";
+import { personalOrganizationId } from "@/lib/server/tenant";
 import { ensureMeetingRoom } from "@/lib/server/meetings/authorization";
 import { meetingAudit } from "@/lib/server/meetings/livekit";
 
@@ -35,6 +36,8 @@ export async function POST() {
   const record = await prisma.meetingRecord.create({
     data: {
       userId: user.id,
+      // A personal room is the user's own standing room: personal workspace.
+      organizationId: await personalOrganizationId(user.id),
       calendarEventId: null,
       origin: "personal",
       title: `${user.name.split(" ")[0]}'s meeting room`,

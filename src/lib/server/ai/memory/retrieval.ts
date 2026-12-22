@@ -15,6 +15,8 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { organizedMeetingsWhere } from "@/lib/server/tenant";
+import { isActiveOrganizer } from "@/lib/server/tenant";
 import type { ForeignMeetingAccess, MemorySourceType } from "./sources";
 import { getAccessibleForeignMeetings } from "./sources";
 
@@ -196,7 +198,7 @@ export async function accessibleMeetingIds(user: { id: string; email: string }):
   foreign: Map<string, ForeignMeetingAccess>;
 }> {
   const own = await prisma.meetingRecord.findMany({
-    where: { userId: user.id },
+    where: organizedMeetingsWhere(user.id),
     select: { id: true },
     take: 300,
     orderBy: { updatedAt: "desc" },
@@ -412,10 +414,10 @@ async function recheckHit(
   if (!hit.meetingRecordId) return true; // own inbox/calendar/contact content
   const record = await prisma.meetingRecord.findUnique({
     where: { id: hit.meetingRecordId },
-    select: { userId: true },
+    select: { userId: true, organizationId: true },
   });
   if (!record) return false;
-  if (record.userId === user.id) return true;
+  if (await isActiveOrganizer(user.id, record)) return true;
 
   // Foreign meeting: participant row (not removed) or live invitation.
   const participant = await prisma.meetingParticipant.findFirst({

@@ -8,6 +8,7 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import { logAiUsage } from "./gateway";
 import { groundedCompletion } from "./rag";
 import type { IntelSource } from "./meeting-intel";
@@ -172,7 +173,7 @@ export async function generateRelationshipBriefing(
     }),
     prisma.calendarEvent.findMany({
       where: {
-        ownerUserId: user.id,
+        ...ownedEventsWhere(user.id),
         deletedAt: null,
         startUtc: { gte: new Date() },
         participants: { some: { emailAddress: { in: emails } } },

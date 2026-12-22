@@ -9,6 +9,7 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { ownedEventsWhere } from "@/lib/server/tenant";
 import { logAiUsage, llmAvailable, runLlm } from "@/lib/server/inbox/ai/engine";
 import { computeSlots, type AvailabilityRuleData } from "@/lib/server/availability/engine";
 import { loadBusyIntervals } from "./busy";
@@ -319,7 +320,7 @@ export async function generateAgendaForEvent(
   eventId: string,
 ): Promise<{ ok: true; agenda: string[]; engine: "llm" | "extractive" } | { ok: false; message: string }> {
   const event = await prisma.calendarEvent.findFirst({
-    where: { id: eventId, ownerUserId: userId },
+    where: { id: eventId, ...ownedEventsWhere(userId) },
     include: { participants: true, conversation: { include: { messages: { orderBy: { sentAt: "asc" } } } } },
   });
   if (!event) return { ok: false, message: "Event not found." };
@@ -372,6 +373,7 @@ export async function generateAgendaForEvent(
     where: { calendarEventId: event.id },
     create: {
       userId,
+      organizationId: event.orgId,
       calendarEventId: event.id,
       title: event.title,
       purpose: event.description,
@@ -390,7 +392,7 @@ export async function meetingPrepSummary(
   eventId: string,
 ): Promise<{ ok: true; summary: string; sections: { label: string; lines: string[] }[] } | { ok: false; message: string }> {
   const event = await prisma.calendarEvent.findFirst({
-    where: { id: eventId, ownerUserId: userId },
+    where: { id: eventId, ...ownedEventsWhere(userId) },
     include: {
       participants: true,
       conversation: { select: { id: true, subject: true } },
@@ -419,7 +421,7 @@ export async function meetingPrepSummary(
   const participantEmails = event.participants.map((participant) => participant.emailAddress);
   const previousMeetings = await prisma.calendarEvent.findMany({
     where: {
-      ownerUserId: userId,
+      ...ownedEventsWhere(userId),
       id: { not: event.id },
       deletedAt: null,
       startUtc: { gte: new Date(Date.now() - 90 * 86_400_000), lte: event.startUtc },
@@ -498,8 +500,8 @@ export async function conflictResolutions(
   eventBId: string,
 ): Promise<ConflictResolution[]> {
   const [a, b] = await Promise.all([
-    prisma.calendarEvent.findFirst({ where: { id: eventAId, ownerUserId: userId } }),
-    prisma.calendarEvent.findFirst({ where: { id: eventBId, ownerUserId: userId } }),
+    prisma.calendarEvent.findFirst({ where: { id: eventAId, ...ownedEventsWhere(userId) } }),
+    prisma.calendarEvent.findFirst({ where: { id: eventBId, ...ownedEventsWhere(userId) } }),
   ]);
   if (!a || !b) return [];
 

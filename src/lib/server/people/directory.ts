@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/server/db";
+import { organizedMeetingsWhere } from "@/lib/server/tenant";
 import type { ContactSort } from "./model";
 import { labelKey } from "./model";
 
@@ -202,7 +203,7 @@ export async function getPeopleOverview(userId: string): Promise<PeopleOverview>
       include: { contact: { select: { id: true, name: true } } },
     }),
     prisma.meetingRecord.findMany({
-      where: { userId, status: "completed", updatedAt: { gte: since } },
+      where: { ...organizedMeetingsWhere(userId), status: "completed", updatedAt: { gte: since } },
       orderBy: { updatedAt: "desc" },
       take: 12,
       include: {
