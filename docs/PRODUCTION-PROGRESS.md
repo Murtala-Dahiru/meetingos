@@ -133,3 +133,10 @@ errors in the live room / workspace components remain (none introduced). `npm au
    tokens; evaluate Yjs for notes.
 4. Settings / onboarding persistence to the database.
 5. Integrations one at a time as credentials arrive (AI provider first).
+
+### Unit test record (checkpoint 1)
+
+`npx vitest run` against throwaway Postgres schemas on the Supabase project:
+**10/10 files, 102/102 tests passed** (2026-12-22). Earlier runs in this checkpoint failed
+on (a) the booking double-booking race — fixed with an advisory lock — and (b) session-pooler
+connection exhaustion from parallel workers — fixed by capping each worker's pool at 3.
