@@ -7,7 +7,7 @@ export default defineConfig({
     include: ["tests/unit/**/*.test.ts"],
     globalSetup: ["tests/unit/global-setup.ts"],
     setupFiles: ["tests/unit/setup.ts"],
-    testTimeout: 60_000,
+    testTimeout: 240_000, // DB tests run against remote Postgres; allow for WAN latency
     hookTimeout: 120_000,
   },
   resolve: {

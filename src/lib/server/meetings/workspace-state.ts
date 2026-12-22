@@ -51,8 +51,10 @@ export async function ensureWorkspaceScaffolding(meetingRecordId: string): Promi
 
   if (!existing) {
     const preset = roomPresetById(record.meetingKind);
-    await prisma.meetingWorkspace.create({
-      data: { meetingRecordId, defaultMode: preset.defaultMode },
+    await prisma.meetingWorkspace.upsert({
+      where: { meetingRecordId },
+      create: { meetingRecordId, defaultMode: preset.defaultMode },
+      update: {},
     });
   }
 
@@ -65,11 +67,17 @@ export async function ensureWorkspaceScaffolding(meetingRecordId: string): Promi
   if (!canvas) {
     const preset = roomPresetById(record.meetingKind);
     if (preset.canvasTemplate === "blank") {
-      await prisma.meetingCanvas.create({ data: { meetingRecordId, templateId: "blank" } });
+      await prisma.meetingCanvas.upsert({
+        where: { meetingRecordId },
+        create: { meetingRecordId, templateId: "blank" },
+        update: {},
+      });
     } else {
       const { canvasTemplateById } = await import("@/lib/workspace/canvas-templates");
       const template = canvasTemplateById(preset.canvasTemplate);
       const elements = template ? template.build() : [];
+      // Nested create can't be a native upsert; a concurrent opener that won
+      // the race leaves the canvas in place, so a unique violation is fine.
       await prisma.meetingCanvas.create({
         data: {
           meetingRecordId,
@@ -84,6 +92,8 @@ export async function ensureWorkspaceScaffolding(meetingRecordId: string): Promi
             })),
           },
         },
+      }).catch((error: { code?: string }) => {
+        if (error?.code !== "P2002") throw error;
       });
     }
   }

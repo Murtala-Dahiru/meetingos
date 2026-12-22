@@ -40,11 +40,23 @@ export async function ensureSchedulingPreference(userId: string) {
           bookingHeading: `Book time with ${user.name}`,
         },
       });
-    } catch {
+    } catch (error) {
+      // A concurrent request created this user's row first: use it.
+      const raced = await prisma.schedulingPreference.findUnique({ where: { userId } });
+      if (raced) return raced;
+      // Only a booking-slug collision is worth retrying with a new suffix.
+      if (!isUniqueViolation(error, "bookingSlug")) throw error;
       slug = `${base}-${randomKey(3).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 4)}`;
     }
   }
   throw new Error("Could not allocate a booking slug");
+}
+
+function isUniqueViolation(error: unknown, field: string): boolean {
+  const e = error as { code?: string; meta?: { target?: unknown } };
+  if (e?.code !== "P2002") return false;
+  const target = e.meta?.target;
+  return Array.isArray(target) ? target.includes(field) : String(target ?? "").includes(field);
 }
 
 function slugify(value: string): string {

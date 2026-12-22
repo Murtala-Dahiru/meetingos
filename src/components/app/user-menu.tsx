@@ -22,12 +22,13 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Tooltip } from "@/components/ui/tooltip";
 import { usePreferences } from "@/lib/preferences";
+import { useAccount } from "@/lib/account-context";
 import { routes } from "@/lib/routes";
 import { cn } from "@/lib/utils";
 
 /**
  * Account menu, anchored from the sidebar (desktop) and topbar (mobile).
- * Reads the profile from workspace preferences.
+ * Shows the signed-in account resolved on the server.
  */
 export function UserMenu({
   collapsed = false,
@@ -38,8 +39,9 @@ export function UserMenu({
 }) {
   const router = useRouter();
   const { preferences } = usePreferences();
-  const name = preferences.profile.name.trim() || "You";
-  const email = preferences.profile.email.trim() || "Personal workspace";
+  const account = useAccount();
+  const name = account?.name || preferences.profile.name.trim() || "Guest";
+  const email = account?.email || preferences.profile.email.trim() || "Not signed in";
 
   const showDetails = !collapsed && !compact;
 
@@ -103,7 +105,15 @@ export function UserMenu({
           MeetingOS website
         </DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" onSelect={() => router.push(routes.signIn)}>
+        <DropdownMenuItem
+          variant="destructive"
+          onSelect={async () => {
+            // End the Supabase session server-side, then leave the app.
+            await fetch("/api/auth/sign-out", { method: "POST" }).catch(() => undefined);
+            router.replace(routes.signIn);
+            router.refresh();
+          }}
+        >
           <LogOut aria-hidden="true" />
           Sign out
         </DropdownMenuItem>

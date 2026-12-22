@@ -378,8 +378,12 @@ export async function ensureMeetingRoom(meetingRecordId: string): Promise<string
   const existing = await prisma.meetingRoom.findUnique({ where: { meetingRecordId } });
   if (existing) return existing.id;
   const providerRoomId = providerRoomIdFor(meetingRecordId);
-  const room = await prisma.meetingRoom.create({
-    data: { meetingRecordId, providerRoomId, status: "reserved" },
+  // Atomic: concurrent first joins must not race into a unique violation.
+  const room = await prisma.meetingRoom.upsert({
+    where: { meetingRecordId },
+    create: { meetingRecordId, providerRoomId, status: "reserved" },
+    update: {},
+    select: { id: true },
   });
   return room.id;
 }

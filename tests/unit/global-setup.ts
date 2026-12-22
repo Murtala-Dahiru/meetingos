@@ -32,6 +32,8 @@ function withSchema(url: string, schema: string): string {
   const u = new URL(url);
   u.searchParams.delete("pgbouncer");
   u.searchParams.set("schema", schema);
+  // Session pooler client slots are limited; keep each worker's pool small.
+  u.searchParams.set("connection_limit", "3");
   return u.toString();
 }
 
