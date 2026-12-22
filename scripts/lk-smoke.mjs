@@ -1,0 +1,14 @@
+import { RoomServiceClient, AccessToken } from 'livekit-server-sdk';
+import { readFileSync } from 'node:fs';
+const env = Object.fromEntries(readFileSync('/home/z/my-project/.env','utf8').split('\n').filter(l=>l.includes('=')).map(l=>[l.slice(0,l.indexOf('=')).trim(), l.slice(l.indexOf('=')+1).split(' #')[0].trim()]));
+const c = new RoomServiceClient(env.LIVEKIT_URL, env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET);
+const room = await c.createRoom({ name: 'smoke_test_room', emptyTimeout: 30 });
+console.log('created room:', room.name, '| participants:', room.numParticipants);
+const t = new AccessToken(env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET, { identity: 'smoke_p1', name: 'Smoke Tester' });
+t.addGrant({ room: 'smoke_test_room', roomJoin: true, canPublish: true, canSubscribe: true });
+const jwt = await t.toJwt();
+console.log('token minted, length:', jwt.length, '| decodable grant payload:', JSON.parse(Buffer.from(jwt.split('.')[1], 'base64').toString()).video?.room === 'smoke_test_room');
+const rooms = await c.listRooms([]);
+console.log('rooms listed:', rooms.map(r=>r.name).join(','));
+await c.deleteRoom('smoke_test_room');
+console.log('room deleted OK');

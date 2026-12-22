@@ -1,0 +1,29 @@
+skills/
+node_modules/
+
+# Next.js
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# Misc
+.DS_Store
+*.pem
+npm-debug.log*
+
+# Local env files (the committed .env is a placeholder)
+.env*.local
+db/
+.data/
+src/generated/
+logs/
+
+# Secrets & local data (never commit)
+.env
+.env.*
+!.env.example
+prisma/*.db
+prisma/*.db-journal
+storage/
+*.log

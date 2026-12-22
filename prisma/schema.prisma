@@ -1,0 +1,2077 @@
+// MeetingOS — Phase 2 communication data foundation (Part 7).
+//
+// Conventions:
+// - Every user-owned row carries `userId` (or reaches it through its parent) and
+//   every query in src/lib/server scopes by it first. Cross-tenant and
+//   cross-user access is impossible by construction at the query layer.
+// - Provider-specific identifiers are kept alongside stable internal ids
+//   (`external*Id` columns, unique per connected account) so re-syncs are
+//   idempotent upserts, never duplicate rows.
+// - SQLite has no enums: status/kind columns are strings validated by the
+//   TypeScript unions in src/lib/inbox/model.ts.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/**
+ * ─── Identity (Phase 2 backend for the Phase 1 AuthGateway seam) ───────────
+ */
+
+model User {
+  meetingParticipants MeetingParticipant[]
+  id                  String               @id @default(cuid())
+  email               String               @unique
+  name                String
+  passwordHash        String
+  emailVerifiedAt     DateTime?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+
+  sessions               Session[]
+  memberships            Membership[]
+  connectedAccounts      ConnectedAccount[]
+  conversations          Conversation[]
+  inboxStates            InboxState[]
+  drafts                 Draft[]
+  followUps              FollowUp[]
+  contacts               Contact[]
+  notifications          Notification[]
+  auditEvents            AuditEvent[]
+  aiUsageLogs            AiUsageLog[]
+  // Phase 3 — Calendar & Scheduling
+  schedulingPreference   SchedulingPreference?
+  calendarAccounts       CalendarAccount[]
+  calendarEvents         CalendarEvent[]
+  meetingTypes           MeetingType[]
+  availabilityProfiles   AvailabilityProfile[]
+  availabilityExceptions AvailabilityException[]
+  eventReminders         EventReminder[]
+  meetingRecords         MeetingRecord[]
+  bookings               Booking[]
+  // Phase 6 — AI Intelligence & Connected Professional Memory
+  aiConversations  AiConversation[]
+  aiMemoryDocs      AiMemoryDoc[]
+  aiActivities      AiActivity[]
+  aiActionProposals AiActionProposal[]
+  aiPreference      AiPreference?
+  aiIndexJobs       AiIndexJob[]
+  // Phase 8 — People & Relationships
+  contactOrganizations ContactOrganization[]
+  contactTags          ContactTag[]
+  contactMergeRecords  ContactMergeRecord[]
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 — AI Intelligence & Connected Professional Memory
+//
+// The intelligence layer connects existing modules; it never duplicates them.
+// Canonical records stay authoritative — AI output is stored as clearly
+// labeled interpretations (AiMessage, MeetingArtifact) that can cite but
+// never silently overwrite facts.
+// ---------------------------------------------------------------------------
+
+/// One Copilot conversation thread. `contextType`/`contextId` capture where
+/// the user opened the assistant (module + optional entity), used to bias
+/// retrieval — never as an authorization shortcut.
+model AiConversation {
+  id          String   @id @default(cuid())
+  userId      String
+  title       String   @default("New conversation")
+  /// "global" | "home" | "inbox" | "calendar" | "meetings" | "people" | "meeting"
+  contextType String   @default("global")
+  /// Entity id in context (meeting record id, conversation id, contact id…).
+  contextId   String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user       User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages   AiMessage[]
+  proposals  AiActionProposal[]
+
+  @@index([userId, updatedAt])
+}
+
+/// One turn in a Copilot conversation. Assistant messages carry the citation
+/// registry (the exact sources the answer was grounded in) and the engine that
+/// produced it, so every claim stays traceable.
+model AiMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  /// "user" | "assistant"
+  role           String
+  content        String
+  /// Citation registry: [{ref:"S1", sourceType, sourceId, title, date, url, excerpt}]
+  citationsJson  String   @default("[]")
+  /// Retrieval snapshot: which source types were searched, how many hits.
+  contextJson    String   @default("{}")
+  /// "llm" | "unavailable" (honest degradation marker)
+  engine         String   @default("llm")
+  durationMs     Int?
+  /// "up" | "down" | null — user feedback on the answer
+  feedback       String?
+  feedbackNote   String?
+  createdAt      DateTime @default(now())
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+/// One indexed unit of professional memory. `ownerId` is whose memory this is
+/// (the user the doc is retrievable by); sources they can access through
+/// shared meetings are indexed per-user with their own visibility applied.
+/// `status`: "ok" | "stale" | "failed" | "excluded" (user opted the source out).
+model AiMemoryDoc {
+  id             String   @id @default(cuid())
+  ownerId        String
+  /// "meeting" | "agenda-item" | "decision" | "action" | "note" | "document"
+  /// | "transcript" | "message" | "event" | "contact" | "poll" | "question"
+  /// | "parking" | "outcome"
+  sourceType     String
+  sourceId       String
+  /// Meeting this source belongs to (for meeting-scoped retrieval + re-checks).
+  meetingRecordId String?
+  title          String
+  excerpt        String   @default("")
+  /// Normalized searchable text (lowercase, collapsed whitespace).
+  searchText     String
+  /// Type-specific metadata: status, owner names, dates, participants…
+  metaJson       String   @default("{}")
+  contentHash    String   @default("")
+  status         String   @default("ok")
+  sourceUpdatedAt DateTime
+  indexedAt      DateTime @default(now())
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@unique([ownerId, sourceType, sourceId])
+  @@index([ownerId, sourceType, status])
+  @@index([ownerId, meetingRecordId])
+}
+
+/// Durable indexing job (incremental | full | meeting). Idempotent by
+/// construction (upserts keyed on ownerId+sourceType+sourceId); retried up to
+/// 3 attempts with the last error recorded for visibility.
+model AiIndexJob {
+  id        String   @id @default(cuid())
+  ownerId   String
+  /// "incremental" | "full" | "meeting"
+  kind      String
+  /// For "meeting" jobs: the meeting record id.
+  paramId   String?
+  status    String   @default("pending")
+  attempts  Int      @default(0)
+  lastError String   @default("")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+
+  @@index([ownerId, status, createdAt])
+}
+
+/// Append-only AI activity history (what the assistant did, for/with whom).
+model AiActivity {
+  id         String   @id @default(cuid())
+  userId     String
+  /// "copilot" | "search" | "brief" | "summary" | "catchup" | "draft"
+  /// | "inbox-ai" | "action" | "memory"
+  feature    String
+  action     String
+  detailJson String   @default("{}")
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/// A structured, human-approved AI action proposal. The model proposes; the
+/// user decides; execution re-validates permissions server-side. Nothing here
+/// ever executes on creation.
+model AiActionProposal {
+  id             String    @id @default(cuid())
+  userId         String
+  conversationId String?
+  /// "agenda-item" | "action" | "decision-draft" | "email-draft" | "brief"
+  /// | "follow-up"
+  kind           String
+  title          String
+  /// Typed payload for the kind (validated at execution).
+  payloadJson    String
+  /// "proposed" | "approved" | "rejected" | "executed" | "failed"
+  status         String    @default("proposed")
+  resultJson     String    @default("{}")
+  targetRef      String    @default("")
+  createdAt      DateTime  @default(now())
+  decidedAt      DateTime?
+  executedAt     DateTime?
+
+  user         User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation AiConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status, createdAt])
+}
+
+/// Per-user AI preferences. Explicit settings only — no inferred sensitive
+/// characteristics. `memoryEnabled` false stops both indexing and retrieval.
+model AiPreference {
+  userId          String   @id
+  /// "concise" | "standard" | "detailed"
+  responseLength  String   @default("standard")
+  /// "bullets" | "narrative" | "hybrid"
+  briefingStyle   String   @default("bullets")
+  language        String   @default("en")
+  memoryEnabled   Boolean  @default(true)
+  updatedAt       DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Session {
+  // The cookie stores a random token; only its SHA-256 hash is persisted.
+  id        String   @id
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model Organization {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships Membership[]
+}
+
+model Membership {
+  id             String   @id @default(cuid())
+  userId         String
+  organizationId String
+  role           String   @default("member") // "owner" | "admin" | "member"
+  createdAt      DateTime @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+}
+
+/**
+ * ─── Connected accounts & synchronization ──────────────────────────────────
+ */
+
+model ConnectedAccount {
+  id                String    @id @default(cuid())
+  userId            String
+  // "dev" (development mailbox) | "gmail" | "outlook"
+  provider          String
+  // Provider's own account id (Gmail/OAuth sub, Outlook mailbox id, dev handle)
+  externalAccountId String
+  emailAddress      String
+  displayName       String
+  // "connected" | "syncing" | "needs-reconnect" | "error" | "disconnected"
+  status            String    @default("connected")
+  colorToken        String    @default("brand") // list accent for provider chips
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  lastSyncAt        DateTime?
+  lastSyncError     String?
+  // True while the account's mailbox content is explicitly labeled sample data.
+  isDevelopment     Boolean   @default(false)
+
+  user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connection    ProviderConnection?
+  syncCursors   SyncCursor[]
+  syncJobs      SyncJob[]
+  conversations Conversation[]
+  messages      Message[]
+  drafts        Draft[]
+
+  @@unique([userId, provider, externalAccountId])
+  @@index([userId])
+}
+
+/// OAuth credential state for a connected account. Tokens are AES-256-GCM
+/// encrypted at rest (src/lib/server/crypto.ts) and never leave the server.
+model ProviderConnection {
+  id                 String    @id @default(cuid())
+  connectedAccountId String    @unique
+  accessTokenCipher  String?
+  refreshTokenCipher String?
+  tokenExpiresAt     DateTime?
+  grantedScopes      String    @default("")
+  status             String    @default("active") // "active" | "revoked" | "expired"
+  revokedAt          DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+}
+
+model SyncCursor {
+  id                 String   @id @default(cuid())
+  connectedAccountId String
+  key                String // e.g. "history" | "pageToken" | "deltaLink"
+  value              String
+  updatedAt          DateTime @updatedAt
+
+  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+
+  @@unique([connectedAccountId, key])
+}
+
+model SyncJob {
+  id                 String    @id @default(cuid())
+  connectedAccountId String
+  // "initial" | "incremental" | "reconcile"
+  kind               String
+  // "queued" | "running" | "succeeded" | "failed"
+  status             String
+  fetched            Int       @default(0)
+  upserted           Int       @default(0)
+  removed            Int       @default(0)
+  error              String?
+  startedAt          DateTime  @default(now())
+  finishedAt         DateTime?
+
+  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+
+  @@index([connectedAccountId, startedAt])
+}
+
+/**
+ * ─── Conversations & messages ──────────────────────────────────────────────
+ */
+
+model Conversation {
+  id                 String   @id @default(cuid())
+  userId             String
+  connectedAccountId String
+  provider           String
+  // Provider thread id (Gmail threadId, Outlook conversationId, dev thread id)
+  externalThreadId   String
+  subject            String
+  // Denormalized for fast list rendering; participants remain on messages.
+  senderName         String
+  senderEmail        String
+  snippet            String
+  messageCount       Int      @default(0)
+  hasAttachments     Boolean  @default(false)
+  lastMessageAt      DateTime
+  firstMessageAt     DateTime
+  // Provider-side folder: "inbox" | "sent". Drafts live in the Draft table.
+  folder             String   @default("inbox")
+  // Monotonic provider version when available (Gmail historyId); used for
+  // AI cache keys and stale-detection.
+  sourceVersion      String   @default("")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  account         ConnectedAccount           @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+  user            User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messages        Message[]
+  drafts          Draft[]
+  followUps       FollowUp[]
+  inboxStates     InboxState[]
+  prioritySignals PrioritySignal[]
+  aiSummaries     AISummary[]
+  relationships   ConversationRelationship[]
+  calendarEvents  CalendarEvent[]
+
+  @@unique([connectedAccountId, externalThreadId])
+  @@index([userId, lastMessageAt])
+  @@index([userId, folder, lastMessageAt])
+  @@index([userId, connectedAccountId, lastMessageAt])
+}
+
+/// User triage state, kept separate from synced provider data so local
+/// actions (read/star/archive) never fight the sync engine.
+model InboxState {
+  id               String    @id @default(cuid())
+  userId           String
+  conversationId   String
+  isRead           Boolean   @default(false)
+  isStarred        Boolean   @default(false)
+  archivedAt       DateTime?
+  snoozedUntil     DateTime?
+  // "boost" | "mute" | null — user override of the priority engine
+  priorityOverride String?
+  lastViewedAt     DateTime?
+  updatedAt        DateTime  @updatedAt
+  createdAt        DateTime  @default(now())
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, conversationId])
+  @@index([userId, archivedAt])
+  @@index([userId, isRead])
+}
+
+model Message {
+  id                 String   @id @default(cuid())
+  conversationId     String
+  connectedAccountId String
+  externalMessageId  String
+  headerMessageId    String?
+  inReplyToHeader    String?
+  sentAt             DateTime
+  // True when the author is the account owner (used by reply heuristics).
+  isFromOwner        Boolean  @default(false)
+  bodySource         String   @default("text") // "text" | "html"
+  bodyPlain          String
+  // Sanitized at ingest (src/lib/server/sanitize.ts) — never raw provider HTML.
+  bodyHtmlSanitized  String?
+  snippet            String
+  signature          String?
+  sizeBytes          Int      @default(0)
+  syncVersion        String   @default("")
+  createdAt          DateTime @default(now())
+
+  conversation     Conversation         @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  connectedAccount ConnectedAccount     @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+  participants     MessageParticipant[]
+  attachments      Attachment[]
+
+  @@unique([connectedAccountId, externalMessageId])
+  @@index([conversationId, sentAt])
+}
+
+model MessageParticipant {
+  id           String  @id @default(cuid())
+  messageId    String
+  role         String // "from" | "to" | "cc" | "bcc"
+  name         String
+  emailAddress String
+  contactId    String?
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+  @@index([emailAddress])
+}
+
+model Attachment {
+  id         String  @id @default(cuid())
+  messageId  String
+  filename   String
+  mimeType   String
+  sizeBytes  Int     @default(0)
+  storageKey String
+  isInline   Boolean @default(false)
+  contentId  String?
+
+  message Message @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId])
+}
+
+/**
+ * ─── Compose & send ────────────────────────────────────────────────────────
+ */
+
+model Draft {
+  id                 String    @id @default(cuid())
+  userId             String
+  connectedAccountId String
+  conversationId     String?
+  replyToMessageId   String?
+  // "to" | "reply" | "reply-all" | "forward"
+  composeKind        String    @default("to")
+  toAddresses        String    @default("[]") // JSON array
+  ccAddresses        String    @default("[]")
+  bccAddresses       String    @default("[]")
+  subject            String    @default("")
+  bodyPlain          String    @default("")
+  // "draft" | "scheduled" | "sending" | "sent" | "failed"
+  state              String    @default("draft")
+  scheduledAt        DateTime?
+  sentAt             DateTime?
+  sentMessageId      String?
+  // Stable key used to prevent duplicate sends on retry (unique, sparse).
+  sendKey            String?   @unique
+  errorMessage       String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+  conversation     Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+
+  @@index([userId, state, updatedAt])
+}
+
+/**
+ * ─── Intelligence (explainable, grounded) ──────────────────────────────────
+ */
+
+/// One deterministic priority signal. The engine writes these; the UI shows
+/// them verbatim so prioritization is always explainable.
+model PrioritySignal {
+  id              String   @id @default(cuid())
+  conversationId  String
+  kind            String // see PRIORITY_SIGNAL_KINDS in model.ts
+  weight          Int
+  detail          String
+  sourceMessageId String?
+  detectedAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+}
+
+/// Cached, grounded AI output. Reused until the source version changes — no
+/// repeated model calls for identical content. Null conversation = a
+/// workspace-level artifact (daily briefing).
+model AISummary {
+  id             String   @id @default(cuid())
+  conversationId String?
+  kind           String // "short" | "detailed" | "key-points" | "requests" | "questions" | "deadlines" | "next-steps" | "briefing"
+  sourceVersion  String
+  engine         String // "llm" | "extractive"
+  content        String
+  modelId        String?
+  durationMs     Int      @default(0)
+  createdAt      DateTime @default(now())
+
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, kind, sourceVersion])
+}
+
+/// Follow-ups: confirmed commitments, AI-suggested candidates, and
+/// user-created reminders share one auditable record.
+model FollowUp {
+  id              String    @id @default(cuid())
+  userId          String
+  conversationId  String?
+  sourceMessageId String?
+  // "confirmed" (user committed) | "ai-suggested" (detected, unconfirmed) | "user" (manual reminder)
+  origin          String
+  title           String
+  detail          String?
+  dueAt           DateTime?
+  // "open" | "done" | "dismissed" | "snoozed"
+  status          String    @default("open")
+  snoozedUntil    DateTime?
+  completedAt     DateTime?
+  completionNotes String?
+  // Stable key for idempotent re-detection (origin ai-suggested only).
+  dedupeKey       String?
+  // Phase 8 — optional person link so People follow-ups flow into the
+  // relationship view and Home priorities without a second task system.
+  contactId       String?
+  /// Due-reminder dedupe marker for the existing notification engine.
+  reminderNotifiedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  contact      Contact?     @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, status, dueAt])
+  @@index([userId, origin, status])
+  @@index([userId, contactId])
+}
+
+/// Typed links between a conversation and related entities. Meeting links
+/// store the future Calendar module's reference (Phase 3 contract).
+model ConversationRelationship {
+  id                    String   @id @default(cuid())
+  conversationId        String
+  // "contact" | "meeting" | "conversation" | "commitment"
+  relatedType           String
+  contactId             String?
+  relatedConversationId String?
+  meetingRef            String?
+  meetingTitle          String?
+  meetingWhen           String?
+  note                  String?
+  createdAt             DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+}
+
+/**
+ * ─── People (identity resolution by exact email — never speculative) ──────
+ */
+
+/**
+ * ─── Cross-module plumbing ─────────────────────────────────────────────────
+ */
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  kind      String // "inbox" | "follow-up" | "sync" | "system"
+  title     String
+  body      String?
+  href      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+}
+
+/// Privacy-aware audit trail. Metadata never includes message bodies or
+/// credential material — only action names, targets, and outcomes.
+model AuditEvent {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String // "auth.sign-in", "account.connect", "message.send", …
+  targetType String?
+  targetId   String?
+  outcome    String   @default("success") // "success" | "denied" | "error"
+  metadata   String   @default("{}") // JSON, scrubbed
+  createdAt  DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, createdAt])
+  @@index([action, createdAt])
+}
+
+/// Per-request AI cost accounting (Part 4.6).
+model AiUsageLog {
+  id          String   @id @default(cuid())
+  userId      String
+  feature     String // "summary" | "reply" | "briefing"
+  engine      String
+  inputChars  Int      @default(0)
+  outputChars Int      @default(0)
+  durationMs  Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}
+
+/**
+ * ─── Phase 3 — Calendar & Intelligent Scheduling ───────────────────────────
+ */
+//
+// Conventions carried over from Phase 2:
+// - Every user-owned row reaches `userId` directly or through its parent;
+//   queries scope by userId first. `orgId` adds tenant isolation for shared
+//   rows (events, bookings).
+// - Provider identifiers (`providerEventId`, `externalCalendarId`) are unique
+//   per calendar so re-syncs are idempotent upserts, never duplicates.
+// - SQLite has no enums: status/kind columns are strings validated by the
+//   TypeScript unions in src/lib/calendar/model.ts.
+// - Recurrence is stored as explicit columns on the series event (one row per
+//   series) plus EventException patches — occurrences are expanded in
+//   src/lib/server/calendar/recurrence.ts so "edit this occurrence" never
+//   duplicates unrelated rows.
+// - Time instants are UTC (Prisma DateTime); each event keeps its intended
+//   IANA time zone for wall-clock display and DST-correct recurrence.
+
+/// A connected calendar account (development calendar, Google, or Outlook).
+/// OAuth tokens are AES-256-GCM encrypted at rest (src/lib/server/crypto.ts).
+model CalendarAccount {
+  id                 String    @id @default(cuid())
+  userId             String
+  // "dev" (development calendar) | "google" | "outlook"
+  provider           String
+  externalAccountId  String
+  emailAddress       String
+  displayName        String
+  // "connected" | "syncing" | "needs-reconnect" | "error" | "disconnected"
+  status             String    @default("connected")
+  colorToken         String    @default("brand")
+  accessTokenCipher  String?
+  refreshTokenCipher String?
+  tokenExpiresAt     DateTime?
+  grantedScopes      String    @default("")
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  lastSyncAt         DateTime?
+  lastSyncError      String?
+  // True while the account's content is explicitly labeled sample data.
+  isDevelopment      Boolean   @default(false)
+
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  calendars Calendar[]
+
+  @@unique([userId, provider, externalAccountId])
+  @@index([userId])
+}
+
+/// One calendar inside an account (Google/Outlook can hold many). A null
+/// `calendarId` on an event means the MeetingOS internal personal calendar.
+model Calendar {
+  id                 String    @id @default(cuid())
+  calendarAccountId  String
+  externalCalendarId String
+  displayName        String
+  colorToken         String    @default("brand")
+  isPrimary          Boolean   @default(false)
+  // User's per-calendar visibility toggle (client-side filter, stored here).
+  isHidden           Boolean   @default(false)
+  isWritable         Boolean   @default(true)
+  // Incremental sync cursor (Google syncToken / Graph deltaLink).
+  syncToken          String?
+  syncTokenUpdatedAt DateTime?
+  lastSyncedAt       DateTime?
+  lastSyncError      String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  account           CalendarAccount    @relation(fields: [calendarAccountId], references: [id], onDelete: Cascade)
+  events            CalendarEvent[]
+  calendarSyncState CalendarSyncState?
+
+  @@unique([calendarAccountId, externalCalendarId])
+  @@index([calendarAccountId])
+}
+
+/// A calendar event. Series events expand at read time; externally synced
+/// instances are concrete rows (providerEventId unique per calendar).
+model CalendarEvent {
+  id                 String    @id @default(cuid())
+  orgId              String
+  ownerUserId        String
+  // Null = MeetingOS internal personal calendar (never synced outward).
+  calendarId         String?
+  // "meetingos" | "dev" | "google" | "outlook"
+  provider           String    @default("meetingos")
+  providerEventId    String?
+  // Series identity: the original occurrence instant an exception patches.
+  seriesParentId     String?
+  title              String
+  description        String    @default("")
+  location           String    @default("")
+  // "quick-call" | "one-on-one" | "client" | "strategy" | "consultation" |
+  // "interview" | "team" | "custom" | "other"
+  meetingKind        String    @default("other")
+  // "none" | "meetingos" | "google-meet" | "teams" | "zoom"
+  videoProvider      String    @default("none")
+  videoUrl           String?
+  startUtc           DateTime
+  endUtc             DateTime
+  isAllDay           Boolean   @default(false)
+  timeZone           String    @default("UTC")
+  // "busy" | "free"
+  showAs             String    @default("busy")
+  // "confirmed" | "tentative" | "cancelled"
+  status             String    @default("confirmed")
+  // "private" hides title/details from other members' free/busy lookups.
+  visibility         String    @default("default")
+  // Recurrence (series row only): local wall time in `timeZone`.
+  recurrenceFreq     String? // "daily" | "weekly" | "monthly"
+  recurrenceInterval Int       @default(1)
+  recurrenceByDay    String? // "MO,WE,FR"
+  recurrenceCount    Int?
+  recurrenceUntil    String? // inclusive local date "2027-03-31"
+  // "user" | "booking" | "sync" | "assistant" | "inbox"
+  source             String    @default("user")
+  conversationId     String?
+  deletedAt          DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  owner         User                      @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  calendar      Calendar?                 @relation(fields: [calendarId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  conversation  Conversation?             @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  participants  EventParticipant[]
+  exceptions    EventException[]
+  reminders     EventReminder[]
+  mappings      CalendarProviderMapping[]
+  bookings      Booking[]
+  meetingRecord MeetingRecord?
+
+  @@unique([calendarId, providerEventId])
+  @@index([ownerUserId, startUtc])
+  @@index([ownerUserId, status, startUtc])
+  @@index([calendarId, startUtc])
+  @@index([conversationId])
+}
+
+/// Per-occurrence edits of a series: cancellations and field patches applied
+/// at expansion time. `occurrenceStartUtc` is the original series instant.
+model EventException {
+  id                 String   @id @default(cuid())
+  seriesEventId      String
+  occurrenceStartUtc DateTime
+  // "cancelled" | "modified"
+  kind               String
+  // JSON patch of overridden fields (title/startUtc/endUtc/location/description).
+  patchJson          String   @default("{}")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  seriesEvent CalendarEvent @relation(fields: [seriesEventId], references: [id], onDelete: Cascade)
+
+  @@unique([seriesEventId, occurrenceStartUtc])
+}
+
+/// Meeting participants and their RSVP state. Provider-confirmed responses
+/// keep rsvpSource "provider"; "unknown" is never shown as a response.
+model EventParticipant {
+  id           String    @id @default(cuid())
+  eventId      String
+  emailAddress String
+  name         String
+  // "organizer" | "required" | "optional"
+  role         String    @default("required")
+  // "accepted" | "declined" | "tentative" | "pending" | "unknown"
+  rsvp         String    @default("pending")
+  rsvpSource   String    @default("unknown") // "provider" | "meetingos" | "unknown"
+  rsvpAt       DateTime?
+  contactId    String?
+
+  event   CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  contact Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@unique([eventId, emailAddress])
+  @@index([emailAddress])
+}
+
+model Contact {
+  id                String    @id @default(cuid())
+  userId            String
+  emailAddress      String
+  name              String
+  organization      String?
+  title             String?
+  isStarred         Boolean   @default(false)
+  notes             String?
+  lastInteractionAt DateTime?
+  // Phase 8 — People & Relationships. Contact stays the canonical person
+  // record; the columns below add profile depth, archival and merge recovery.
+  phone             String?
+  location          String?
+  avatarToken       String    @default("brand")
+  archivedAt        DateTime?
+  /// Where this record first appeared: "inbox" | "calendar" | "manual" | "import".
+  source            String    @default("inbox")
+  /// Set when this contact was merged into another; the row stays (archived)
+  /// so merges stay reversible via ContactMergeRecord snapshots.
+  mergedIntoId      String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user              User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  eventParticipants EventParticipant[]
+  mergedInto        Contact?              @relation("ContactMerges", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom        Contact[]             @relation("ContactMerges")
+  identities        ContactIdentity[]
+  affiliations      ContactAffiliation[]
+  tagAssignments    ContactTagAssignment[]
+  contactNotes      ContactNote[]
+  followUps         FollowUp[]
+
+  @@unique([userId, emailAddress])
+  @@index([userId, isStarred])
+  @@index([userId, archivedAt])
+  @@index([userId, name])
+}
+
+/// Bookable meeting types on the public booking page.
+model MeetingType {
+  id                      String   @id @default(cuid())
+  userId                  String
+  slug                    String
+  name                    String
+  description             String   @default("")
+  durationMinutes         Int
+  location                String   @default("")
+  videoProvider           String   @default("none")
+  colorToken              String   @default("brand")
+  availabilityProfileId   String?
+  // JSON array of {id, label, required, kind: "text"|"paragraph"}
+  questionsJson           String   @default("[]")
+  confirmationMessage     String   @default("")
+  cancelNoticeMinutes     Int      @default(60)
+  rescheduleNoticeMinutes Int      @default(120)
+  isActive                Boolean  @default(true)
+  sortOrder               Int      @default(0)
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+
+  user     User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile  AvailabilityProfile? @relation(fields: [availabilityProfileId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  bookings Booking[]
+
+  @@unique([userId, slug])
+  @@index([userId, isActive])
+}
+
+/// An availability profile (General Meetings, Client Calls, Interviews…).
+model AvailabilityProfile {
+  id                  String   @id @default(cuid())
+  userId              String
+  name                String
+  description         String   @default("")
+  // Null = the user's scheduling-preference time zone.
+  timeZone            String?
+  bufferBeforeMinutes Int      @default(0)
+  bufferAfterMinutes  Int      @default(0)
+  minimumNoticeHours  Int      @default(2)
+  maximumAdvanceDays  Int      @default(30)
+  dailyBookingLimit   Int?
+  isDefault           Boolean  @default(false)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  rules        AvailabilityRule[]
+  meetingTypes MeetingType[]
+
+  @@index([userId])
+}
+
+/// Working windows per weekday. endMinute < startMinute crosses midnight
+/// (overnight availability, e.g. 20:00–02:00 for distributed teams).
+model AvailabilityRule {
+  id          String @id @default(cuid())
+  profileId   String
+  weekday     Int // 0 (Sunday) … 6 (Saturday)
+  startMinute Int
+  endMinute   Int
+
+  profile AvailabilityProfile @relation(fields: [profileId], references: [id], onDelete: Cascade)
+
+  @@unique([profileId, weekday, startMinute])
+}
+
+/// Date overrides: time off, holidays, extra free windows.
+model AvailabilityException {
+  id        String   @id @default(cuid())
+  userId    String
+  // "busy" (block) | "free" (unblock) | "holiday" | "time-off"
+  kind      String
+  title     String   @default("")
+  startUtc  DateTime
+  endUtc    DateTime
+  note      String?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, startUtc])
+}
+
+/// A confirmed guest booking from the public page. The manage token is a
+/// random value; only its SHA-256 hash is stored and it expires.
+model Booking {
+  id                String   @id @default(cuid())
+  orgId             String
+  organizerUserId   String
+  meetingTypeId     String
+  eventId           String
+  // Denormalized conflict-scan anchor; the event row is authoritative.
+  eventStartUtc     DateTime
+  guestName         String
+  guestEmail        String
+  guestTimeZone     String
+  // JSON array of {questionId, label, answer}
+  responsesJson     String   @default("[]")
+  // "confirmed" | "cancelled" | "rescheduled"
+  status            String   @default("confirmed")
+  manageTokenHash   String   @unique
+  tokenExpiresAt    DateTime
+  previousBookingId String?
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  organizer   User          @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
+  meetingType MeetingType   @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
+  event       CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  previous    Booking?      @relation("RescheduleChain", fields: [previousBookingId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  chain       Booking[]     @relation("RescheduleChain")
+
+  @@index([organizerUserId, eventStartUtc])
+  @@index([meetingTypeId, status])
+}
+
+/// Per-user reminders. `dueAt` is computed at save time; delivery happens on
+/// authenticated activity (calendar/home load) — deduped via deliveredAt.
+model EventReminder {
+  id            String    @id @default(cuid())
+  userId        String
+  eventId       String
+  // "minutes-before" | "at-start"
+  kind          String
+  minutesBefore Int?
+  dueAt         DateTime
+  deliveredAt   DateTime?
+  readAt        DateTime?
+  createdAt     DateTime  @default(now())
+
+  user  User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  event CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([userId, dueAt, deliveredAt])
+}
+
+/// Calendar-side scheduling preferences and the public booking identity.
+model SchedulingPreference {
+  id                           String   @id @default(cuid())
+  userId                       String   @unique
+  timeZone                     String   @default("UTC")
+  // "sunday" | "monday"
+  weekStartsOn                 String   @default("monday")
+  // "day" | "week" | "month" | "agenda"
+  defaultView                  String   @default("week")
+  bookingSlug                  String   @unique
+  bookingTitle                 String   @default("")
+  bookingHeading               String   @default("Book time with me")
+  bookingBio                   String   @default("")
+  bookingAvatarUrl             String?
+  showOrganization             Boolean  @default(true)
+  defaultMeetingTypeId         String?
+  defaultAvailabilityProfileId String?
+  updatedAt                    DateTime @updatedAt
+  createdAt                    DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Push/pull bookkeeping per external event mapping so a locally created
+/// booking that fails to reach the provider is surfaced, never silently lost.
+model CalendarProviderMapping {
+  id              String    @id @default(cuid())
+  eventId         String
+  provider        String
+  providerEventId String?
+  calendarId      String
+  // "push" (local → provider) | "pull" (provider → local)
+  direction       String
+  // "pending" | "synced" | "failed"
+  status          String    @default("pending")
+  attempts        Int       @default(0)
+  lastError       String?
+  lastAttemptedAt DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  event CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId, provider])
+  @@index([status, updatedAt])
+}
+
+/// Per-calendar incremental sync health (mirrors Phase 2's SyncCursor/SyncJob
+/// roles, calendar-scoped). Audit history lives in the shared AuditEvent
+/// table with `calendar.*` actions — no parallel audit model.
+model CalendarSyncState {
+  id         String    @id @default(cuid())
+  calendarId String    @unique
+  status     String    @default("idle") // "idle" | "running" | "ok" | "failed"
+  kind       String    @default("incremental") // "initial" | "incremental" | "webhook"
+  lastRunAt  DateTime?
+  lastError  String?
+  fetched    Int       @default(0)
+  upserted   Int       @default(0)
+  removed    Int       @default(0)
+  updatedAt  DateTime  @updatedAt
+  createdAt  DateTime  @default(now())
+
+  calendar Calendar @relation(fields: [calendarId], references: [id], onDelete: Cascade)
+}
+
+/// The canonical meeting record (Part 11). One row per scheduled meeting;
+/// `calendarEventId` is 1:1 when the meeting came from Calendar.
+model MeetingRecord {
+  id                String    @id @default(cuid())
+  userId            String
+  // Null = instant/personal meeting with no calendar event.
+  calendarEventId   String?   @unique
+  title             String
+  purpose           String    @default("")
+  // "scheduled" | "completed" | "cancelled"
+  status            String    @default("scheduled")
+  scheduledStartUtc DateTime?
+  // JSON array of agenda item strings
+  agendaJson        String    @default("[]")
+  prepNotes         String    @default("")
+  // "calendar" | "inbox" | "assistant" | "manual"
+  source            String    @default("calendar")
+  // "instant" | "personal" | "scheduled" (UI labeling only; origin marker)
+  origin            String    @default("scheduled")
+  // Phase 5: recurring series this occurrence belongs to (nullable).
+  seriesId          String?
+  // Phase 5: occurrence index within the series (1-based, label only).
+  occurrenceIndex   Int?
+  /// Phase 5 room preset: "executive" | "strategy" | "team" | "client" | "sales"
+  /// | "interview" | "review" | "brainstorm" | "workshop" | "board" | "one-on-one" | "training"
+  meetingKind       String    @default("team")
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  calendarEvent CalendarEvent?       @relation(fields: [calendarEventId], references: [id], onDelete: Cascade)
+  series        MeetingSeries?       @relation(fields: [seriesId], references: [id], onDelete: SetNull)
+  room          MeetingRoom?
+  accessPolicy  MeetingAccessPolicy?
+  invitations   MeetingInvitation[]
+  workspace     MeetingWorkspace?
+  agendaItems   MeetingAgendaItem[]
+  documents     MeetingDocument[]
+  noteDocs      MeetingNoteDoc[]
+  canvas        MeetingCanvas?
+  decisions     MeetingDecision[]
+  actions       MeetingAction[]
+  polls         MeetingPoll[]
+  questions     MeetingQuestion[]
+  parkingItems  MeetingParkingItem[]
+  roomEvents    MeetingRoomEvent[]
+  outcome       MeetingOutcome?
+
+  @@index([userId, scheduledStartUtc])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 — Native Meetings & Video Conferencing
+//
+// MeetingRecord remains the canonical meeting identity (created by Calendar,
+// Inbox, assistant, or the Meetings module). The entities below attach the
+// real media room, participants, sessions, chat, recordings, transcripts and
+// audit trail to that same record — never a duplicate meeting entity.
+// ---------------------------------------------------------------------------
+
+/// The LiveKit media room bound to a canonical MeetingRecord. Created lazily
+/// when the room is first needed (instant meeting, scheduled meeting ready,
+/// or first join) and reserved server-side. `providerRoomId` maps the
+/// canonical meeting to the media provider's room identity.
+model MeetingRoom {
+  id              String    @id @default(cuid())
+  meetingRecordId String    @unique
+  /// Media provider room name — the only value ever sent to the provider.
+  providerRoomId  String    @unique
+  provider        String    @default("livekit")
+  /// "reserved" | "active" | "ended" | "expired"
+  status          String    @default("reserved")
+  /// Room closed by the provider or host; no joins after this instant.
+  endedAt         DateTime?
+  /// Hard expiry — the room stops being joinable even if still "active".
+  expiresAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  meetingRecord MeetingRecord        @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  participants  MeetingParticipant[]
+  sessions      MeetingSession[]
+  chatMessages  MeetingChatMessage[]
+  recordings    MeetingRecording[]
+  transcripts   MeetingTranscript[]
+  artifacts     MeetingArtifact[]
+  admissions    MeetingAdmission[]
+  auditEvents   MeetingAuditEvent[]
+
+  @@index([status])
+}
+
+/// A person admitted to the meeting: member (authenticated MeetingOS user) or
+/// guest (display-name-only). Identity is server-issued and stable per user
+/// per meeting; guests get a signed cookie so they cannot swap identities
+/// mid-meeting. Roles are enforced server-side when minting LiveKit grants.
+model MeetingParticipant {
+  id              String    @id @default(cuid())
+  meetingRoomId   String
+  /// Authenticated user id (null for guests).
+  userId          String?
+  /// Stable per-meeting identity for guests (cookie-signed).
+  guestKey        String?
+  name            String
+  /// "host" | "cohost" | "participant" | "guest"
+  role            String    @default("participant")
+  /// Set when the user joined; cleared on leave. Participants persist after
+  /// the meeting for workspace history.
+  joinedAt        DateTime?
+  leftAt          DateTime?
+  /// Host/co-hosts can admit, remove, force-mute, lock, end.
+  canPublish      Boolean   @default(true)
+  canPublishData  Boolean   @default(true)
+  /// Set by host "mute request" — advisory, shown in participant's UI.
+  muteRequestedAt DateTime?
+  removedAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  meetingRoom  MeetingRoom          @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+  user         User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
+  sessions     MeetingSession[]
+  chatMessages MeetingChatMessage[]
+  transcripts  MeetingTranscript[]
+
+  @@unique([meetingRoomId, userId])
+  @@unique([meetingRoomId, guestKey])
+  @@index([meetingRoomId, role])
+  @@index([userId])
+}
+
+/// One browser connection of a participant. A participant may reconnect
+/// (network drop, device switch, refresh) — each attempt is its own row so
+/// the workspace can show real attendance and the app can distinguish
+/// "left" from "reconnecting".
+model MeetingSession {
+  id               String    @id @default(cuid())
+  meetingRoomId    String
+  participantId    String
+  /// "prejoin" | "connecting" | "connected" | "reconnecting" | "left" | "kicked"
+  state            String    @default("connecting")
+  identity         String    @unique // LiveKit identity for this session
+  audioEnabled     Boolean   @default(false)
+  videoEnabled     Boolean   @default(false)
+  screenEnabled    Boolean   @default(false)
+  joinedAt         DateTime  @default(now())
+  leftAt           DateTime?
+  disconnectReason String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  meetingRoom MeetingRoom        @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+  participant MeetingParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRoomId, state])
+  @@index([participantId])
+}
+
+/// Waiting-room / admission state, kept separate from admitted participants.
+/// `deniedAt`/`removedAt` make host decisions durable and auditable.
+model MeetingAdmission {
+  id            String    @id @default(cuid())
+  meetingRoomId String
+  /// Authenticated user id (null for guests).
+  userId        String?
+  guestKey      String?
+  name          String
+  /// "waiting" | "admitted" | "denied" | "removed"
+  state         String    @default("waiting")
+  requestedAt   DateTime  @default(now())
+  admittedAt    DateTime?
+  deniedAt      DateTime?
+  removedAt     DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  meetingRoom MeetingRoom @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+
+  @@unique([meetingRoomId, guestKey])
+  @@index([meetingRoomId, state])
+}
+
+/// Meeting-scoped access policy on the canonical record: waiting room,
+/// passcode, lock, guest policy. Server-side enforced on every join.
+model MeetingAccessPolicy {
+  id                 String   @id @default(cuid())
+  meetingRecordId    String   @unique
+  /// Guests must wait for host admission.
+  waitingRoomEnabled Boolean  @default(true)
+  /// Optional passcode (stored hashed — never in links by default).
+  passcodeHash       String?
+  /// Once the host is in, new participants cannot join.
+  lockAtStart        Boolean  @default(false)
+  /// Guests may join without accounts.
+  guestsAllowed      Boolean  @default(true)
+  /// Who can share screen: "everyone" | "host-only" | "host-and-cohost"
+  screenSharePolicy  String   @default("everyone")
+  /// Who can chat: "everyone" | "host-only" | "host-and-cohost"
+  chatPolicy         String   @default("everyone")
+  updatedAt          DateTime @updatedAt
+  createdAt          DateTime @default(now())
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+}
+
+/// A durable invitation row (also drives "Meeting Invitations" on Home).
+model MeetingInvitation {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  email           String
+  /// "pending" | "accepted" | "declined" | "revoked"
+  status          String    @default("pending")
+  invitedByUserId String
+  invitedAt       DateTime  @default(now())
+  respondedAt     DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+
+  @@unique([meetingRecordId, email])
+  @@index([email])
+}
+
+/// Persisted meeting chat (also relayed in real time over the LiveKit data
+/// channel for instant delivery). Persisting here keeps chat consistent
+/// across reconnects and available in the workspace afterwards.
+model MeetingChatMessage {
+  id            String   @id @default(cuid())
+  meetingRoomId String
+  participantId String
+  body          String
+  /// Milliseconds since meeting start, for ordered replay.
+  seq           BigInt
+  /// Phase 5: contextual reference — "agenda" | "decision" | "action" | "document" | "canvas" | "note".
+  refType       String?
+  refId         String?
+  createdAt     DateTime @default(now())
+
+  meetingRoom MeetingRoom        @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+  participant MeetingParticipant @relation(fields: [participantId], references: [id], onDelete: Cascade)
+
+  @@unique([meetingRoomId, seq])
+  @@index([meetingRoomId, createdAt])
+}
+
+/// Cloud/room egress recordings created via LiveKit. `storagePath` points at
+/// the stored file; `status` reflects real egress progress (never a fake
+/// indicator): "requested" | "starting" | "active" | "completed" | "failed".
+model MeetingRecording {
+  id                String    @id @default(cuid())
+  meetingRoomId     String
+  egressId          String?   @unique
+  requestedByUserId String
+  status            String    @default("requested")
+  startedAt         DateTime?
+  endedAt           DateTime?
+  durationMs        BigInt?
+  /// Local storage path (served only through authorized playback API).
+  storagePath       String?
+  fileSizeBytes     BigInt?
+  mimeType          String    @default("video/mp4")
+  errorDetail       String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  meetingRoom MeetingRoom @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRoomId, status])
+}
+
+/// Opt-in transcription. Rows are written by the ASR pipeline as segments
+/// finalize; speaker attribution comes from the LiveKit identity mapping.
+model MeetingTranscript {
+  id            String   @id @default(cuid())
+  meetingRoomId String
+  participantId String?
+  /// Monotonic offset from meeting start, milliseconds.
+  offsetMs      BigInt
+  text          String
+  /// "partial" | "final"
+  final         Boolean  @default(true)
+  createdAt     DateTime @default(now())
+
+  meetingRoom MeetingRoom         @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+  participant MeetingParticipant? @relation(fields: [participantId], references: [id], onDelete: SetNull)
+
+  @@index([meetingRoomId, offsetMs])
+}
+
+/// Typed AI-artifact hook (summaries, decisions, action items …) — Phase 5/6
+/// fill these; Phase 4 reserves the association so records link cleanly.
+model MeetingArtifact {
+  id            String   @id @default(cuid())
+  meetingRoomId String
+  /// "summary" | "key-points" | "decisions" | "action-items" | "open-questions" | "follow-ups"
+  kind          String
+  /// "pending" | "ready" | "failed"
+  status        String   @default("pending")
+  contentJson   String   @default("null")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  meetingRoom MeetingRoom @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRoomId, kind])
+}
+
+/// Append-only security/ops audit for meeting actions (auth, joins, host
+/// actions, recording consent, token issuance). Distinct from the general
+/// AuditEvent so meeting ops stay queryable in one place.
+model MeetingAuditEvent {
+  id            String   @id @default(cuid())
+  meetingRoomId String?
+  actorUserId   String?
+  action        String
+  outcome       String   @default("success")
+  detailJson    String   @default("{}")
+  ip            String?
+  createdAt     DateTime @default(now())
+
+  meetingRoom MeetingRoom? @relation(fields: [meetingRoomId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRoomId, createdAt])
+  @@index([action, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5 — The Intelligent Digital Meeting Room
+//
+// Everything in Phase 5 belongs to the existing Meetings module and attaches
+// to the canonical MeetingRecord identity (never a duplicate meeting entity).
+// The workspace — agenda, notes, documents, canvas, decisions, actions,
+// polls, questions, parking lot, timeline, outcomes — stays available before,
+// during and after the live video session.
+// ---------------------------------------------------------------------------
+
+/// A recurring meeting series. Each occurrence stays its own MeetingRecord
+/// (own history, own workspace); the series links them for the Passport.
+model MeetingSeries {
+  id         String   @id @default(cuid())
+  title      String
+  purpose    String   @default("")
+  ownerId    String
+  /// Human-readable recurrence, e.g. "Weekly on Tuesdays" (label only).
+  recurrence String   @default("")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  meetings MeetingRecord[]
+
+  @@index([ownerId])
+}
+
+/// Live-room coordination state for one meeting: default mode (from the room
+/// preset), the agenda pointer, the shared timer, facilitator and canvas
+/// focus. Durable — survives the video session.
+model MeetingWorkspace {
+  id                 String   @id @default(cuid())
+  meetingRecordId    String   @unique
+  /// Initial room mode: "conversation" | "collaboration" | "presentation"
+  defaultMode        String   @default("conversation")
+  activeAgendaItemId String?
+  /// Shared timer state JSON: {kind, running, startedAtMs, durationMs, remainingMs}
+  timerJson          String   @default("null")
+  /// The designated facilitator (userId). Null = host facilitates.
+  facilitatorUserId  String?
+  /// "bring everyone to frame" pointer for the canvas.
+  canvasFocusFrameId String?
+  /// Shared stage state JSON: {kind, documentId, page, presenterName}.
+  stageJson          String   @default("null")
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRecordId])
+}
+
+/// One structured agenda item. `position` orders items; status tracks the
+/// live flow. Items link to the decisions, actions and documents produced
+/// while discussing them.
+model MeetingAgendaItem {
+  id                String   @id @default(cuid())
+  meetingRecordId   String
+  position          Int      @default(0)
+  title             String
+  description       String   @default("")
+  presenterUserId   String?
+  presenterName     String   @default("")
+  timeAllocationMin Int?
+  /// "low" | "normal" | "high"
+  priority          String   @default("normal")
+  /// "planned" | "active" | "done" | "parked"
+  status            String   @default("planned")
+  notes             String   @default("")
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  meetingRecord MeetingRecord     @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  decisions     MeetingDecision[]
+  actions       MeetingAction[]
+  documents     MeetingDocument[]
+  questions     MeetingQuestion[]
+
+  @@index([meetingRecordId, position])
+}
+
+/// A document or external link attached to the meeting. Uploads are stored
+/// under storage/ and served only through the authorized download API.
+model MeetingDocument {
+  id              String   @id @default(cuid())
+  meetingRecordId String
+  /// "upload" | "link"
+  kind            String
+  name            String
+  /// External URL (links) or authorized API path (uploads).
+  url             String   @default("")
+  storageKey      String?
+  mimeType        String   @default("")
+  fileSizeBytes   BigInt?
+  /// "participants" | "hosts" — server-enforced on preview/download.
+  accessLevel     String   @default("participants")
+  pinned          Boolean  @default(false)
+  uploadedById    String?
+  uploaderName    String   @default("")
+  agendaItemId    String?
+  decisionId      String?
+  actionId        String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  meetingRecord     MeetingRecord          @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  agendaItem        MeetingAgendaItem?     @relation(fields: [agendaItemId], references: [id], onDelete: SetNull)
+  annotations       MeetingDocAnnotation[]
+  meetingDecision   MeetingDecision?       @relation(fields: [meetingDecisionId], references: [id])
+  meetingDecisionId String?
+
+  @@index([meetingRecordId])
+}
+
+/// Page-specific annotation on a meeting document. Never mutates the
+/// original file — annotations are stored as structured data.
+model MeetingDocAnnotation {
+  id         String   @id @default(cuid())
+  documentId String
+  /// 1-based page/slide number (0 = whole document).
+  page       Int      @default(1)
+  /// "highlight" | "comment" | "ink"
+  kind       String
+  /// { color, text, quote, rects?, path? }
+  dataJson   String
+  authorId   String?
+  authorName String
+  createdAt  DateTime @default(now())
+
+  document MeetingDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, page])
+}
+
+/// A notes document: one shared doc per meeting plus per-user private docs.
+model MeetingNoteDoc {
+  id              String   @id @default(cuid())
+  meetingRecordId String
+  /// "shared" | "private"
+  visibility      String   @default("shared")
+  /// Owner of a private doc; null for the shared doc.
+  ownerId         String?
+  /// "meeting" | "preparation" | "followup"
+  category        String   @default("meeting")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  meetingRecord MeetingRecord         @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  blocks        MeetingNoteBlock[]
+  snapshots     MeetingNoteSnapshot[]
+
+  @@index([meetingRecordId, visibility])
+}
+
+/// One block of a notes document. Blocks are the unit of real-time editing
+/// and conflict detection: every write carries the version it was based on,
+/// and the server rejects stale writes (no silent lost updates).
+model MeetingNoteBlock {
+  id            String    @id @default(cuid())
+  docId         String
+  position      Int       @default(0)
+  /// "heading" | "subheading" | "paragraph" | "bullet" | "check" | "quote"
+  type          String    @default("paragraph")
+  text          String    @default("")
+  checked       Boolean   @default(false)
+  /// Incremented on every accepted write; writers must send baseVersion.
+  version       Int       @default(0)
+  updatedById   String?
+  updatedByName String    @default("")
+  deletedAt     DateTime?
+  updatedAt     DateTime  @updatedAt
+
+  doc MeetingNoteDoc @relation(fields: [docId], references: [id], onDelete: Cascade)
+
+  @@index([docId, position])
+}
+
+/// Named point-in-time copy of a notes document for version history.
+model MeetingNoteSnapshot {
+  id          String   @id @default(cuid())
+  docId       String
+  blocksJson  String
+  savedById   String?
+  savedByName String
+  label       String   @default("")
+  createdAt   DateTime @default(now())
+
+  doc MeetingNoteDoc @relation(fields: [docId], references: [id], onDelete: Cascade)
+
+  @@index([docId, createdAt])
+}
+
+/// The collaborative canvas bound to one meeting (1:1). Elements are stored
+/// individually so two participants can edit different objects at the same
+/// time without conflicts; snapshots give version recovery.
+model MeetingCanvas {
+  id              String   @id @default(cuid())
+  meetingRecordId String   @unique
+  /// Monotonic canvas version — incremented on every applied op batch.
+  version         Int      @default(0)
+  /// Seeded template id (templates stay editable).
+  templateId      String   @default("blank")
+  /// Image binaries referenced by canvas elements: { fileId: dataURL }.
+  filesJson       String   @default("{}")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  meetingRecord MeetingRecord           @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  elements      MeetingCanvasElement[]
+  snapshots     MeetingCanvasSnapshot[]
+
+  @@index([meetingRecordId])
+}
+
+/// One canvas object keyed by its stable Excalidraw element id. `version`
+/// drives per-object last-writer-wins for concurrent edits of the SAME
+/// object (different objects never conflict).
+model MeetingCanvasElement {
+  id            String    @id @default(cuid())
+  canvasId      String
+  elementId     String
+  dataJson      String
+  version       Int       @default(1)
+  deletedAt     DateTime?
+  updatedById   String?
+  updatedByName String    @default("")
+  updatedAt     DateTime  @updatedAt
+
+  canvas MeetingCanvas @relation(fields: [canvasId], references: [id], onDelete: Cascade)
+
+  @@unique([canvasId, elementId])
+}
+
+/// Full canvas snapshot for version recovery ("restore canvas as of …").
+model MeetingCanvasSnapshot {
+  id           String   @id @default(cuid())
+  canvasId     String
+  elementsJson String
+  savedByName  String
+  createdAt    DateTime @default(now())
+
+  canvas MeetingCanvas @relation(fields: [canvasId], references: [id], onDelete: Cascade)
+
+  @@index([canvasId, createdAt])
+}
+
+/// A structured decision record with its full lifecycle and audit trail.
+model MeetingDecision {
+  id               String    @id @default(cuid())
+  meetingRecordId  String
+  title            String
+  description      String    @default("")
+  proposedById     String?
+  proposedByName   String    @default("")
+  /// The person accountable for executing the decision.
+  ownerId          String?
+  ownerName        String    @default("")
+  agendaItemId     String?
+  alternatives     String    @default("")
+  rationale        String    @default("")
+  /// "proposed" | "under-discussion" | "pending-approval" | "approved" | "rejected" | "deferred" | "superseded"
+  status           String    @default("proposed")
+  outcome          String    @default("")
+  decidedAt        DateTime?
+  supersededById   String?
+  /// "none" | "yesno" | "multiple" — voting attached to this decision.
+  votingMode       String    @default("none")
+  /// Anonymous voting when true.
+  anonymousVoting  Boolean   @default(false)
+  /// When true, only formal DecisionApproval rows move it to approved.
+  requiresApproval Boolean   @default(false)
+  /// "open" | "internal" — internal decisions are hidden from guests.
+  visibility       String    @default("open")
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  meetingRecord MeetingRecord      @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  agendaItem    MeetingAgendaItem? @relation(fields: [agendaItemId], references: [id], onDelete: SetNull)
+  approvals     DecisionApproval[]
+  actions       MeetingAction[]
+  documents     MeetingDocument[]
+  meetingPolls  MeetingPoll[]
+
+  @@index([meetingRecordId, status])
+}
+
+/// A formal approval record — who approved/rejected/abstained, when, with
+/// what note. Approval identity is server-verified (session or admitted
+/// participant), never client-claimed.
+model DecisionApproval {
+  id           String   @id @default(cuid())
+  decisionId   String
+  approverId   String?
+  approverName String
+  /// "approve" | "reject" | "abstain"
+  action       String
+  note         String   @default("")
+  createdAt    DateTime @default(now())
+
+  decision MeetingDecision @relation(fields: [decisionId], references: [id], onDelete: Cascade)
+
+  @@index([decisionId, createdAt])
+}
+
+/// A trackable action/commitment. Assistant-proposed actions stay proposals
+/// until a human accepts them — no unverified AI suggestions become
+/// obligations.
+model MeetingAction {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  title           String
+  description     String    @default("")
+  ownerId         String?
+  ownerName       String    @default("")
+  creatorId       String?
+  creatorName     String    @default("")
+  dueAt           DateTime?
+  /// "low" | "normal" | "high" | "urgent"
+  priority        String    @default("normal")
+  /// "proposed" | "assigned" | "accepted" | "blocked" | "completed" | "cancelled"
+  status          String    @default("proposed")
+  blockedReason   String    @default("")
+  completionNote  String    @default("")
+  completedAt     DateTime?
+  completedById   String?
+  decisionId      String?
+  agendaItemId    String?
+  /// "human" | "assistant" — assistant proposals require human confirmation.
+  source          String    @default("human")
+  reopenedCount   Int       @default(0)
+  /// "open" | "internal" — internal actions are hidden from guests.
+  visibility      String    @default("open")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  meetingRecord MeetingRecord        @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  decision      MeetingDecision?     @relation(fields: [decisionId], references: [id], onDelete: SetNull)
+  agendaItem    MeetingAgendaItem?   @relation(fields: [agendaItemId], references: [id], onDelete: SetNull)
+  events        MeetingActionEvent[]
+
+  @@index([meetingRecordId, status])
+  @@index([ownerId])
+}
+
+/// Append-only action audit trail: comments, acceptances, progress updates,
+/// blocks, completions, reopens, reassignments.
+model MeetingActionEvent {
+  id         String   @id @default(cuid())
+  actionId   String
+  /// "comment" | "accept" | "progress" | "block" | "unblock" | "complete" | "reopen" | "reassign" | "reschedule"
+  kind       String
+  actorId    String?
+  actorName  String
+  text       String   @default("")
+  detailJson String   @default("{}")
+  createdAt  DateTime @default(now())
+
+  action MeetingAction @relation(fields: [actionId], references: [id], onDelete: Cascade)
+
+  @@index([actionId, createdAt])
+}
+
+/// A poll (or explicit decision vote) in the meeting.
+model MeetingPoll {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  question        String
+  /// "multiple" | "yesno"
+  kind            String    @default("multiple")
+  /// [{id,label}] for multiple choice.
+  optionsJson     String    @default("[]")
+  anonymous       Boolean   @default(false)
+  /// "open" | "closed"
+  status          String    @default("open")
+  deadlineAt      DateTime?
+  closedAt        DateTime?
+  createdById     String?
+  createdByName   String
+  decisionId      String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  meetingRecord MeetingRecord     @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  decision      MeetingDecision?  @relation(fields: [decisionId], references: [id], onDelete: SetNull)
+  votes         MeetingPollVote[]
+
+  @@index([meetingRecordId, status])
+}
+
+/// One vote per poll per identity (member or guest).
+model MeetingPollVote {
+  id        String   @id @default(cuid())
+  pollId    String
+  /// userId (members) or participant id (guests) — server-derived.
+  voterKey  String
+  voterName String   @default("")
+  optionId  String
+  createdAt DateTime @default(now())
+
+  poll MeetingPoll @relation(fields: [pollId], references: [id], onDelete: Cascade)
+
+  @@unique([pollId, voterKey])
+}
+
+/// A participant-submitted question for the Q&A / discussion queue.
+model MeetingQuestion {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  text            String
+  authorId        String?
+  authorName      String
+  /// "open" | "answered" | "dismissed"
+  status          String    @default("open")
+  answeredAt      DateTime?
+  agendaItemId    String?
+  upvotes         Int       @default(0)
+  createdAt       DateTime  @default(now())
+
+  meetingRecord MeetingRecord      @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  agendaItem    MeetingAgendaItem? @relation(fields: [agendaItemId], references: [id], onDelete: SetNull)
+
+  @@index([meetingRecordId, status])
+}
+
+/// Parking lot — off-topic items captured for later, never silently lost.
+model MeetingParkingItem {
+  id              String   @id @default(cuid())
+  meetingRecordId String
+  text            String
+  raisedById      String?
+  raisedByName    String
+  /// "parked" | "agenda" | "action" | "thread" | "dismissed"
+  status          String   @default("parked")
+  convertedKind   String?
+  convertedId     String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRecordId, status])
+}
+
+/// Activity timeline: one row per meeting event (joins, decisions, actions,
+/// polls, documents, recording, timer…) feeding the live activity feed and
+/// the after-meeting recap.
+model MeetingRoomEvent {
+  id              String   @id @default(cuid())
+  meetingRecordId String
+  kind            String
+  actorId         String?
+  actorName       String   @default("")
+  text            String   @default("")
+  detailJson      String   @default("{}")
+  createdAt       DateTime @default(now())
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRecordId, createdAt])
+}
+
+/// End-of-meeting outcome record: composed summary, review state and
+/// follow-up status (recap delivery goes through the Inbox).
+model MeetingOutcome {
+  id                  String    @id @default(cuid())
+  meetingRecordId     String    @unique
+  summary             String    @default("")
+  /// "none" | "drafted" | "sent"
+  followUpStatus      String    @default("none")
+  followUpSentAt      DateTime?
+  reviewJson          String    @default("{}")
+  reviewedAt          DateTime?
+  recapConversationId String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+
+  @@index([meetingRecordId])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 — People & Relationships
+//
+// Contact (above) remains the canonical person record — extended, never
+// duplicated. Everything here is user-owned and userId-scoped first, like the
+// rest of the schema. The internal Organization/Membership tenant model is a
+// different concept entirely: a ContactOrganization is a professional entity
+// the user does business with, never a MeetingOS tenant, and no automatic
+// mapping between the two exists.
+//
+// Identity resolution stays exact-match (email/phone/provider id) — never
+// speculative name-based merging. Merges are user-confirmed, snapshotted in
+// ContactMergeRecord and reversible.
+// ---------------------------------------------------------------------------
+
+/// One identity of a person: an email address, a phone number, or a provider
+/// contact id. Multiple identities per person are the norm (work + personal
+/// email, multiple orgs). The (userId, kind, value) unique constraint makes a
+/// single identity point at exactly one contact per user — the database-level
+/// guarantee behind duplicate detection.
+model ContactIdentity {
+  id         String    @id @default(cuid())
+  userId     String
+  contactId  String
+  /// "email" | "phone" | "provider-id"
+  kind       String
+  /// Normalized: lowercase email, digits-only phone, provider id as-is.
+  value      String
+  /// "work" | "personal" | "mobile" | "other"
+  label      String    @default("work")
+  /// Where this identity was observed: "inbox" | "calendar" | "meetings" | "manual" | "import"
+  source     String    @default("manual")
+  /// Free-form provenance (provider thread, invitation, import row…).
+  sourceRef  String    @default("")
+  isPrimary  Boolean   @default(false)
+  lastSeenAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, kind, value])
+  @@index([contactId])
+  @@index([userId, kind])
+}
+
+/// A professional organization associated with contacts and interactions —
+/// a client, partner or vendor entity. Deliberately separate from the
+/// internal tenant Organization model.
+model ContactOrganization {
+  id          String   @id @default(cuid())
+  userId      String
+  name        String
+  /// Normalized name (case/space-insensitive) for idempotent lookups.
+  nameKey     String
+  website     String?
+  industry    String?
+  description String   @default("")
+  phone       String?
+  email       String?
+  location    String?
+  logoToken   String   @default("brand")
+  notes       String   @default("")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user         User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  affiliations ContactAffiliation[]
+
+  @@unique([userId, nameKey])
+  @@index([userId])
+}
+
+/// A person's role at an organization. `endDate` null = current role; a person
+/// can hold several affiliations (current + previous) across organizations.
+model ContactAffiliation {
+  id             String    @id @default(cuid())
+  contactId      String
+  organizationId String
+  title          String    @default("")
+  startDate      DateTime?
+  /// Null = current role.
+  endDate        DateTime?
+  isPrimary      Boolean   @default(false)
+  notes          String    @default("")
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  contact      Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organization ContactOrganization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([contactId, organizationId])
+  @@index([organizationId])
+}
+
+/// A user-defined relationship tag (Client, Partner, Advisor…). Never assigned
+/// automatically — people are never auto-classified into categories.
+model ContactTag {
+  id         String   @id @default(cuid())
+  userId     String
+  label      String
+  /// Normalized label, unique per user.
+  labelKey   String
+  colorToken String   @default("brand")
+  createdAt  DateTime @default(now())
+
+  user        User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignments ContactTagAssignment[]
+
+  @@unique([userId, labelKey])
+}
+
+/// Tag ↔ contact assignment.
+model ContactTagAssignment {
+  id        String   @id @default(cuid())
+  contactId String
+  tagId     String
+  createdAt DateTime @default(now())
+
+  contact Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  tag     ContactTag @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@unique([contactId, tagId])
+  @@index([tagId])
+}
+
+/// An explicit professional note about a person. Private notes are visible
+/// only to their author; shared notes are workspace-level context. Every edit
+/// preserves the prior body in ContactNoteVersion for history.
+model ContactNote {
+  id         String   @id @default(cuid())
+  contactId  String
+  authorId   String
+  /// "private" | "shared"
+  visibility String   @default("private")
+  body       String
+  pinned     Boolean  @default(false)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  contact  Contact              @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  versions ContactNoteVersion[]
+
+  @@index([contactId, updatedAt])
+}
+
+/// Prior body of a note, kept on every edit (version history).
+model ContactNoteVersion {
+  id      String   @id @default(cuid())
+  noteId  String
+  body    String
+  savedAt DateTime @default(now())
+
+  note ContactNote @relation(fields: [noteId], references: [id], onDelete: Cascade)
+
+  @@index([noteId, savedAt])
+}
+
+/// One executed contact merge: what was merged into what, why, and the full
+/// pre-merge snapshot needed to reverse it. The merged contact row survives
+/// (archived, mergedIntoId set) so history stays traceable.
+model ContactMergeRecord {
+  id                 String    @id @default(cuid())
+  userId             String
+  survivingContactId String
+  mergedContactId    String
+  /// "duplicate-identity" | "manual"
+  reason             String    @default("manual")
+  /// { contact: {...}, moved: { identities: [...], affiliations: [...], … } }
+  snapshotJson       String
+  mergedAt           DateTime  @default(now())
+  reversedAt         DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, mergedAt])
+  @@index([survivingContactId])
+}
