@@ -10,6 +10,7 @@ import { execSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import pg from "pg";
 
 function loadEnv(): Record<string, string> {
   try {
@@ -34,10 +35,37 @@ function withSchema(url: string, schema: string): string {
   u.searchParams.set("schema", schema);
   // Session pooler client slots are limited; keep each worker's pool small.
   u.searchParams.set("connection_limit", "3");
+  // Races queue up for those connections, and the database can be far away.
+  u.searchParams.set("pool_timeout", "60");
   return u.toString();
 }
 
-export default function setup() {
+/**
+ * One connection, one batch: the same SQL Prisma would run, without a round
+ * trip for each of its several hundred statements. Errors are reported without
+ * the address, which contains the password.
+ */
+async function runSql(url: string, sql: string): Promise<void> {
+  const u = new URL(url);
+  const client = new pg.Client({
+    host: u.hostname,
+    port: Number(u.port || 5432),
+    user: decodeURIComponent(u.username),
+    password: decodeURIComponent(u.password),
+    database: u.pathname.slice(1),
+    ssl: /^(localhost|127\.0\.0\.1)$/.test(u.hostname) ? undefined : { rejectUnauthorized: false },
+  });
+  try {
+    await client.connect();
+    await client.query(sql);
+  } catch (error) {
+    throw new Error(`Test database: ${error instanceof Error ? error.message : "failed"}`);
+  } finally {
+    await client.end().catch(() => undefined);
+  }
+}
+
+export default async function setup() {
   const base = process.env.TEST_DATABASE_URL ?? process.env.DIRECT_URL ?? loadEnv().DIRECT_URL;
   if (!base) throw new Error("Set DIRECT_URL (or TEST_DATABASE_URL) to run database tests.");
 
@@ -47,13 +75,25 @@ export default function setup() {
   process.env.DIRECT_URL = url;
   process.env.APP_ENCRYPTION_KEY ??= "dGVzdC1vbmx5LWVuY3J5cHRpb24ta2V5LTMyLWJ5dGVzLWR1bW15IQ==";
 
-  execSync("npx prisma db push --skip-generate", { stdio: "pipe", env: { ...process.env } });
+  // Worked out from the schema file alone; no database is involved.
+  const tables = execSync("npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script", {
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    maxBuffer: 32 * 1024 * 1024,
+  }).replace(/^CREATE SCHEMA.*$/m, "");
+  // The checks and triggers of these migrations are part of what is tested.
+  const guards = ["20261223120000_communicate", "20261224150000_unified_identity", "20261224210000_settings"].map((name) => {
+    const migration = readFileSync(path.join(process.cwd(), `prisma/migrations/${name}/migration.sql`), "utf8");
+    return migration.slice(migration.indexOf("-- GUARDS START"), migration.indexOf("-- GUARDS END"));
+  });
+  if (/\bpublic\./.test([tables, ...guards].join("\n").replace(/--.*$/gm, ""))) throw new Error("The test schema's SQL names the public schema. Refusing to run it.");
+  await runSql(base, [`CREATE SCHEMA "${schema}"; SET search_path = "${schema}", extensions;`, tables, ...guards].join("\n"));
 
-  return () => {
-    execSync(`npx prisma db execute --stdin --url "${base}"`, {
-      input: `DROP SCHEMA IF EXISTS "${schema}" CASCADE;`,
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env },
-    });
+  return async () => {
+    try {
+      await runSql(base, `DROP SCHEMA IF EXISTS "${schema}" CASCADE;`);
+    } catch {
+      console.error(`The test schema ${schema} couldn't be removed. Drop it by hand.`);
+    }
   };
 }

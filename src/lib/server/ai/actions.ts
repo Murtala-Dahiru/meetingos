@@ -19,6 +19,7 @@
  */
 
 import { prisma } from "@/lib/server/db";
+import { reportError } from "@/lib/server/report-error";
 import { canSeeMeeting } from "./memory/access";
 import { logAiUsage } from "./gateway";
 
@@ -287,9 +288,10 @@ export async function executeProposal(
       targetRef: `/inbox?followUp=${followUp.id}`,
     };
   } catch (error) {
+    reportError(error, { kind: "request", where: "ai.action" });
     return {
       ok: false,
-      message: error instanceof Error ? `Execution failed: ${error.message}` : "Execution failed.",
+      message: "That didn't work. Try again.",
     };
   }
 }

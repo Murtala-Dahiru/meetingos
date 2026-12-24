@@ -1,113 +1,315 @@
 @import "tailwindcss";
 
+/* Dark mode is class-driven (html.dark), set before paint by the theme script
+   in the root layout. */
+@custom-variant dark (&:where(.dark, .dark *):not(:where(.force-light, .force-light *)));
+
 /* ─────────────────────────────────────────────────────────────────────────────
-   MeetingOS design tokens
-   Light-first, near-black ink on white/soft-neutral surfaces, refined indigo
-   accent. Every component consumes these tokens — no hard-coded visual values
-   in component code.
+   MeetingOS design system (rules: docs/DESIGN-SYSTEM.md)
+
+   Principles
+   · Ink, not paint. Neutral surfaces and near-black ink carry the interface;
+     colour is reserved for meaning (focus, selection, intelligence, status).
+   · One accent. Cobalt marks interactivity and MeetingOS intelligence. No
+     per-module colours.
+   · Semantic tokens only. Components use background/surface/foreground/border
+     and the brand/status ramps; the dark theme re-maps those ramps so that
+     "brand-50 = tinted fill" and "brand-700 = readable accent text" hold in
+     both themes.
+
+   Surfaces (light → dark)
+     surface         app canvas behind content          #f6f7f9 → #0c0e12
+     background      cards, panels, sidebar, inputs     #ffffff → #13151a
+     surface-strong  hover fills, wells, segmented bg   #eceef2 → #1f222a
+     elevated        popovers, menus, dialogs           #ffffff → #1a1d24
    ───────────────────────────────────────────────────────────────────────────── */
 
 @theme {
-  /* Brand — refined indigo */
-  --color-brand-50: #eef2ff;
-  --color-brand-100: #e0e7ff;
-  --color-brand-200: #c7d2fe;
-  --color-brand-300: #a5b4fc;
-  --color-brand-400: #818cf8;
-  --color-brand-500: #6366f1;
-  --color-brand-600: #4f46e5;
-  --color-brand-700: #4338ca;
-  --color-brand-800: #3730a3;
-  --color-brand-900: #312e81;
-  --color-brand-950: #1e1b4b;
+  /* Brand — cobalt */
+  --color-brand-50: #f0f4ff;
+  --color-brand-100: #e1e8ff;
+  --color-brand-200: #c6d3ff;
+  --color-brand-300: #9eb3fd;
+  --color-brand-400: #6f8af7;
+  --color-brand-500: #4b67ee;
+  --color-brand-600: #3451dc;
+  --color-brand-700: #2a41bb;
+  --color-brand-800: #253799;
+  --color-brand-900: #222f78;
+  --color-brand-950: #161d47;
 
-  /* Surfaces & ink — light-first */
+  /* Surfaces & ink */
   --color-background: #ffffff;
-  --color-surface: #f8fafc;
-  --color-surface-strong: #f1f5f9;
-  --color-foreground: #0f172a;
-  --color-muted-foreground: #475569;
-  --color-subtle-foreground: #64748b;
-  --color-border: #e2e8f0;
-  --color-border-strong: #cbd5e1;
+  --color-surface: #f6f7f9;
+  --color-surface-strong: #eceef2;
+  --color-elevated: #ffffff;
+  --color-sidebar: #fafbfc;
+  /* Chrome — the application frame (title bar + module rail). Content sits on a raised sheet. */
+  --color-chrome: #edeff4;
+  --color-chrome-hover: #e1e4ec;
+  --color-foreground: #14161c;
+  --color-muted-foreground: #4c515d;
+  --color-subtle-foreground: #626875;
+  --color-border: #e4e6ec;
+  --color-border-strong: #cdd1da;
+  /* Ink — the primary action colour (near-black in light, near-white in dark) */
+  --color-ink: #14161c;
+  --color-ink-hover: #2a2d37;
+  --color-ink-foreground: #ffffff;
 
-  /* Inverse (dark) surfaces — tooltips, dark overlays, meeting stage UI */
-  --color-inverse: #0f172a;
-  --color-inverse-foreground: #f8fafc;
-  --color-inverse-muted-foreground: #94a3b8;
+  /* Inverse surfaces — tooltips and the meeting stage (always dark) */
+  --color-inverse: #14161c;
+  --color-inverse-foreground: #f5f5f4;
+  --color-inverse-muted-foreground: #a1a3aa;
 
   /* Status — success */
-  --color-success-50: #f0fdf4;
-  --color-success-100: #dcfce7;
-  --color-success-200: #bbf7d0;
-  --color-success-600: #16a34a;
-  --color-success-700: #15803d;
+  --color-success-50: #effaf3;
+  --color-success-100: #d9f2e2;
+  --color-success-200: #b5e4c6;
+  --color-success-500: #22a55a;
+  --color-success-600: #18904b;
+  --color-success-700: #12733b;
   /* Status — warning */
-  --color-warning-50: #fffbeb;
-  --color-warning-100: #fef3c7;
-  --color-warning-200: #fde68a;
-  --color-warning-600: #d97706;
-  --color-warning-700: #b45309;
+  --color-warning-50: #fdf8ec;
+  --color-warning-100: #fbefcf;
+  --color-warning-200: #f5db94;
+  --color-warning-500: #e0a01b;
+  --color-warning-600: #c27f0c;
+  --color-warning-700: #965f08;
   /* Status — danger */
-  --color-danger-50: #fef2f2;
-  --color-danger-100: #fee2e2;
-  --color-danger-200: #fecaca;
-  --color-danger-600: #dc2626;
-  --color-danger-700: #b91c1c;
+  --color-danger-50: #fdf2f2;
+  --color-danger-100: #fbe2e1;
+  --color-danger-200: #f6c3c1;
+  --color-danger-500: #e5484d;
+  --color-danger-600: #d43c41;
+  --color-danger-700: #b02a30;
+  --color-danger-800: #8f2227;
+  /* Live: a meeting is running or about to start. Nothing else uses it. */
+  --color-live-50: #fff3ee;
+  --color-live-200: #fccab6;
+  --color-live-600: #c8451a;
+  --color-live-700: #a93812;
   /* Status — info */
-  --color-info-50: #f0f9ff;
-  --color-info-100: #e0f2fe;
-  --color-info-200: #bae6fd;
-  --color-info-600: #0284c7;
-  --color-info-700: #0369a1;
+  --color-info-50: #eff8fd;
+  --color-info-100: #dbeffa;
+  --color-info-200: #b5ddf3;
+  --color-info-600: #1784c2;
+  --color-info-700: #0f6a9e;
 
-  /* Typography — display scale for marketing moments */
+  /* Typography — ramp aligned to a 4px grid (Fluent-style sizes, MeetingOS faces) */
+  --text-caption: 0.75rem;
+  --text-caption--line-height: 1rem;
+  --text-body: 0.875rem;
+  --text-body--line-height: 1.25rem;
+  --text-subtitle: 1rem;
+  --text-subtitle--line-height: 1.375rem;
+  --text-title-3: 1.25rem;
+  --text-title-3--line-height: 1.75rem;
+  --text-title-3--letter-spacing: -0.015em;
+  --text-title-2: 1.5rem;
+  --text-title-2--line-height: 2rem;
+  --text-title-2--letter-spacing: -0.02em;
+  --text-title-1: 1.75rem;
+  --text-title-1--line-height: 2.25rem;
+  --text-title-1--letter-spacing: -0.022em;
   --text-2xs: 0.6875rem;
   --text-2xs--line-height: 1rem;
   --text-display-sm: 1.875rem;
   --text-display-sm--line-height: 2.25rem;
-  --text-display-sm--letter-spacing: -0.02em;
-  --text-display-md: 2.25rem;
-  --text-display-md--line-height: 2.5rem;
-  --text-display-md--letter-spacing: -0.025em;
-  --text-display-lg: 3rem;
-  --text-display-lg--line-height: 1.1;
-  --text-display-lg--letter-spacing: -0.03em;
-  --text-display-xl: 3.75rem;
-  --text-display-xl--line-height: 1.06;
-  --text-display-xl--letter-spacing: -0.035em;
+  --text-display-sm--letter-spacing: -0.025em;
+  --text-display-md: 2.375rem;
+  --text-display-md--line-height: 2.625rem;
+  --text-display-md--letter-spacing: -0.03em;
+  --text-display-lg: 3.25rem;
+  --text-display-lg--line-height: 1.05;
+  --text-display-lg--letter-spacing: -0.035em;
+  --text-display-xl: 4.25rem;
+  --text-display-xl--line-height: 1.02;
+  --text-display-xl--letter-spacing: -0.04em;
 
-  /* Radius — one degree rounder than the platform defaults */
-  --radius-sm: 0.375rem;
-  --radius-md: 0.5rem;
-  --radius-lg: 0.625rem;
-  --radius-xl: 0.75rem;
-  --radius-2xl: 1rem;
+  /* Radius — precise, not bubbly */
+  --radius-sm: 0.3125rem;
+  --radius-md: 0.4375rem;
+  --radius-lg: 0.5625rem;
+  --radius-xl: 0.6875rem;
+  --radius-2xl: 0.9375rem;
   --radius-3xl: 1.25rem;
 
-  /* Shadows — soft, layered, restrained */
-  --shadow-xs: 0 1px 2px 0 rgb(15 23 42 / 0.05);
-  --shadow-sm: 0 1px 2px 1px rgb(15 23 42 / 0.04), 0 1px 3px 0 rgb(15 23 42 / 0.06);
-  --shadow-md: 0 2px 4px -1px rgb(15 23 42 / 0.05), 0 6px 12px -4px rgb(15 23 42 / 0.08);
-  --shadow-lg: 0 4px 8px -2px rgb(15 23 42 / 0.06), 0 16px 32px -8px rgb(15 23 42 / 0.14);
-  --shadow-xl: 0 8px 16px -6px rgb(15 23 42 / 0.08), 0 28px 56px -12px rgb(15 23 42 / 0.2);
+  /* Elevation — hairline + soft ambient; borders do most of the work */
+  --shadow-xs: 0 1px 1px 0 rgb(20 26 48 / 0.04);
+  --shadow-sm: 0 1px 2px 0 rgb(20 26 48 / 0.05), 0 1px 3px 0 rgb(20 26 48 / 0.04);
+  --shadow-md: 0 2px 4px -1px rgb(20 26 48 / 0.05), 0 6px 14px -4px rgb(20 26 48 / 0.08);
+  --shadow-lg: 0 4px 8px -2px rgb(20 26 48 / 0.06), 0 16px 32px -8px rgb(20 26 48 / 0.14);
+  --shadow-xl: 0 8px 16px -6px rgb(20 26 48 / 0.08), 0 28px 56px -12px rgb(20 26 48 / 0.2);
 
-  /* Motion */
+  /* Motion. Three speeds: --motion-fast for colour and feedback, --motion-base for things
+     that appear, --motion-panel for things that move across the screen. Entering is
+     emphasized, leaving is faster and plain. */
   --ease-emphasized: cubic-bezier(0.2, 0.8, 0.2, 1);
   --animate-fade-in: fade-in 150ms ease-out;
   --animate-fade-out: fade-out 120ms ease-in;
   --animate-zoom-in: zoom-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
-  --animate-slide-up: slide-up 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-slide-up: slide-up 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --animate-slide-in-right: slide-in-right 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --animate-slide-out-right: slide-out-right 180ms ease-in;
   --animate-slide-in-left: slide-in-left 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --animate-slide-out-left: slide-out-left 180ms ease-in;
+  --animate-pop-in: pop-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-message-in: message-in 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-card-in: card-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-card-out: card-out 140ms ease-in forwards;
+  --animate-calling: calling 2.4s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+  --animate-typing: typing 1.2s ease-in-out infinite;
   --animate-accordion-open: accordion-open 200ms ease-out;
   --animate-accordion-close: accordion-close 150ms ease-in;
 }
 
+/* Data visualisation — categorical, colour-blind-aware order. Static: calendars
+   pick these by name at runtime, where Tailwind cannot see the use. */
+@theme static {
+  --color-chart-1: #3451dc;
+  --color-chart-2: #0f8b8d;
+  --color-chart-3: #c27f0c;
+  --color-chart-4: #b84a7a;
+  --color-chart-5: #6b7280;
+  --color-chart-6: #5b8c3a;
+}
+
 @theme inline {
-  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-sans: var(--font-hanken), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", "Cascadia Mono", Menlo, monospace;
+  --font-display: var(--font-hanken), ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+}
+
+/* ── Dark theme ──────────────────────────────────────────────────────────────
+   Designed, not inverted: a cool graphite canvas, cards one step lighter,
+   and brand/status ramps re-mapped so tinted fills stay dark and accent text
+   stays readable (≥ 4.5:1 on background). */
+.dark {
+  color-scheme: dark;
+
+  --color-brand-50: #151b36;
+  --color-brand-100: #1a2246;
+  --color-brand-200: #253168;
+  --color-brand-300: #34448d;
+  --color-brand-400: #5670e8;
+  --color-brand-500: #6680f4;
+  --color-brand-600: #4762ea;
+  --color-brand-700: #a6b8ff;
+  --color-brand-800: #c6d3ff;
+  --color-brand-900: #e1e8ff;
+  --color-brand-950: #f0f4ff;
+
+  --color-background: #13151a;
+  --color-surface: #0c0e12;
+  --color-surface-strong: #1f222a;
+  --color-elevated: #1a1d24;
+  --color-sidebar: #101217;
+  --color-chrome: #090a0d;
+  --color-chrome-hover: #181b21;
+  --color-foreground: #eceef2;
+  --color-muted-foreground: #a7abb8;
+  --color-subtle-foreground: #8d92a0;
+  --color-border: #242832;
+  --color-border-strong: #363b47;
+  --color-ink: #ededef;
+  --color-ink-hover: #d4d5d9;
+  --color-ink-foreground: #121316;
+
+  --color-inverse: #24262b;
+  --color-inverse-foreground: #f5f5f4;
+  --color-inverse-muted-foreground: #a1a3aa;
+
+  --color-chart-1: #6f8af7;
+  --color-chart-2: #2bb3b1;
+  --color-chart-3: #e0a030;
+  --color-chart-4: #e07aa8;
+  --color-chart-5: #9ca3af;
+  --color-chart-6: #86b85f;
+
+  --color-success-50: #0f2419;
+  --color-success-100: #133020;
+  --color-success-200: #1d4630;
+  --color-success-500: #3cc27a;
+  --color-success-600: #2fa866;
+  --color-success-700: #74dda0;
+  --color-warning-50: #271d09;
+  --color-warning-100: #33260b;
+  --color-warning-200: #503c10;
+  --color-warning-500: #eaa93a;
+  --color-warning-600: #e0a030;
+  --color-warning-700: #f3c66d;
+  --color-danger-50: #2a1213;
+  --color-danger-100: #371719;
+  --color-danger-200: #552124;
+  --color-danger-500: #ec5a5e;
+  --color-danger-600: #d9474c;
+  --color-danger-700: #ff9a9a;
+  --color-danger-800: #b8353a;
+  --color-info-50: #0b2130;
+  --color-info-100: #0e2a3d;
+  --color-info-200: #163e58;
+  --color-info-600: #3aa6e2;
+  --color-info-700: #82c9f0;
+
+  --color-live-50: #2d170e;
+  --color-live-200: #5e2e19;
+  --color-live-600: #c84d22;
+  --color-live-700: #ffac8a;
+
+  --shadow-xs: 0 1px 1px 0 rgb(0 0 0 / 0.3);
+  --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.35);
+  --shadow-md: 0 4px 12px -2px rgb(0 0 0 / 0.45);
+  --shadow-lg: 0 12px 28px -6px rgb(0 0 0 / 0.55);
+  --shadow-xl: 0 24px 56px -12px rgb(0 0 0 / 0.65);
+}
+
+/* Marketing pages are art-directed in light; they opt out of the app theme. */
+.force-light {
+  color-scheme: light;
+
+  --color-brand-50: #f0f4ff;
+  --color-brand-100: #e1e8ff;
+  --color-brand-200: #c6d3ff;
+  --color-brand-300: #9eb3fd;
+  --color-brand-400: #6f8af7;
+  --color-brand-500: #4b67ee;
+  --color-brand-600: #3451dc;
+  --color-brand-700: #2a41bb;
+  --color-brand-800: #253799;
+  --color-brand-900: #222f78;
+  --color-brand-950: #161d47;
+  --color-background: #ffffff;
+  --color-surface: #f6f7f9;
+  --color-surface-strong: #eceef2;
+  --color-elevated: #ffffff;
+  --color-sidebar: #fafbfc;
+  --color-foreground: #14161c;
+  --color-muted-foreground: #4c515d;
+  --color-subtle-foreground: #626875;
+  --color-border: #e4e6ec;
+  --color-border-strong: #cdd1da;
+  --color-ink: #14161c;
+  --color-ink-hover: #2a2d37;
+  --color-ink-foreground: #ffffff;
+  --color-inverse: #14161c;
+  --color-success-50: #effaf3;
+  --color-success-200: #b5e4c6;
+  --color-success-600: #18904b;
+  --color-success-700: #12733b;
+  --color-warning-50: #fdf8ec;
+  --color-warning-200: #f5db94;
+  --color-warning-700: #965f08;
+  --color-danger-600: #d43c41;
+  --color-live-50: #fff3ee;
+  --color-live-200: #fccab6;
+  --color-live-600: #c8451a;
+  --color-live-700: #a93812;
+  --shadow-xs: 0 1px 1px 0 rgb(20 26 48 / 0.04);
+  --shadow-sm: 0 1px 2px 0 rgb(20 26 48 / 0.05), 0 1px 3px 0 rgb(20 26 48 / 0.04);
+  --shadow-md: 0 2px 4px -1px rgb(20 26 48 / 0.05), 0 6px 14px -4px rgb(20 26 48 / 0.08);
+  --shadow-lg: 0 4px 8px -2px rgb(20 26 48 / 0.06), 0 16px 32px -8px rgb(20 26 48 / 0.14);
+  --shadow-xl: 0 8px 16px -6px rgb(20 26 48 / 0.08), 0 28px 56px -12px rgb(20 26 48 / 0.2);
 }
 
 @keyframes fade-in {
@@ -120,7 +322,7 @@
   from { opacity: 0; transform: scale(0.97); }
 }
 @keyframes slide-up {
-  from { opacity: 0; transform: translateY(8px); }
+  from { opacity: 0; transform: translateY(6px); }
 }
 @keyframes slide-in-right {
   from { opacity: 0.6; transform: translateX(100%); }
@@ -134,11 +336,47 @@
 @keyframes slide-out-left {
   to { opacity: 0; transform: translateX(-100%); }
 }
+@keyframes pop-in {
+  from { opacity: 0; transform: scale(0.8); }
+}
+/* Opacity and transform only: a new message never moves the ones around it. */
+@keyframes message-in {
+  from { opacity: 0; transform: translateY(8px); }
+}
+@keyframes card-in {
+  from { opacity: 0; transform: translateY(-10px) scale(0.98); }
+}
+@keyframes card-out {
+  to { opacity: 0; transform: translateY(-6px) scale(0.98); }
+}
+@keyframes calling {
+  from { opacity: 0.55; transform: scale(1); }
+  70%, to { opacity: 0; transform: scale(1.7); }
+}
+@keyframes typing {
+  0%, 60%, 100% { opacity: 0.35; transform: translateY(0); }
+  30% { opacity: 1; transform: translateY(-3px); }
+}
 @keyframes accordion-open {
   from { height: 0; opacity: 0; }
 }
 @keyframes accordion-close {
   to { height: 0; opacity: 0; }
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+:root {
+  --motion-fast: 140ms;
+  --motion-base: 200ms;
+  --motion-panel: 260ms;
+}
+
+/* Words found with "Find in conversation", painted without touching the messages. */
+::highlight(chat-find) {
+  background-color: color-mix(in oklab, var(--color-warning-500) 38%, transparent);
 }
 
 @layer base {
@@ -150,6 +388,7 @@
 
   html {
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
     scroll-behavior: smooth;
   }
@@ -160,14 +399,27 @@
     font-family: var(--font-sans);
   }
 
+  /* Tabular figures wherever numbers are compared or aligned. */
+  time,
+  .tabular,
+  table {
+    font-variant-numeric: tabular-nums;
+  }
+
   ::selection {
-    background-color: color-mix(in oklab, var(--color-brand-500) 22%, transparent);
+    background-color: color-mix(in oklab, var(--color-brand-500) 24%, transparent);
   }
 
   /* Quiet, unobtrusive scrollbars */
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--color-border-strong) transparent;
+  }
+
+  /* Global keyboard focus fallback for elements without their own ring. */
+  :focus-visible {
+    outline: 2px solid color-mix(in oklab, var(--color-brand-500) 70%, transparent);
+    outline-offset: 2px;
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -180,4 +432,103 @@
       scroll-behavior: auto !important;
     }
   }
+
+  /* The same, asked for in Settings instead of on the computer. */
+  html[data-motion="reduced"] *,
+  html[data-motion="reduced"] *::before,
+  html[data-motion="reduced"] *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  /* Text size: spacing and text in rem grow together; text set in px is
+     brought along at the end of the utilities layer below. */
+  html[data-text-size="large"] {
+    font-size: 112.5%;
+  }
+  html[data-text-size="larger"] {
+    font-size: 125%;
+  }
+}
+
+@layer utilities {
+  /* Eyebrow / section label: small caps metadata above headings and groups. */
+  /* Section label: sentence case, semibold caption (no all-caps). */
+  .eyebrow {
+    font-size: 0.75rem;
+    line-height: 1rem;
+    font-weight: 600;
+    color: var(--color-muted-foreground);
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[10px\] {
+    font-size: 0.625rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[11px\] {
+    font-size: 0.6875rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[12px\] {
+    font-size: 0.75rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[13px\] {
+    font-size: 0.8125rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[14px\] {
+    font-size: 0.875rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[15px\] {
+    font-size: 0.9375rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[16px\] {
+    font-size: 1rem;
+  }
+  :where(html[data-text-size="large"], html[data-text-size="larger"]) .text-\[17px\] {
+    font-size: 1.0625rem;
+  }
+  .animate-live-pulse {
+    animation: live-pulse 1.6s ease-in-out infinite;
+  }
+}
+
+/* ── Flat section layout ─────────────────────────────────────────────────────
+   Unlayered on purpose: a layout opting into `.flat-cards` turns its direct
+   Card children into flat sections (top hairline, no box, no side padding). */
+.flat-cards > [data-slot="card"] {
+  border-width: 0;
+  border-top-width: 1px;
+  border-radius: 0;
+  background-color: transparent;
+  box-shadow: none;
+}
+.flat-cards > [data-slot="card"]:first-child {
+  border-top-width: 0;
+}
+.flat-cards > [data-slot="card"] > [data-slot="card-header"],
+.flat-cards > [data-slot="card"] > [data-slot="card-content"],
+.flat-cards > [data-slot="card"] > [data-slot="card-footer"] {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+@keyframes reaction-float {
+  from { transform: translateY(0) scale(0.6); opacity: 0; }
+  15% { transform: translateY(-1rem) scale(1); opacity: 1; }
+  to { transform: translateY(-14rem) scale(1); opacity: 0; }
+}
+
+/* ── More contrast ───────────────────────────────────────────────────────────
+   Settings → Accessibility. Quiet text and lines become clearly readable;
+   nothing changes its meaning or place. */
+html[data-contrast="more"] {
+  --color-muted-foreground: #2b2f38;
+  --color-subtle-foreground: #3d424d;
+  --color-border: #9aa0ad;
+  --color-border-strong: #6a7080;
+}
+html.dark[data-contrast="more"] {
+  --color-muted-foreground: #e2e4ea;
+  --color-subtle-foreground: #c9ccd5;
+  --color-border: #666c7a;
+  --color-border-strong: #8d93a1;
 }

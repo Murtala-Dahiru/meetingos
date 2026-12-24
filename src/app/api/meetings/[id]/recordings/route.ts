@@ -1,155 +1,133 @@
+import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 import { NextResponse } from "next/server";
-import { meetingAuthority } from "@/lib/server/tenant";
+import { z } from "zod";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser } from "@/lib/server/session";
+import { getRoomAccess, loadMeetingContext } from "@/lib/server/meetings/authorization";
+import { saveFile } from "@/lib/server/meetings/files";
+import { meetingAudit, sendSignal } from "@/lib/server/meetings/livekit";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
-import { meetingAudit } from "@/lib/server/meetings/livekit";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { randomUUID } from "node:crypto";
 
 /**
- * Meeting recordings — REAL media files recorded by the host's browser
- * (MediaRecorder on a composited canvas + mixed audio) and uploaded here.
+ * Recordings are made in the host's browser and uploaded here.
  *
- * The file is only marked "completed" after it is fully written to disk —
- * no indicator-without-process, no premature "complete".
- *
- * Authorization: upload = host/co-host only; list = admitted participants
- * + organizer; files stream through /api/recordings/[id]/file with the
- * same participant check (no public URLs).
+ *   start    the server records that a recording runs and tells the room;
+ *            only then may the browser begin
+ *   stop     the indicator goes off; the file is still on its way
+ *   upload   the file is stored and only now is there a recording
+ *   discard  nothing usable came out of it
  */
 
-const STORAGE_DIR = join(process.cwd(), "storage", "recordings");
-const MAX_BYTES = 200 * 1024 * 1024; // 200 MB
+const MAX_BYTES = 500 * 1024 * 1024;
+const MAX_DURATION_MS = 12 * 3600_000;
+const actionSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("start") }),
+  z.object({ action: z.literal("stop"), recordingId: z.string().min(1).max(64) }),
+  z.object({ action: z.literal("discard"), recordingId: z.string().min(1).max(64), reason: z.string().max(200).default("") }),
+]);
 
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
+const fail = (code: string, message: string, status: number) => NextResponse.json({ ok: false, code, message }, { status });
+
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   const ip = clientIp(request);
-  const { id: meetingRecordId } = await params;
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ ok: false, code: "unauthorized", message: "Sign in." }, { status: 401 });
+  const ctx = await loadMeetingContext((await params).id);
+  if (!ctx?.room) return fail("not-found", "Meeting not found.", 404);
+  const { room } = ctx;
+  const access = await getRoomAccess(ctx);
+  const userId = access.requester.userId;
+  if (!userId || !access.isHost) {
+    await meetingAudit(room.id, userId, "recording.change", "denied", { reason: "not-host" }, ip);
+    return fail("forbidden", "Only the host can record this meeting.", 403);
   }
-  const limit = rateLimit(`recordings-upload:${user.id}`, 10, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json({ ok: false, code: "rate-limited", message: "Too many uploads." }, { status: 429 });
+  if (!rateLimit(`recordings:${userId}`, 20, 60_000).allowed) return fail("rate-limited", "Too many requests.", 429);
+  const by = access.participant?.name ?? access.requester.name;
+  const own = (id: string) => ({ id, meetingRoomId: room.id, requestedByUserId: userId, status: { in: ["active", "processing"] } });
+
+  if (request.headers.get("content-type")?.includes("application/json")) {
+    const parsed = actionSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return fail("invalid", "Invalid action.", 400);
+    const input = parsed.data;
+    if (input.action === "start") {
+      if (!(await getOrgPolicy(ctx.organizationId)).allowRecording) {
+        await meetingAudit(room.id, userId, "recording.start", "denied", { reason: "organization" }, ip);
+        return fail("organization", "Your organization doesn't allow recording.", 403);
+      }
+      if (room.status !== "active" || !access.participant || access.participant.leftAt) return fail("not-live", "Join the meeting first.", 409);
+      const recording = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"recording:" + room.id}))`;
+        const running = await tx.meetingRecording.findFirst({ where: { meetingRoomId: room.id, status: "active" }, select: { id: true } });
+        if (running) return null;
+        return tx.meetingRecording.create({
+          data: { meetingRoomId: room.id, requestedByUserId: userId, status: "active", startedAt: new Date(), mimeType: "video/webm" },
+          select: { id: true },
+        });
+      });
+      if (!recording) return fail("already", "This meeting is already being recorded.", 409);
+      await sendSignal(room.providerRoomId, { kind: "recording", active: true, by });
+      await meetingAudit(room.id, userId, "recording.start", "success", { recordingId: recording.id }, ip);
+      return NextResponse.json({ ok: true, recordingId: recording.id });
+    }
+    const next =
+      input.action === "stop" ? { status: "processing", endedAt: new Date() } : { status: "failed", endedAt: new Date(), errorDetail: input.reason };
+    const changed = await prisma.meetingRecording.updateMany({ where: own(input.recordingId), data: next });
+    if (changed.count > 0) await sendSignal(room.providerRoomId, { kind: "recording", active: false, by });
+    await meetingAudit(room.id, userId, `recording.${input.action}`, "success", { recordingId: input.recordingId }, ip);
+    return NextResponse.json({ ok: true });
   }
 
-  const room = await prisma.meetingRoom.findUnique({
-    where: { meetingRecordId },
-    include: { meetingRecord: { select: { userId: true, title: true } }, participants: true },
-  });
-  if (!room) {
-    return NextResponse.json({ ok: false, code: "not-found", message: "Meeting not found." }, { status: 404 });
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BYTES + 1_000_000) {
+    return fail("too-large", "The recording is larger than 500 MB.", 413);
   }
-
-  const me = room.participants.find((p) => p.userId === user.id);
-  const isHost = room.meetingRecord.userId === user.id || me?.role === "cohost";
-  if (!isHost) {
-    await meetingAudit(room.id, user.id, "recording.upload", "denied", { reason: "not-host" }, ip);
-    return NextResponse.json(
-      { ok: false, code: "forbidden", message: "Only the host can save recordings of this meeting." },
-      { status: 403 },
-    );
-  }
-
   const form = await request.formData().catch(() => null);
   const file = form?.get("file");
-  if (!(file instanceof File)) {
-    return NextResponse.json({ ok: false, code: "invalid", message: "No recording file received." }, { status: 400 });
-  }
-  if (file.size > MAX_BYTES) {
-    return NextResponse.json({ ok: false, code: "too-large", message: "Recording exceeds the 200 MB limit." }, { status: 413 });
-  }
-  const durationMs = Number(form?.get("durationMs") ?? 0);
-  const mimeType = String(form?.get("mimeType") ?? "video/webm");
-
-  // Persist the row first (requested), write the file, then mark completed.
-  const recording = await prisma.meetingRecording.create({
-    data: {
-      meetingRoomId: room.id,
-      requestedByUserId: user.id,
-      status: "starting",
-      startedAt: new Date(Date.now() - (Number.isFinite(durationMs) ? durationMs : 0)),
-      endedAt: new Date(),
-      durationMs: BigInt(Math.max(0, Math.round(Number.isFinite(durationMs) ? durationMs : 0))),
-      mimeType: mimeType.startsWith("video/") || mimeType.startsWith("audio/") ? mimeType : "video/webm",
-    },
-  });
-
+  const recording = await prisma.meetingRecording.findFirst({ where: own(String(form?.get("recordingId") ?? "")) });
+  if (!recording) return fail("not-found", "That recording isn't open.", 404);
+  if (!(file instanceof File) || file.size === 0) return fail("invalid", "No recording was received.", 400);
+  if (file.size > MAX_BYTES) return fail("too-large", "The recording is larger than 500 MB.", 413);
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  // WebM (Matroska) is what the recorder produces; anything else isn't a recording.
+  if (![0x1a, 0x45, 0xdf, 0xa3].every((byte, index) => head[index] === byte)) return fail("invalid", "That file isn't a recording.", 400);
+  const claimed = Number(form?.get("durationMs"));
+  const durationMs = Number.isFinite(claimed) ? Math.min(Math.max(0, Math.round(claimed)), MAX_DURATION_MS) : 0;
   try {
-    await mkdir(STORAGE_DIR, { recursive: true });
-    const storageName = `${recording.id}-${randomUUID().slice(0, 8)}.webm`;
-    const bytes = Buffer.from(await file.arrayBuffer());
-    await writeFile(join(STORAGE_DIR, storageName), bytes);
+    const stored = await saveFile("recordings", file, "webm");
     await prisma.meetingRecording.update({
       where: { id: recording.id },
       data: {
         status: "completed",
-        storagePath: storageName,
-        fileSizeBytes: BigInt(bytes.byteLength),
+        storagePath: stored.name,
+        fileSizeBytes: BigInt(stored.bytes),
+        durationMs: BigInt(durationMs),
+        endedAt: recording.endedAt ?? new Date(),
+        mimeType: "video/webm",
       },
     });
-    await meetingAudit(room.id, user.id, "recording.saved", "success", {
-      recordingId: recording.id,
-      bytes: bytes.byteLength,
-    }, ip);
-    return NextResponse.json({
-      ok: true,
-      recording: {
-        id: recording.id,
-        durationMs: Math.round(durationMs),
-        sizeBytes: bytes.byteLength,
-      },
-    });
+    await meetingAudit(room.id, userId, "recording.saved", "success", { recordingId: recording.id, bytes: stored.bytes }, ip);
+    return NextResponse.json({ ok: true, recording: { id: recording.id, durationMs, sizeBytes: stored.bytes } });
   } catch (error) {
-    await prisma.meetingRecording.update({
-      where: { id: recording.id },
-      data: { status: "failed", errorDetail: error instanceof Error ? error.message : "unknown" },
-    }).catch(() => undefined);
-    return NextResponse.json(
-      { ok: false, code: "storage-failed", message: "The recording couldn't be stored." },
-      { status: 500 },
-    );
+    console.error("[meetings] recording could not be stored", error);
+    // Stays open, so the browser can try the upload again.
+    return fail("storage-failed", "The recording couldn't be stored. Try again.", 500);
   }
 }
 
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ ok: false, code: "unauthorized" }, { status: 401 });
-  }
-  const room = await prisma.meetingRoom.findUnique({
-    where: { meetingRecordId },
-    include: { meetingRecord: { select: { userId: true, organizationId: true } }, participants: true, recordings: true },
-  });
-  if (!room) {
-    return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
-  }
-  const isParticipant = room.participants.some((p) => p.userId === user.id);
-  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
-  if (!isParticipant && !isOrganizer) {
-    return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
-  }
+export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const ctx = await loadMeetingContext((await params).id);
+  if (!ctx) return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
+  const { participant, authority } = await getRoomAccess(ctx);
+  // Members who took part; guests have no lasting access to recordings.
+  if (!authority && !participant?.userId) return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
+  const rows = ctx.room
+    ? await prisma.meetingRecording.findMany({ where: { meetingRoomId: ctx.room.id, status: { not: "failed" } }, orderBy: { createdAt: "desc" } })
+    : [];
   return NextResponse.json({
     ok: true,
-    recordings: room.recordings
-      .filter((r) => r.status !== "failed")
-      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
-      .map((r) => ({
-        id: r.id,
-        status: r.status,
-        createdAt: r.createdAt.toISOString(),
-        durationMs: r.durationMs ? Number(r.durationMs) : 0,
-        sizeBytes: r.fileSizeBytes ? Number(r.fileSizeBytes) : 0,
-        mimeType: r.mimeType,
-      })),
+    recordings: rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      createdAt: row.createdAt.toISOString(),
+      durationMs: Number(row.durationMs ?? 0),
+      sizeBytes: Number(row.fileSizeBytes ?? 0),
+      mimeType: row.mimeType,
+    })),
   });
 }

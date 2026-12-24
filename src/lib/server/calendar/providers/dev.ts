@@ -1,21 +1,14 @@
-/**
- * Development calendar provider — a local, file-backed calendar that behaves
- * like a real provider (discovery, events, creates, updates, deletes) so the
- * full integration pipeline is exercised end-to-end without external
- * credentials. Its content is clearly labeled sample data, exactly like the
- * Phase 2 development mailbox.
- */
-
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomKey } from "@/lib/server/crypto";
-import type {
-  AdapterContext,
-  CalendarAdapter,
-  ExternalEvent,
-  ExternalEventDraft,
-  ListEventsResult,
-} from "./types";
+import { ProviderError } from "@/lib/server/inbox/providers/errors";
+import type { AdapterContext, CalendarAdapter, ExternalEvent, ExternalEventDraft } from "./types";
+
+/**
+ * Development calendar: a file on this machine that behaves like a provider,
+ * versions and conflicts included. Its content is labeled sample data and it
+ * is not offered in production.
+ */
 
 const DATA_ROOT = path.join(process.cwd(), ".data", "dev-calendar");
 
@@ -29,73 +22,65 @@ interface StoredEvent {
   endUtc: string;
   isAllDay: boolean;
   timeZone: string;
-  status: "confirmed" | "cancelled";
+  status: "confirmed" | "tentative" | "cancelled";
   showAsBusy: boolean;
   participants: { emailAddress: string; name: string; rsvp: string }[];
   updatedAt: string;
 }
 
-function accountDir(externalAccountId: string): string {
-  return path.join(DATA_ROOT, externalAccountId);
-}
+const fileOf = (accountId: string) => path.join(DATA_ROOT, accountId, "events.json");
 
-async function readEvents(externalAccountId: string): Promise<StoredEvent[]> {
+async function readEvents(accountId: string): Promise<StoredEvent[]> {
   try {
-    const raw = await fs.readFile(path.join(accountDir(externalAccountId), "events.json"), "utf8");
-    return JSON.parse(raw) as StoredEvent[];
+    return JSON.parse(await fs.readFile(fileOf(accountId), "utf8")) as StoredEvent[];
   } catch {
     return [];
   }
 }
 
-async function writeEvents(externalAccountId: string, events: StoredEvent[]): Promise<void> {
-  await fs.mkdir(accountDir(externalAccountId), { recursive: true });
-  await fs.writeFile(path.join(accountDir(externalAccountId), "events.json"), JSON.stringify(events, null, 2));
+async function writeEvents(accountId: string, events: StoredEvent[]): Promise<void> {
+  await fs.mkdir(path.dirname(fileOf(accountId)), { recursive: true });
+  await fs.writeFile(fileOf(accountId), JSON.stringify(events, null, 2));
 }
 
-function toStored(draft: ExternalEventDraft, calendarExternalId: string): StoredEvent {
-  return {
-    id: `dev-cal-${randomKey(10)}`,
-    calendarExternalId,
-    title: draft.title,
-    description: draft.description,
-    location: draft.location,
-    startUtc: draft.startUtc.toISOString(),
-    endUtc: draft.endUtc.toISOString(),
-    isAllDay: draft.isAllDay,
-    timeZone: draft.timeZone,
-    status: "confirmed",
-    showAsBusy: true,
-    participants: draft.participants.map((participant) => ({
-      emailAddress: participant.emailAddress,
-      name: participant.name,
-      rsvp: "pending",
-    })),
-    updatedAt: new Date().toISOString(),
-  };
-}
+const toExternal = (event: StoredEvent): ExternalEvent => ({
+  providerEventId: event.id,
+  etag: event.updatedAt,
+  title: event.title,
+  description: event.description,
+  location: event.location,
+  videoUrl: null,
+  startUtc: new Date(event.startUtc),
+  endUtc: new Date(event.endUtc),
+  isAllDay: event.isAllDay,
+  timeZone: event.timeZone,
+  status: event.status === "tentative" ? "tentative" : "confirmed",
+  showAsBusy: event.showAsBusy,
+  isPrivate: false,
+  participants: event.participants.map((person) => ({
+    emailAddress: person.emailAddress,
+    name: person.name,
+    role: "required",
+    rsvp: person.rsvp as ExternalEvent["participants"][number]["rsvp"],
+  })),
+  seriesId: null,
+  originalStartUtc: null,
+  recurrence: null,
+});
 
-function toExternal(event: StoredEvent): ExternalEvent {
-  return {
-    providerEventId: event.id,
-    calendarExternalId: event.calendarExternalId,
-    title: event.title,
-    description: event.description,
-    location: event.location,
-    startUtc: new Date(event.startUtc),
-    endUtc: new Date(event.endUtc),
-    isAllDay: event.isAllDay,
-    timeZone: event.timeZone,
-    status: event.status,
-    showAsBusy: event.showAsBusy,
-    participants: event.participants.map((participant) => ({
-      emailAddress: participant.emailAddress,
-      name: participant.name,
-      rsvp: participant.rsvp as ExternalEvent["participants"][number]["rsvp"],
-    })),
-    updatedAt: new Date(event.updatedAt),
-  };
-}
+const fromDraft = (draft: ExternalEventDraft) => ({
+  title: draft.title,
+  description: draft.description,
+  location: draft.location,
+  startUtc: draft.startUtc.toISOString(),
+  endUtc: draft.endUtc.toISOString(),
+  isAllDay: draft.isAllDay,
+  timeZone: draft.timeZone,
+  status: draft.status,
+  showAsBusy: draft.showAsBusy,
+  participants: draft.participants.map((person) => ({ ...person, rsvp: "pending" })),
+  updatedAt: `${new Date().toISOString()}#${randomKey(4)}`,
+});
 
 /** Seeds a realistic week of sample events for a freshly connected account. */
 export async function seedDevCalendarFixtures(externalAccountId: string): Promise<number> {
@@ -138,9 +123,7 @@ export async function seedDevCalendarFixtures(externalAccountId: string): Promis
       timeZone: "UTC",
       status: "confirmed",
       showAsBusy: true,
-      participants: [
-        { emailAddress: "priya@northwind.example", name: "Priya Nair", rsvp: "accepted" },
-      ],
+      participants: [{ emailAddress: "priya@northwind.example", name: "Priya Nair", rsvp: "accepted" }],
       updatedAt: now.toISOString(),
     },
     {
@@ -213,78 +196,63 @@ export async function seedDevCalendarFixtures(externalAccountId: string): Promis
 
 export const devCalendarAdapter: CalendarAdapter = {
   id: "dev",
-
-  configured() {
-    return true; // Local provider — no credentials needed.
-  },
-  configurationHelp() {
-    return "The development calendar is always available.";
-  },
-  oauthStartUrl() {
-    return null;
-  },
+  invites: "never",
 
   async listCalendars() {
     return [
-      {
-        externalCalendarId: "primary",
-        displayName: "Development Calendar",
-        isPrimary: true,
-        isWritable: true,
-      },
+      { externalCalendarId: "primary", displayName: "Development Calendar", isPrimary: true, isWritable: true, timeZone: "UTC" },
     ];
   },
 
-  async listEvents(
-    _ctx: AdapterContext,
-    calendarExternalId: string,
-    rangeStart: Date,
-    rangeEnd: Date,
-  ): Promise<ListEventsResult> {
-    const events = await readEvents(_ctx.externalAccountId);
+  async pull(ctx, calendarId, _cursor, window) {
+    const events = (await readEvents(ctx.externalAccountId)).filter((event) => event.calendarExternalId === calendarId);
     return {
-      events: events
-        .filter((event) => event.calendarExternalId === calendarExternalId)
-        .filter((event) => {
-          const start = new Date(event.startUtc);
-          const end = new Date(event.endUtc);
-          return start <= rangeEnd && end >= rangeStart;
-        })
-        .map(toExternal),
+      changed: events
+        .filter((event) => event.status !== "cancelled")
+        .map(toExternal)
+        .filter((event) => event.startUtc < window.end && event.endUtc > window.start),
+      deletedIds: events.filter((event) => event.status === "cancelled").map((event) => event.id),
       nextCursor: null,
+      full: true,
     };
   },
 
-  async createEvent(ctx, calendarExternalId, draft) {
-    const events = await readEvents(ctx.externalAccountId);
-    const stored = toStored(draft, calendarExternalId);
-    events.push(stored);
-    await writeEvents(ctx.externalAccountId, events);
-    return { providerEventId: stored.id };
+  async getEvent(ctx, _calendarId, eventId) {
+    const event = (await readEvents(ctx.externalAccountId)).find((item) => item.id === eventId);
+    return event && event.status !== "cancelled" ? toExternal(event) : null;
   },
 
-  async updateEvent(ctx, _calendarExternalId, providerEventId, draft) {
-    const events = await readEvents(ctx.externalAccountId);
-    const index = events.findIndex((event) => event.id === providerEventId);
-    if (index === -1) throw new Error("Dev calendar event not found.");
-    events[index] = {
-      ...events[index]!,
-      title: draft.title,
-      description: draft.description,
-      location: draft.location,
-      startUtc: draft.startUtc.toISOString(),
-      endUtc: draft.endUtc.toISOString(),
-      timeZone: draft.timeZone,
-      updatedAt: new Date().toISOString(),
-    };
-    await writeEvents(ctx.externalAccountId, events);
+  async listInstances() {
+    return [];
   },
 
-  async deleteEvent(ctx, _calendarExternalId, providerEventId) {
+  async createEvent(ctx: AdapterContext, calendarId, draft, key) {
     const events = await readEvents(ctx.externalAccountId);
-    await writeEvents(
-      ctx.externalAccountId,
-      events.filter((event) => event.id !== providerEventId),
-    );
+    const id = `dev-cal-${key}`;
+    const existing = events.find((event) => event.id === id);
+    if (existing) return { providerEventId: id, etag: existing.updatedAt, videoUrl: null };
+    // A series is stored as its first event: this provider has no recurrence.
+    const stored = { id, calendarExternalId: calendarId, ...fromDraft(draft) };
+    await writeEvents(ctx.externalAccountId, [...events, stored]);
+    return { providerEventId: id, etag: stored.updatedAt, videoUrl: null };
+  },
+
+  async updateEvent(ctx, _calendarId, eventId, draft, etag) {
+    const events = await readEvents(ctx.externalAccountId);
+    const current = events.find((event) => event.id === eventId);
+    if (!current) throw new ProviderError("not-found", "Not found");
+    if (etag && current.updatedAt !== etag) throw new ProviderError("conflict", "Changed meanwhile");
+    const next = { ...current, ...fromDraft(draft) };
+    await writeEvents(ctx.externalAccountId, events.map((event) => (event.id === eventId ? next : event)));
+    return { providerEventId: eventId, etag: next.updatedAt, videoUrl: null };
+  },
+
+  async deleteEvent(ctx, _calendarId, eventId) {
+    const events = await readEvents(ctx.externalAccountId);
+    await writeEvents(ctx.externalAccountId, events.filter((event) => event.id !== eventId));
+  },
+
+  async findInstance() {
+    return null;
   },
 };

@@ -12,7 +12,7 @@ import { fail, limited } from "@/lib/server/auth-http";
  * - Signs in the single demo identity (demo@meetingos.dev) through Supabase
  *   Auth: the server generates a one-time magic-link token with the secret key
  *   and redeems it immediately. No password exists for the demo identity.
- * - Seeds labeled sample data (development mailbox and calendar) for that
+ * - Seeds labeled sample data (development mailbox, calendar, people) for that
  *   identity only. It cannot reach any other account.
  */
 
@@ -53,8 +53,10 @@ export async function POST(request: Request) {
 
     const { connectDevAccount } = await import("@/lib/server/inbox/accounts");
     await connectDevAccount(user.id).catch(() => undefined);
-    const { connectDevCalendarAccount } = await import("@/lib/server/calendar/sync");
+    const { connectDevCalendarAccount } = await import("@/lib/server/calendar/connections");
     await connectDevCalendarAccount(user.id).catch(() => undefined);
+    const { seedDemoPeople } = await import("@/lib/server/people/demo");
+    await seedDemoPeople(user).catch((error) => console.error("[demo-sign-in] sample people", error));
 
     await writeAudit({ userId: user.id, action: "auth.demo-sign-in", metadata: { mode: "demo" } });
     return NextResponse.json({ ok: true, demo: true });

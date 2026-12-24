@@ -61,7 +61,7 @@ export function Combobox({
           aria-expanded={open}
           aria-controls={listId}
           className={cn(
-            "flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-border-strong bg-background px-3 text-sm text-foreground shadow-xs transition-[border-color,box-shadow] duration-150 hover:border-muted-foreground/40 focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand-500/15 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface disabled:text-subtle-foreground aria-[invalid=true]:border-danger-600 [&>span]:truncate [&>span]:text-left",
+            "flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-border-strong bg-elevated px-3 text-sm text-foreground shadow-xs transition-[border-color,box-shadow] duration-150 hover:border-muted-foreground/40 focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand-500/15 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface disabled:text-subtle-foreground aria-[invalid=true]:border-danger-600 [&>span]:truncate [&>span]:text-left",
             !selected && "text-subtle-foreground",
             className,
           )}

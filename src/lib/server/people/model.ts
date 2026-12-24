@@ -1,11 +1,16 @@
 import { z } from "zod";
 
 /**
- * People & Relationships (Phase 8) — shared model, normalization and API
- * schemas. Identity resolution stays exact-match: an email/phone/provider id
- * points at exactly one contact per user (database-enforced), and merging is
- * always a human decision.
+ * People & Relationships: vocabulary, normalization and request shapes.
+ * A person is recognized by exact identities (address, phone, provider id),
+ * one owner each per user, enforced by the database. Merging two people is
+ * always somebody's decision.
  */
+
+/** Text for a `contains` filter: the database would read % and _ as wildcards. */
+export function literal(text: string) {
+  return text.replace(/[\\%_]/g, "\\$&");
+}
 
 export const IDENTITY_KINDS = ["email", "phone", "provider-id"] as const;
 export type IdentityKind = (typeof IDENTITY_KINDS)[number];
@@ -13,136 +18,169 @@ export type IdentityKind = (typeof IDENTITY_KINDS)[number];
 export const IDENTITY_LABELS = ["work", "personal", "mobile", "other"] as const;
 export type IdentityLabel = (typeof IDENTITY_LABELS)[number];
 
-export const IDENTITY_SOURCES = ["inbox", "calendar", "meetings", "manual", "import"] as const;
-export type IdentitySource = (typeof IDENTITY_SOURCES)[number];
-
 export const NOTE_VISIBILITIES = ["private", "shared"] as const;
 export type NoteVisibility = (typeof NOTE_VISIBILITIES)[number];
 
 export const CONTACT_SORTS = ["recent", "name", "added"] as const;
 export type ContactSort = (typeof CONTACT_SORTS)[number];
 
-export const TIMELINE_EVENT_TYPES = [
-  "email",
-  "meeting",
-  "event",
-  "decision",
-  "action",
-  "document",
-  "note",
-  "follow-up",
-] as const;
+export const TIMELINE_EVENT_TYPES = ["email", "chat", "meeting", "decision", "action", "document", "note", "follow-up", "milestone"] as const;
 export type TimelineEventType = (typeof TIMELINE_EVENT_TYPES)[number];
 
-export const AVATAR_TOKENS = ["brand", "sky", "emerald", "amber", "violet", "rose", "slate"] as const;
-export type AvatarToken = (typeof AVATAR_TOKENS)[number];
+/** Who a follow-up waits on: me, them, or a reply. */
+export const FOLLOW_UP_DIRECTIONS = ["mine", "theirs", "waiting"] as const;
+export type FollowUpDirection = (typeof FOLLOW_UP_DIRECTIONS)[number];
 
-/** Avatar color classes per token — restrained, on-system. */
-export const AVATAR_TOKEN_CLASSES: Record<string, string> = {
-  brand: "bg-brand-50 text-brand-700 border-brand-200",
-  sky: "bg-sky-50 text-sky-700 border-sky-200",
-  emerald: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  amber: "bg-amber-50 text-amber-700 border-amber-200",
-  violet: "bg-violet-50 text-violet-700 border-violet-200",
-  rose: "bg-rose-50 text-rose-700 border-rose-200",
-  slate: "bg-slate-100 text-slate-700 border-slate-300",
-};
+export const AVATAR_TOKENS = ["brand", "sky", "emerald", "amber", "violet", "rose", "slate"] as const;
+
+/** Fields whose origin is remembered. */
+export const TRACKED_FIELDS = ["name", "title", "phone", "location", "website", "organization"] as const;
+export type TrackedField = (typeof TRACKED_FIELDS)[number];
+export type FieldSources = Partial<Record<TrackedField, { source: string; at: string }>>;
+
+export function readFieldSources(json: string): FieldSources {
+  try {
+    return JSON.parse(json) as FieldSources;
+  } catch {
+    return {};
+  }
+}
+
+export function markFields(json: string, fields: readonly TrackedField[], source: string, now = new Date()): string {
+  const at = now.toISOString();
+  return JSON.stringify({ ...readFieldSources(json), ...Object.fromEntries(fields.map((field) => [field, { source, at }])) });
+}
 
 /* ─── Normalization ─────────────────────────────────────────────────────── */
 
-export function normalizeEmail(raw: string): string {
-  return raw.trim().toLowerCase();
-}
+export const normalizeEmail = (raw: string): string => raw.trim().toLowerCase();
 
-/** Phone normalization: keep digits and a leading +. */
+/** Digits and a leading +. Anything shorter than six digits is not a phone number. */
 export function normalizePhone(raw: string): string {
-  const trimmed = raw.trim();
-  const plus = trimmed.startsWith("+");
-  const digits = trimmed.replace(/[^\d]/g, "");
-  if (!digits) return "";
-  return `${plus ? "+" : ""}${digits}`;
+  const digits = raw.replace(/\D/g, "");
+  return digits.length < 6 ? "" : `${raw.trim().startsWith("+") ? "+" : ""}${digits}`;
 }
 
-/** Case/space-insensitive key for unique natural labels. */
-export function labelKey(raw: string): string {
-  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+/** Case- and space-insensitive key for names that must be unique. */
+export const labelKey = (raw: string): string => raw.trim().toLowerCase().replace(/\s+/g, " ");
+
+export const isValidEmail = (raw: string): boolean => /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(raw.trim());
+
+/** An http(s) address, or null. "example.com" becomes "https://example.com". */
+export function normalizeWebsite(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:/i.test(text) ? text : `https://${text}`);
+    return (url.protocol === "https:" || url.protocol === "http:") && url.hostname.includes(".") ? url.toString().replace(/\/$/, "") : null;
+  } catch {
+    return null;
+  }
 }
 
-export function isValidEmail(raw: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw.trim());
-}
+/* ─── Request shapes ────────────────────────────────────────────────────── */
 
-/* ─── API schemas ───────────────────────────────────────────────────────── */
-
-export const identityInputSchema = z.object({
-  kind: z.enum(IDENTITY_KINDS),
-  value: z.string().min(3).max(320),
-  label: z.enum(IDENTITY_LABELS).default("work"),
-});
+const id = z.string().min(1).max(64);
+const text = (max: number) => z.string().trim().max(max);
+const when = z.iso.datetime();
+const email = text(320).refine(isValidEmail, "Enter a valid email address.");
+const website = text(300).refine((value) => value === "" || normalizeWebsite(value) !== null, "Enter a web address like example.com.");
 
 export const contactCreateSchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  emailAddress: z.string().trim().min(3).max(320).refine(isValidEmail, "Enter a valid email address"),
-  title: z.string().trim().max(120).optional().default(""),
-  organization: z.string().trim().max(160).optional().default(""),
-  phone: z.string().trim().max(40).optional().default(""),
-  location: z.string().trim().max(120).optional().default(""),
+  name: text(120).min(1, "Enter a name."),
+  emailAddress: email,
+  title: text(120).default(""),
+  organization: text(160).default(""),
+  phone: text(40).default(""),
+  location: text(120).default(""),
+  website: website.default(""),
   avatarToken: z.enum(AVATAR_TOKENS).default("brand"),
-  notes: z.string().max(8000).optional().default(""),
-  tagIds: z.array(z.string()).max(20).optional().default([]),
-  organizationId: z.string().optional().nullable(),
-  affiliationTitle: z.string().trim().max(120).optional().default(""),
+  tagIds: z.array(id).max(20).default([]),
+  note: text(8000).default(""),
 });
+export type ContactCreateInput = z.output<typeof contactCreateSchema>;
 
-export const contactUpdateSchema = contactCreateSchema.partial().extend({
-  isStarred: z.boolean().optional(),
+export const contactUpdateSchema = z.object({
+  name: text(120).min(1, "Enter a name.").optional(),
+  emailAddress: email.optional(),
+  title: text(120).optional(),
+  organization: text(160).optional(),
+  phone: text(40).optional(),
+  location: text(120).optional(),
+  website: website.optional(),
+  avatarToken: z.enum(AVATAR_TOKENS).optional(),
+  /** The full set of tags, when given. */
+  tagIds: z.array(id).max(20).optional(),
 });
+export type ContactUpdateInput = z.output<typeof contactUpdateSchema>;
 
-export const organizationCreateSchema = z.object({
-  name: z.string().trim().min(1).max(160),
-  website: z.string().trim().max(300).optional().default(""),
-  industry: z.string().trim().max(120).optional().default(""),
-  description: z.string().max(4000).optional().default(""),
-  phone: z.string().trim().max(40).optional().default(""),
-  email: z.string().trim().max(320).optional().default(""),
-  location: z.string().trim().max(160).optional().default(""),
-  logoToken: z.enum(AVATAR_TOKENS).default("brand"),
-  notes: z.string().max(4000).optional().default(""),
+export const organizationUpdateSchema = z.object({
+  name: text(160).min(1, "Enter a name.").optional(),
+  website: website.optional(),
+  industry: text(120).optional(),
+  description: text(4000).optional(),
+  phone: text(40).optional(),
+  email: z.union([z.literal(""), email]).optional(),
+  location: text(160).optional(),
+  logoToken: z.enum(AVATAR_TOKENS).optional(),
+  notes: text(8000).optional(),
+  tagIds: z.array(id).max(20).optional(),
+  archived: z.boolean().optional(),
 });
+export type OrganizationUpdateInput = z.output<typeof organizationUpdateSchema>;
+export const organizationCreateSchema = organizationUpdateSchema.omit({ archived: true }).extend({ name: text(160).min(1, "Enter a name.") });
+export type OrganizationCreateInput = z.output<typeof organizationCreateSchema>;
 
-export const organizationUpdateSchema = organizationCreateSchema.partial();
-
-export const affiliationInputSchema = z.object({
-  organizationId: z.string(),
-  title: z.string().trim().max(120).optional().default(""),
-  startDate: z.string().datetime().optional().nullable(),
-  endDate: z.string().datetime().optional().nullable(),
-  isPrimary: z.boolean().optional().default(false),
-  notes: z.string().max(2000).optional().default(""),
-});
-
-export const tagCreateSchema = z.object({
-  label: z.string().trim().min(1).max(40),
-  colorToken: z.enum(AVATAR_TOKENS).default("brand"),
-});
-
-export const noteCreateSchema = z.object({
-  body: z.string().trim().min(1).max(8000),
-  visibility: z.enum(NOTE_VISIBILITIES).default("private"),
-  pinned: z.boolean().optional().default(false),
-});
-
-export const noteUpdateSchema = noteCreateSchema.partial();
+export const tagSchema = z.object({ label: text(40).min(1, "Enter a name for the tag."), colorToken: z.enum(AVATAR_TOKENS).default("slate") });
 
 export const followUpCreateSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  detail: z.string().trim().max(2000).optional().default(""),
-  dueAt: z.string().datetime().optional().nullable(),
+  title: text(200).min(1, "Say what the follow-up is."),
+  detail: text(2000).default(""),
+  dueAt: when.nullable().default(null),
+  reminderAt: when.nullable().default(null),
+  direction: z.enum(FOLLOW_UP_DIRECTIONS).default("mine"),
+});
+export type FollowUpCreateInput = z.output<typeof followUpCreateSchema>;
+
+export const followUpPatchSchema = z.object({
+  title: text(200).min(1).optional(),
+  detail: text(2000).nullable().optional(),
+  dueAt: when.nullable().optional(),
+  reminderAt: when.nullable().optional(),
+  direction: z.enum(FOLLOW_UP_DIRECTIONS).optional(),
+  status: z.enum(["open", "done", "dismissed", "snoozed"]).optional(),
+  snoozedUntil: when.nullable().optional(),
+  completionNotes: text(2000).optional(),
 });
 
-export type ContactCreateInput = z.infer<typeof contactCreateSchema>;
-export type ContactUpdateInput = z.infer<typeof contactUpdateSchema>;
-export type OrganizationCreateInput = z.infer<typeof organizationCreateSchema>;
-export type AffiliationInput = z.infer<typeof affiliationInputSchema>;
-export type NoteCreateInput = z.infer<typeof noteCreateSchema>;
-export type FollowUpCreateInput = z.infer<typeof followUpCreateSchema>;
+const affiliation = {
+  title: text(120).default(""),
+  startDate: when.nullable().default(null),
+  endDate: when.nullable().default(null),
+  isPrimary: z.boolean().default(false),
+};
+
+/** Every change to what hangs on a contact. */
+export const contactOpSchema = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("star"), value: z.boolean() }),
+  z.object({ op: z.literal("archive"), value: z.boolean() }),
+  z.object({ op: z.literal("add-tag"), tagId: id }),
+  z.object({ op: z.literal("remove-tag"), tagId: id }),
+  z.object({ op: z.literal("add-identity"), kind: z.enum(["email", "phone"]), value: text(320).min(1), label: z.enum(IDENTITY_LABELS).default("work") }),
+  z.object({ op: z.literal("remove-identity"), identityId: id }),
+  z.object({ op: z.literal("add-affiliation"), organizationName: text(160).min(1, "Enter an organization."), ...affiliation }),
+  z.object({ op: z.literal("update-affiliation"), affiliationId: id, ...affiliation }),
+  z.object({ op: z.literal("remove-affiliation"), affiliationId: id }),
+  z.object({ op: z.literal("save-note"), noteId: id.nullable(), body: z.string().max(40_000), baseUpdatedAt: when.nullable().default(null) }),
+  z.object({ op: z.literal("note-visibility"), noteId: id, organizationId: id.nullable() }),
+  z.object({ op: z.literal("pin-note"), noteId: id, value: z.boolean() }),
+  z.object({ op: z.literal("delete-note"), noteId: id }),
+  z.object({ op: z.literal("add-follow-up"), ...followUpCreateSchema.shape }),
+  z.object({ op: z.literal("action-status"), meetingId: id, actionId: id, done: z.boolean() }),
+]);
+export type ContactOp = z.output<typeof contactOpSchema>;
+
+export type Result<T = object> = ({ ok: true } & T) | { ok: false; code: "not-found" | "conflict" | "invalid" | "forbidden"; message: string; contactId?: string };
+export const fail = (code: "not-found" | "conflict" | "invalid" | "forbidden", message: string, contactId?: string) =>
+  ({ ok: false, code, message, ...(contactId ? { contactId } : {}) }) as const;
+export const statusOf = (code: string): number => ({ "not-found": 404, conflict: 409, forbidden: 403 })[code] ?? 400;

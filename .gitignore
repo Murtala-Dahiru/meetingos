@@ -14,7 +14,7 @@ npm-debug.log*
 
 # Local env files (the committed .env is a placeholder)
 .env*.local
-db/
+/db/
 .data/
 src/generated/
 logs/
@@ -29,3 +29,7 @@ storage/
 *.log
 .next-*/
 backups/
+# Copied from node_modules before each build
+public/whiteboard/
+# Dated reports and screenshots of earlier work. Kept on the author's computer: they describe states that no longer exist.
+docs/history/

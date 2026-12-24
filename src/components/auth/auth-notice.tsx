@@ -7,10 +7,13 @@ import { cn } from "@/lib/utils";
  */
 export function AuthNotice({
   message,
+  tone = "info",
   children,
   className,
 }: {
   message: string;
+  /** "danger" when something the person tried did not work. */
+  tone?: "info" | "danger";
   children?: React.ReactNode;
   className?: string;
 }) {
@@ -18,7 +21,8 @@ export function AuthNotice({
     <div
       role="alert"
       className={cn(
-        "rounded-xl border border-info-200 bg-info-50 p-4 text-sm leading-relaxed text-info-700",
+        "rounded-xl border p-4 text-sm leading-relaxed",
+        tone === "danger" ? "border-danger-200 bg-danger-50 text-danger-700" : "border-info-200 bg-info-50 text-info-700",
         className,
       )}
     >

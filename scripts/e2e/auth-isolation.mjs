@@ -72,7 +72,7 @@ try {
   check("auth cookie set", Boolean(authCookie));
   check("auth cookie is HttpOnly", Boolean(authCookie && A.last[authCookie]?.includes("httponly")));
 
-  r = await call(A, "/api/home/today");
+  r = await call(A, "/api/home");
   check("confirmed session reaches protected API", r.status === 200, `status ${r.status}`);
 
   r = await call(A, "/auth/callback?token_hash=" + link.data.properties.hashed_token + "&type=signup");
@@ -94,9 +94,9 @@ try {
   const contactId = r.json?.contactId ?? r.json?.data?.id ?? r.json?.contact?.id ?? r.json?.id ?? r.json?.data?.contact?.id;
   check("A creates a contact", r.status >= 200 && r.status < 300 && Boolean(contactId), `status ${r.status} ${JSON.stringify(r.json)?.slice(0, 160)}`);
   if (contactId) {
-    r = await call(A, `/api/people/${contactId}`);
+    r = await call(A, `/api/people/${contactId}/sections?section=meetings`);
     check("A reads own contact", r.status === 200, `status ${r.status}`);
-    r = await call(B, `/api/people/${contactId}`);
+    r = await call(B, `/api/people/${contactId}/sections?section=meetings`);
     check("B cannot read A's contact (ID manipulation)", r.status === 404 || r.status === 403, `status ${r.status}`);
     r = await call(B, `/api/people/${contactId}`, { method: "DELETE" });
     check("B cannot delete A's contact", r.status === 404 || r.status === 403, `status ${r.status}`);
@@ -105,7 +105,7 @@ try {
     check("A's contact absent from B's directory", r.status === 200 && !leaked, `status ${r.status}`);
   }
 
-  r = await call(A, "/api/meetings", { method: "POST", body: { kind: "instant", title: `E2E meeting ${tag}` } });
+  r = await call(A, "/api/meetings", { method: "POST", body: { kind: "team", title: `E2E meeting ${tag}` } });
   const meetingId = r.json?.data?.id ?? r.json?.meeting?.id ?? r.json?.id ?? r.json?.data?.meetingId;
   check("A creates a meeting", r.status >= 200 && r.status < 300 && Boolean(meetingId), `status ${r.status} ${JSON.stringify(r.json)?.slice(0, 160)}`);
   if (meetingId) {
@@ -124,7 +124,9 @@ try {
     auth: { persistSession: false }, global: { headers: { Authorization: `Bearer ${sB.data.session.access_token}` } },
   });
   const own = await userClient.from("User").select("id");
-  check("RLS: B sees exactly own User row", !own.error && own.data.length === 1 && own.data[0].id === users[1], own.error?.message ?? `${own.data?.length} rows`);
+  // A server on a preview schema keeps its people there; the Data API only serves `public`, so then there is no row at all.
+  const preview = process.argv.includes("--preview");
+  check(preview ? "RLS: B sees nobody else's User row" : "RLS: B sees exactly own User row", !own.error && (preview ? own.data.length === 0 : own.data.length === 1 && own.data[0].id === users[1]), own.error?.message ?? `${own.data?.length} rows`);
   const contacts = await userClient.from("Contact").select("id");
   check("RLS: B cannot query Contact table directly", Boolean(contacts.error), contacts.error?.code ?? `${contacts.data?.length} rows`);
   const pureAnon = createClient(env.SUPABASE_URL, env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY, { auth: { persistSession: false } });
@@ -148,13 +150,13 @@ try {
   check("old password no longer works", r.status === 401);
   r = await call(B2, "/api/auth/sign-in", { method: "POST", body: { email: emailB, password: newPw } });
   check("new password works", r.status === 200);
-  r = await call(B, "/api/home/today");
+  r = await call(B, "/api/home");
   check("other sessions revoked after reset (B's original session)", r.status === 401, `status ${r.status}`);
 
   // --- Sign-out ---
   r = await call(A, "/api/auth/sign-out", { method: "POST" });
   check("sign-out", r.status === 200);
-  r = await call(A, "/api/home/today");
+  r = await call(A, "/api/home");
   check("signed-out session rejected", r.status === 401, `status ${r.status}`);
   r = await call(A, "/home");
   check("signed-out page visit redirects to sign-in", r.status === 307 && r.location?.includes("/sign-in"), r.location ?? "");

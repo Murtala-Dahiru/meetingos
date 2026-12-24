@@ -1,19 +1,16 @@
 import type { Metadata } from "next";
 import { ProfileForm } from "@/components/settings/profile-form";
-import { SettingsSectionHeading } from "@/components/settings/section-heading";
+import { SettingsPage } from "@/components/settings/ui";
+import { getOwnProfile } from "@/lib/server/people/profiles";
+import { signedInUser } from "@/lib/server/settings/page";
 
-export const metadata: Metadata = {
-  title: "Settings — Profile",
-};
+export const metadata: Metadata = { title: "Profile" };
 
-export default function SettingsProfilePage() {
+export default async function ProfileSettingsPage() {
+  const profile = await getOwnProfile(await signedInUser());
   return (
-    <>
-      <SettingsSectionHeading
-        title="Profile"
-        description="How you appear in meetings, threads, and memories across MeetingOS."
-      />
-      <ProfileForm />
-    </>
+    <SettingsPage title="Profile" description="How people see you across MeetingOS.">
+      <ProfileForm profile={profile} part="profile" />
+    </SettingsPage>
   );
 }

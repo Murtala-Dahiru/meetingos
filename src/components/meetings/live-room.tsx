@@ -1,797 +1,586 @@
 "use client";
 
 /**
- * The MeetingOS Live Room — one integrated environment where people meet,
- * discuss, present, collaborate and decide, without leaving the meeting.
+ * The live room on the whole screen: people, what they present, and the
+ * meeting's workspace.
  *
- * Three room modes (instantly switchable, state-preserving):
- * - Conversation: video first (gallery/speaker), workspace as a drawer.
- * - Collaboration: live video beside the shared workspace (resizable).
- * - Presentation: the shared material on stage, participants as a strip.
- *
- * The media experience from Phase 4 is fully preserved — the video area is
- * a single persistent container that changes size between modes, so video
- * tiles (and their LiveKit tracks) are never unmounted or interrupted by a
- * mode switch.
+ * Every view arranges the same picture tiles, so changing it never
+ * interrupts anyone's video. The workspace is optional: if it can't be
+ * loaded, the meeting goes on without it.
  */
 
 import * as React from "react";
-import { Loader2, Lock, MonitorUp, PanelRightClose, ShieldCheck, Signal, Users, X } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
-import { MeetingToolbar, type MeetingLayout, type RoomMode } from "@/components/meetings/meeting-toolbar";
-import { MeetingChatPanel } from "@/components/meetings/meeting-chat-panel";
-import { MeetingParticipantsPanel, type WaitingGuest } from "@/components/meetings/meeting-participants-panel";
-import { VideoTile } from "@/components/meetings/video-tile";
-import { useMeetingEngine } from "@/lib/meetings/use-meeting-engine";
-import { Track, type ConnectionQuality } from "livekit-client";
-import { cn } from "@/lib/utils";
-import {
-  MeetingWorkspaceProvider,
-  useWorkspace,
-} from "@/components/workspace/workspace-provider";
-import {
-  WorkspacePanels,
-  type WorkspaceTabId,
-} from "@/components/workspace/workspace-panels";
-import type { WorkspaceState } from "@/lib/workspace/protocol";
 import dynamic from "next/dynamic";
+import { Captions as CaptionsIcon, ChevronLeft, ChevronRight, Loader2, Lock, Minimize2, PictureInPicture2, Presentation, Users, X, type LucideIcon } from "lucide-react";
+import { LogoMark } from "@/components/shared/logo";
+import { useMediaQuery } from "@/components/inbox/shared";
+import { MeetingChatPanel } from "@/components/meetings/meeting-chat-panel";
+import { HandQueue, MeetingNews, MeetingNotices } from "@/components/meetings/meeting-notices";
+import { MeetingParticipantsPanel } from "@/components/meetings/meeting-participants-panel";
+import { Captions, MeetingStage } from "@/components/meetings/meeting-stage";
+import { MeetingToolbar, viewOf, type RoomMode, type RoomPanel } from "@/components/meetings/meeting-toolbar";
+import { Elapsed, TimerChip } from "@/components/meetings/room-parts";
+import { Tooltip } from "@/components/ui/tooltip";
+import { WorkspacePanels, type WorkspaceTabId } from "@/components/workspace/workspace-panels";
+import { MeetingWorkspaceProvider, useWorkspaceConnection, WorkspaceGate } from "@/components/workspace/workspace-provider";
+import type { MeetingPreferences } from "@/lib/meetings/preferences";
+import type { HostActionFn, HostInfo } from "@/lib/meetings/use-host-controls";
+import { canPreviewOwnScreen, type FloatingReaction, type MeetingEngine } from "@/lib/meetings/use-meeting-engine";
+import { useCopyLink } from "@/lib/meetings/share";
+import { cn } from "@/lib/utils";
+import type { DocumentDTO, StageState, WorkspaceState } from "@/lib/workspace/protocol";
 
 const CanvasBoard = dynamic(() => import("@/components/workspace/canvas-excalidraw"), {
   ssr: false,
-  loading: () => <div className="flex h-full items-center justify-center text-sm text-muted-foreground">Loading the whiteboard…</div>,
+  loading: () => <p className="m-auto text-sm text-muted-foreground">Loading the whiteboard…</p>,
 });
+
+export type RoomDialog = "devices" | "details" | "record" | "transcript" | "end" | "keys";
 
 export interface LiveRoomProps {
   meetingId: string;
   meetingTitle: string;
-  isGuest: boolean;
-  locked: boolean;
-  waitingGuests: WaitingGuest[];
-  engine: ReturnType<typeof useMeetingEngine>;
-  onHostAction: (action: string, extra?: Record<string, unknown>) => void;
-  onLeave: (endForEveryone: boolean) => void;
-  onOpenDevices: () => void;
-  onOpenDetails: () => void;
-  onRecordConsent: () => void;
-  joinLinkUrl: string;
+  hostName: string;
+  engine: MeetingEngine;
+  host: HostInfo | null;
+  onAction: HostActionFn;
+  isHost: boolean;
+  /** The organizer or an administrator. */
+  hasAuthority: boolean;
+  /** Guests came by a link; they don't hand out the meeting's. */
+  canShareLink: boolean;
+  panel: RoomPanel | null | undefined;
+  onPanel: (panel: RoomPanel | null) => void;
+  preferences: MeetingPreferences;
+  onPreferences: (change: Partial<MeetingPreferences>) => void;
+  onDialog: (dialog: RoomDialog) => void;
+  onMinimise: (() => void) | null;
+  /** The page behind the meeting is being fetched. */
+  minimising: boolean;
+  /** Only where the camera can do it. */
+  blur: { on: boolean } | null;
+  onPictureInPicture: (() => void) | null;
+  /** Asks this person whether their words may be written down. */
+  consent: React.ReactNode;
+  ref?: React.Ref<HTMLElement>;
 }
 
 export function LiveRoom(props: LiveRoomProps) {
   return (
-    <MeetingWorkspaceProvider meetingId={props.meetingId} initial={null}>
-      <LiveRoomInner {...props} />
+    <MeetingWorkspaceProvider meetingId={props.meetingId}>
+      <Room {...props} />
     </MeetingWorkspaceProvider>
   );
 }
 
-function LiveRoomInner(props: LiveRoomProps) {
-  const { engine } = props;
-  const { state: ws, status: wsStatus } = useWorkspace();
+function Room(props: LiveRoomProps) {
+  const { engine, meetingId, host, preferences, onPanel, onDialog } = props;
+  const { participants } = engine;
+  const { state: workspace, mutate } = useWorkspaceConnection();
+  const section = React.useRef<HTMLElement | null>(null);
 
-  const [roomMode, setRoomMode] = React.useState<RoomMode>(ws.workspace.defaultMode);
-  const [layout, setLayout] = React.useState<MeetingLayout>("gallery");
-  const [workspaceOpen, setWorkspaceOpen] = React.useState(roomMode === "collaboration");
-  const [workspaceTab, setWorkspaceTab] = React.useState<WorkspaceTabId | "chat">(
-    roomMode === "collaboration" ? "agenda" : "notes",
-  );
-  const [chatOpen, setChatOpen] = React.useState(false);
-  const [participantsOpen, setParticipantsOpen] = React.useState(false);
-  const [pinnedId, setPinnedId] = React.useState<string | null>(null);
-  const [splitRatio, setSplitRatio] = React.useState(0.52);
-  const [stageNotice, setStageNotice] = React.useState<string | null>(null);
+  // The kind of meeting suggests a view; after that it is the person's choice.
+  const [chosenMode, setMode] = React.useState<RoomMode | null>(null);
+  const mode = chosenMode ?? workspace?.workspace.defaultMode ?? "conversation";
+  const wide = useMediaQuery("(min-width: 64rem)");
+  const panel = props.panel === undefined ? (mode === "collaboration" && wide ? "workspace" : null) : props.panel;
+  const [workspaceOpened, setWorkspaceOpened] = React.useState(false);
+  if (panel === "workspace" && !workspaceOpened) setWorkspaceOpened(true);
+  const [tab, setTab] = React.useState<WorkspaceTabId>("agenda");
+  const [pinned, setPinned] = React.useState<string | null>(null);
+  const [videoShare, setVideoShare] = React.useState(45);
+  const [dismissedStage, setDismissedStage] = React.useState<string | null>(null);
+  const [chosenSharer, setChosenSharer] = React.useState<string | null>(null);
 
-  const isHost = props.engine.participants.find((p) => p.isLocal)?.role === "host"
-    || props.engine.participants.find((p) => p.isLocal)?.role === "cohost";
-  const local = engine.participants.find((p) => p.isLocal);
-  const activeSpeaker = engine.participants.find((p) => p.identity === engine.activeSpeakerId);
-  const screenSharer = engine.participants.find((p) => p.screenEnabled);
-
-  // The shared stage (facilitator-controlled) or a live screen share.
-  const stage = ws.workspace.stage;
-  const stageDoc = stage?.kind === "document" ? ws.documents.find((doc) => doc.id === stage.documentId) ?? null : null;
-  const stageActive =
-    Boolean(screenSharer) || (roomMode === "presentation" && (stage?.kind === "document" || stage?.kind === "canvas"));
-
-  // Suggest (never force) the presentation mode when someone starts presenting.
-  const lastStageKind = React.useRef<string>(stage?.kind ?? "none");
+  const me = participants.find((person) => person.isLocal);
+  const changeMode = (next: RoomMode, layout?: "gallery" | "speaker") => {
+    setMode(next);
+    setPinned(null);
+    if (layout) props.onPreferences({ view: layout });
+    if (next === "collaboration") onPanel("workspace");
+    else if (panel === "workspace" && mode === "collaboration") onPanel(null);
+  };
+  const { setChatVisible } = engine;
+  const chatVisible = panel === "chat" || (panel === "workspace" && tab === "chat");
   React.useEffect(() => {
-    if (stage?.kind && stage.kind !== "none" && stage.kind !== lastStageKind.current) {
-      lastStageKind.current = stage.kind;
-      if (roomMode !== "presentation") {
-        setStageNotice(`${stage.presenterName || "The facilitator"} is presenting — switch to Presentation to follow along.`);
-      }
-    }
-    if (!stage?.kind || stage.kind === "none") lastStageKind.current = "none";
-  }, [stage?.kind, stage?.presenterName, roomMode]);
+    setChatVisible(chatVisible);
+    // Behind another page nobody reads it.
+    return () => setChatVisible(false);
+  }, [chatVisible, setChatVisible]);
 
-  // Present a document straight from the Documents panel (facilitator).
-  const handleStageDocument = React.useCallback(
-    (document: WorkspaceState["documents"][number]) => {
-      if (!ws.permissions.isFacilitator) return;
-      void fetch(`/api/meetings/${props.meetingId}/workspace/ops`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          type: "facilitate.stage",
-          stage: { kind: "document", documentId: document.id, page: 1, presenterName: ws.permissions.actorName },
-        }),
-      }).catch(() => undefined);
-      setRoomMode("presentation");
-      setWorkspaceOpen(false);
-    },
-    [ws.permissions, props.meetingId],
-  );
+  const sharers = participants.filter((person) => person.screenEnabled);
+  // One's own whole display can't be shown here without mirroring itself for ever: whoever presents it sees the people instead.
+  const watchable = sharers.filter((person) => !person.isLocal || canPreviewOwnScreen(person.screen));
+  const sharer = watchable.find((person) => person.identity === chosenSharer) ?? watchable.filter((person) => !person.isLocal).at(-1) ?? watchable[0] ?? null;
+  const stage = workspace?.workspace.stage ?? null;
+  const stageKey = stage ? `${stage.kind}:${stage.documentId}` : null;
+  const stageDoc = stage?.kind === "document" ? (workspace?.documents.find((doc) => doc.id === stage.documentId) ?? null) : null;
+  const showsStage = mode === "presentation" && (stage?.kind === "canvas" || stageDoc !== null);
+  const isFacilitator = workspace?.permissions.isFacilitator ?? false;
+  const present = (next: { kind: "none" | "document" | "canvas"; documentId?: string | null; page?: number }) =>
+    void mutate({ type: "facilitate.stage", stage: { documentId: null, page: 1, ...next } });
 
-  const handleTabChange = React.useCallback((tab: WorkspaceTabId | "chat") => {
-    setWorkspaceTab(tab);
-    if (tab === "chat") setChatOpen(true);
-  }, []);
+  const people = () => onPanel("people");
+  const toggle = (next: RoomPanel) => onPanel(panel === next ? null : next);
+  const hands = participants.filter((person) => person.handRaisedAt && !person.isLocal).length;
+  const chat = <MeetingChatPanel meetingId={meetingId} messages={engine.chat} canWrite={engine.canChat} onSend={engine.sendChat} onRetry={engine.retryChat} />;
+  const beside = mode === "collaboration" && panel === "workspace";
+  const view = viewOf(mode, preferences.view);
+  const fullScreen = () => void (document.fullscreenElement ? document.exitFullscreen() : section.current?.requestFullscreen?.()?.catch(() => undefined));
 
-  // Mode switch keeps all panels mounted; the workspace opens by default in
-  // collaboration and closes (as a drawer) otherwise.
-  function switchMode(mode: RoomMode) {
-    setRoomMode(mode);
-    if (mode === "collaboration") setWorkspaceOpen(true);
-  }
-
-  const elapsedMs = useElapsed(true);
-  const participants = engine.participants;
+  React.useEffect(() => section.current?.focus({ preventScroll: true }), []);
+  const talking = useKeys(section, {
+    m: () => void engine.toggleMic(),
+    v: () => void engine.toggleCamera(),
+    s: () => engine.canShareScreen && void engine.toggleScreenShare(),
+    h: engine.toggleHand,
+    c: () => toggle("chat"),
+    p: () => toggle("people"),
+    g: () => changeMode("conversation", preferences.view === "gallery" ? "speaker" : "gallery"),
+    w: () => props.onMinimise?.(),
+    "?": () => onDialog("keys"),
+    escape: () => panel && onPanel(null),
+  }, me?.audioEnabled ?? true, engine.setMic);
 
   return (
-    <div className="flex h-[calc(100vh-3.5rem)] flex-col bg-slate-950 text-white">
-      {/* ---------------- header ---------------- */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-3 px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-sm font-semibold">{props.meetingTitle}</h1>
-          <Badge variant="outline" className="hidden border-white/15 bg-white/5 text-white/70 sm:inline-flex">
-            {ws.meeting.meetingKind.replace("-", " ")}
-          </Badge>
-          {props.locked ? (
-            <Badge variant="outline" className="gap-1 border-amber-400/40 bg-amber-400/10 text-amber-200">
-              <Lock className="size-3" aria-hidden="true" /> Locked
-            </Badge>
-          ) : null}
-          {ws.workspace.facilitatorName ? (
-            <Badge variant="outline" className="hidden border-sky-400/40 bg-sky-400/10 text-sky-200 md:inline-flex">
-              {ws.workspace.facilitatorName} facilitating
-            </Badge>
-          ) : null}
-          {engine.recording || engine.remoteRecording ? (
-            <span
-              role="status"
-              className="flex items-center gap-1.5 rounded-full bg-red-500/90 px-2.5 py-0.5 text-xs font-bold tracking-wide text-white"
-            >
-              <span className="size-2 animate-pulse rounded-full bg-white" aria-hidden="true" />
-              REC
+    <section
+      ref={(element) => {
+        section.current = element;
+        if (typeof props.ref === "function") props.ref(element);
+        else if (props.ref) props.ref.current = element;
+      }}
+      tabIndex={-1}
+      aria-label={`Meeting, ${props.meetingTitle}`}
+      className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-[#0c0e12] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] pt-[env(safe-area-inset-top)] text-white outline-none"
+    >
+      <header className="flex h-14 shrink-0 items-center justify-between gap-3 px-3 sm:px-4 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] lg:px-5 lg:[&>*:last-child]:justify-end [@media(max-height:480px)]:h-11">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <LogoMark tone="light" className="size-5 shrink-0 max-sm:hidden" />
+          <button type="button" onClick={() => onDialog("details")} className="min-w-0 rounded-md text-left outline-none hover:underline focus-visible:ring-2 focus-visible:ring-white/90" title="Meeting details">
+            <h1 className="truncate text-[15px] font-semibold">{props.meetingTitle}</h1>
+          </button>
+          {host?.locked ? <Lock className="size-3.5 shrink-0 text-amber-200" aria-label="The meeting is locked" /> : null}
+          {engine.recordedBy ? (
+            <span role="status" className="flex shrink-0 items-center gap-1.5 rounded-md bg-[#d9474c] px-2 py-0.5 text-xs font-semibold" title={`Recorded by ${engine.recordedBy}`}>
+              <span className="size-1.5 animate-live-pulse rounded-full bg-white" aria-hidden="true" />
+              <span className="max-sm:sr-only">Recording</span>
             </span>
           ) : null}
-          {props.waitingGuests.length > 0 && isHost ? (
-            <button
-              type="button"
-              onClick={() => setParticipantsOpen(true)}
-              className="rounded-full bg-amber-400/15 px-2.5 py-0.5 text-xs font-semibold text-amber-200 hover:bg-amber-400/25"
-            >
-              {props.waitingGuests.length} waiting
-            </button>
-          ) : null}
-          {wsStatus === "reconnecting" ? (
-            <span className="flex items-center gap-1 text-xs font-medium text-amber-300">
-              <Loader2 className="size-3 animate-spin" aria-hidden="true" /> syncing…
+          {engine.transcribedBy ? (
+            <span role="status" className="flex shrink-0 items-center gap-1.5 rounded-md bg-white/12 px-2 py-0.5 text-xs font-semibold" title={`Transcript started by ${engine.transcribedBy}`}>
+              <CaptionsIcon className="size-3.5" aria-hidden="true" />
+              <span className="max-sm:sr-only">Transcript</span>
             </span>
           ) : null}
         </div>
-        <div className="flex items-center gap-3 text-xs text-white/70">
-          {ws.workspace.timer ? <TimerChip /> : null}
-          <span className="tabular-nums">{formatElapsed(elapsedMs)}</span>
-          <span className="flex items-center gap-1">
+        <div className="hidden min-w-0 md:block">
+          {workspace ? (
+            <TopicBar
+              state={workspace}
+              onOpen={() => {
+                setTab("agenda");
+                onPanel("workspace");
+              }}
+            />
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-1 text-[13px] text-white/70">
+          {workspace?.workspace.facilitatorName ? <span className="mr-2 hidden xl:inline">Facilitator: {workspace.workspace.facilitatorName}</span> : null}
+          {workspace?.workspace.timer ? <TimerChip timer={workspace.workspace.timer} /> : null}
+          <span className="mx-1.5 xl:hidden"><Elapsed since={engine.join?.startedAtMs ?? null} /></span>
+          <button type="button" onClick={() => toggle("people")} className="mr-1 flex h-9 items-center gap-1 rounded-lg px-2 tabular-nums outline-none hover:bg-white/10 focus-visible:ring-2 focus-visible:ring-white/90" aria-label={`${participants.length} in the meeting, show them`}>
             <Users className="size-3.5" aria-hidden="true" />
             {participants.length}
-          </span>
-          <span className="hidden items-center gap-1 sm:flex">
-            <Signal className="size-3.5" aria-hidden="true" />
-            {connectionLabel(participants)}
-          </span>
+          </button>
+          {props.onPictureInPicture ? <HeaderButton icon={PictureInPicture2} label="Keep above other programs" className="max-md:hidden" onClick={props.onPictureInPicture} /> : null}
+          {props.onMinimise ? <HeaderButton icon={Minimize2} label="Keep working, meeting in a small window (W)" onClick={props.onMinimise} busy={props.minimising} /> : null}
         </div>
-      </div>
+      </header>
 
-      {/* ---------------- body ---------------- */}
-      <div className="relative flex min-h-0 flex-1 gap-2 px-2 pb-2 sm:px-4">
-        {/* presentation stage (appears in presentation mode / screen share) */}
-        {stageActive ? (
-          <div className="flex min-w-0 flex-1 flex-col">
-            {screenSharer ? (
-              <ScreenShareStage
-                sharer={screenSharer}
-                attachVideo={engine.attachVideo}
-              />
-            ) : stage?.kind === "document" && stageDoc ? (
-              <DocumentStage doc={stageDoc} page={stage.page} />
-            ) : (
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-white">
-                <CanvasBoard />
-              </div>
-            )}
-          </div>
-        ) : null}
-
-        {/* the persistent media column — never unmounted across modes */}
-        <div
-          className={cn(
-            "relative flex min-h-0 min-w-0 flex-col gap-2",
-            stageActive
-              ? "w-40 shrink-0 lg:w-48" // participant strip while presenting
-              : roomMode === "collaboration"
-                ? "min-w-0 shrink-0"
-                : "flex-1",
-          )}
-          style={
-            roomMode === "collaboration" && !stageActive
-              ? { flexBasis: `${Math.round(splitRatio * 100)}%` }
-              : undefined
-          }
-        >
-          <ReactionOverlay reactions={engine.reactions} />
-
-          {engine.status === "reconnecting" ? (
-            <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full bg-amber-500/95 px-4 py-1.5 text-xs font-semibold text-amber-950 shadow-lg">
-              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-              Reconnecting…
-            </div>
-          ) : null}
-
-          {engine.moderationNotice ? (
-            <div className="absolute left-1/2 top-3 z-20 flex max-w-md -translate-x-1/2 items-center gap-2 rounded-xl bg-white px-4 py-2 text-xs font-medium text-slate-900 shadow-lg">
-              <ShieldCheck className="size-4 shrink-0 text-brand-600" aria-hidden="true" />
-              <span className="flex-1">{engine.moderationNotice}</span>
-              <button type="button" className="font-semibold underline" onClick={engine.dismissModerationNotice}>
-                Dismiss
-              </button>
-            </div>
-          ) : null}
-
-          {stageActive ? (
-            <ParticipantStrip
-              tiles={participants}
-              attachVideo={engine.attachVideo}
-            />
-          ) : roomMode === "collaboration" ? (
-            <CollaborationVideoArea
-              tiles={participants}
-              attachVideo={engine.attachVideo}
-              spotlightId={pinnedId ?? activeSpeaker?.identity ?? local?.identity ?? null}
-              onTogglePin={(identity) => setPinnedId((current) => (current === identity ? null : identity))}
-            />
-          ) : (
-            <ConversationStage
-              tiles={participants}
-              attachVideo={engine.attachVideo}
-              layout={layout}
-              pinnedId={pinnedId}
-              onTogglePin={(identity) => setPinnedId((current) => (current === identity ? null : identity))}
-              spotlightId={pinnedId ?? activeSpeaker?.identity ?? local?.identity ?? null}
-            />
-          )}
-
-          {engine.cameraError || engine.micError || engine.screenError || engine.recordingError ? (
-            <div className="pointer-events-none absolute bottom-2 left-2 z-20 max-w-sm space-y-1.5">
-              {[engine.cameraError, engine.micError, engine.screenError, engine.recordingError]
-                .filter(Boolean)
-                .map((message) => (
-                  <div
-                    key={message}
-                    role="status"
-                    className="pointer-events-auto rounded-xl bg-slate-900/95 px-3 py-2 text-xs text-amber-200 ring-1 ring-white/10"
-                  >
-                    {message}
-                  </div>
-                ))}
-            </div>
-          ) : null}
-        </div>
-
-        {/* collaboration workspace (resizable side-by-side) */}
-        {roomMode === "collaboration" && workspaceOpen ? (
-          <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize workspace"
-              onPointerDown={(event) => {
-                event.preventDefault();
-                const startX = event.clientX;
-                const startRatio = splitRatio;
-                const container = (event.currentTarget.parentElement as HTMLElement).getBoundingClientRect();
-                const move = (moveEvent: PointerEvent) => {
-                  const next = startRatio + (moveEvent.clientX - startX) / container.width;
-                  setSplitRatio(Math.min(0.85, Math.max(0.25, next)));
-                };
-                const up = () => {
-                  window.removeEventListener("pointermove", move);
-                  window.removeEventListener("pointerup", up);
-                };
-                window.addEventListener("pointermove", move);
-                window.addEventListener("pointerup", up);
-              }}
-              className="w-1 shrink-0 cursor-col-resize rounded-full bg-white/10 transition-colors hover:bg-brand-500/60"
-            />
-            <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl bg-background text-slate-900 ring-1 ring-white/10">
-              <button
-                type="button"
-                onClick={() => setWorkspaceOpen(false)}
-                className="flex h-8 shrink-0 items-center justify-end gap-1.5 border-b bg-slate-50 px-2 text-[11px] font-medium text-muted-foreground hover:text-foreground"
-              >
-                <PanelRightClose className="size-3.5" aria-hidden="true" />
-                Close workspace
-              </button>
-              <WorkspacePanels
-                activeTab={workspaceTab}
-                onTabChange={handleTabChange}
-                chatSlot={<MeetingChatPanel messages={engine.chat} onSend={(body) => void engine.sendChat(body)} />}
-                onStageDocument={handleStageDocument}
-              />
-            </div>
-          </>
-        ) : null}
-
-        {/* conversation-mode workspace drawer */}
-        {roomMode !== "collaboration" && workspaceOpen ? (
-          <div className="absolute bottom-0 right-0 top-0 z-30 flex w-[min(30rem,92vw)] flex-col overflow-hidden rounded-xl bg-background text-slate-900 shadow-2xl ring-1 ring-white/10">
-            <div className="flex items-center justify-between border-b bg-slate-50 px-2 pl-3">
-              <p className="text-xs font-semibold">Meeting workspace</p>
-              <button
-                type="button"
-                onClick={() => setWorkspaceOpen(false)}
-                aria-label="Close workspace"
-                className="rounded-md p-1.5 text-muted-foreground hover:bg-muted"
-              >
-                <X className="size-4" aria-hidden="true" />
-              </button>
-            </div>
-            <WorkspacePanels
-              activeTab={workspaceTab}
-              onTabChange={handleTabChange}
-              chatSlot={<MeetingChatPanel messages={engine.chat} onSend={(body) => void engine.sendChat(body)} />}
-              onStageDocument={handleStageDocument}
-            />
-          </div>
-        ) : null}
-
-        {/* Phase 4 side panels (chat / participants) in conversation mode */}
-        {roomMode === "conversation" && (chatOpen || participantsOpen) ? (
-          <aside className="hidden w-80 shrink-0 overflow-hidden rounded-xl bg-white text-slate-900 ring-1 ring-white/10 lg:flex">
-            {participantsOpen ? (
-              <MeetingParticipantsPanel
-                participants={participants}
-                waiting={props.waitingGuests}
-                isHost={Boolean(isHost)}
-                locked={props.locked}
-                onAdmit={(id) => props.onHostAction("admit", { admissionId: id })}
-                onDeny={(id) => props.onHostAction("deny", { admissionId: id })}
-                onAdmitAll={() => props.onHostAction("admit-all")}
-                onMuteRequest={(identity) => void engine.sendChat(`[mute request: ${identity}]`)}
-                onRemove={(identity) => props.onHostAction("remove", { participantId: identityToParticipantId(identity) })}
-                onPromote={(identity) => props.onHostAction("promote", { participantId: identityToParticipantId(identity) })}
-                onDemote={(identity) => props.onHostAction("demote", { participantId: identityToParticipantId(identity) })}
-                onToggleLock={() => props.onHostAction(props.locked ? "unlock" : "lock")}
-              />
-            ) : (
-              <MeetingChatPanel messages={engine.chat} onSend={(body) => void engine.sendChat(body)} />
-            )}
-          </aside>
-        ) : null}
-      </div>
-
-      {/* stage suggestion toast (never rearranges without consent) */}
-      {stageNotice ? (
-        <div className="pointer-events-auto fixed bottom-24 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-xl bg-white px-4 py-2 text-xs font-medium text-slate-900 shadow-2xl">
-          <MonitorUp className="size-4 text-brand-600" aria-hidden="true" />
-          {stageNotice}
-          <button
-            type="button"
-            onClick={() => {
-              setStageNotice(null);
-              setRoomMode("presentation");
-            }}
-            className="ml-1 rounded-md bg-brand-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-brand-500"
+      <div className="relative flex min-h-0 flex-1 gap-3 px-2 sm:px-4 lg:px-5">
+        <div className={cn("relative flex min-h-0 min-w-0 flex-1", beside && "lg:flex-none")} style={beside && wide ? { width: `${videoShare}%` } : undefined}>
+          <MeetingStage
+            engine={engine}
+            view={mode === "conversation" ? preferences.view : "speaker"}
+            pinned={pinned}
+            onPin={setPinned}
+            hideSelf={preferences.hideSelf}
+            sharers={watchable}
+            shownSharer={sharer}
+            onSharer={setChosenSharer}
+            onPeople={people}
+            document={
+              showsStage && !sharer ? (
+                <SharedStage stage={stage!} doc={stageDoc} canSteer={isFacilitator} onPage={(page) => present({ kind: "document", documentId: stage!.documentId, page })} onStop={() => present({ kind: "none" })} />
+              ) : null
+            }
           >
-            View presentation
-          </button>
-          <button type="button" onClick={() => setStageNotice(null)} className="text-muted-foreground hover:text-foreground">
-            Dismiss
-          </button>
+            <Reactions reactions={engine.reactions} />
+            {engine.status === "idle" || engine.status === "connecting" ? <p role="status" className="absolute inset-0 flex items-center justify-center text-sm text-white/70">Connecting…</p> : null}
+            <div className="pointer-events-none absolute left-2 top-2 z-20 flex flex-col items-start gap-1.5 [&>*]:pointer-events-auto">
+              <MeetingNews engine={engine} />
+              <HandQueue participants={participants} onOpen={people} />
+            </div>
+            <div className="pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-2">
+              <MeetingNotices engine={engine} self={me} host={panel === "people" ? null : host} onAction={props.onAction} look="stage" className="max-w-md" />
+            </div>
+            <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex flex-col items-center gap-2 px-3 [&>*]:pointer-events-auto">
+              {talking ? <p role="status" className="rounded-full bg-brand-600 px-4 py-1.5 text-[13px] font-semibold shadow-lg">Talking while you hold the space bar</p> : null}
+              {props.consent}
+              {me?.screenEnabled && sharer !== me ? (
+                <p role="status" className="flex items-center gap-3 rounded-full bg-brand-600 py-1.5 pl-4 pr-1.5 text-[13px] font-medium shadow-lg">
+                  {sharer ? "Everyone sees your screen too" : "Everyone sees your screen"}
+                  <button type="button" onClick={() => void engine.stopShare()} className="rounded-full bg-white px-3 py-1 font-semibold text-[#14161c] outline-none hover:bg-white/90 focus-visible:ring-2 focus-visible:ring-white">Stop sharing</button>
+                </p>
+              ) : null}
+              {preferences.captions ? <Captions engine={engine} /> : null}
+              {participants.length === 1 && !sharer && !showsStage && engine.status === "connected" ? <AloneHint meetingId={meetingId} canShareLink={props.canShareLink} /> : null}
+              {mode === "presentation" && !sharer && !showsStage ? (
+                <p className="rounded-xl bg-[#1a1d24]/95 px-3.5 py-2 text-center text-xs text-white/75 ring-1 ring-white/10">
+                  Nothing is being presented. {isFacilitator ? "Open the workspace to present a document or the whiteboard, or share your screen." : "It shows here as soon as someone starts."}
+                </p>
+              ) : null}
+              {stage && stageKey !== dismissedStage && !sharer && mode !== "presentation" ? (
+                <div role="status" className="flex max-w-full items-center gap-3 rounded-xl bg-white px-3.5 py-2 text-xs text-[#14161c]">
+                  <span className="min-w-0 truncate">{stage.presenterName || "The facilitator"} is presenting {stage.kind === "canvas" ? "the whiteboard" : (stageDoc?.name ?? "a document")}</span>
+                  <button type="button" onClick={() => changeMode("presentation")} className="shrink-0 font-semibold underline">Watch</button>
+                  <button type="button" onClick={() => setDismissedStage(stageKey)} aria-label="Dismiss" className="shrink-0"><X className="size-3.5" aria-hidden="true" /></button>
+                </div>
+              ) : null}
+              {workspace ? <ActivityToast state={workspace} /> : null}
+              {panel === "chat" ? null : <ChatPreview engine={engine} onOpen={() => onPanel("chat")} />}
+            </div>
+          </MeetingStage>
         </div>
-      ) : null}
 
-      {/* activity toasts */}
-      <ActivityToasts />
+        {beside && wide ? <Divider value={videoShare} onChange={setVideoShare} /> : null}
 
-      {/* ---------------- toolbar ---------------- */}
-      <div className="pointer-events-none flex shrink-0 justify-center px-4 pb-4">
-        <MeetingToolbar
-          micEnabled={Boolean(local?.audioEnabled)}
-          cameraEnabled={Boolean(local?.videoEnabled)}
-          screenSharing={Boolean(local?.screenEnabled)}
-          handRaised={engine.handRaisedIds.has(local?.identity ?? "")}
-          chatOpen={chatOpen}
-          unreadChatCount={engine.unreadChatCount}
-          participantsOpen={participantsOpen}
-          isHost={Boolean(isHost)}
-          layout={layout}
-          roomMode={roomMode}
-          onRoomModeChange={switchMode}
-          workspaceOpen={workspaceOpen}
-          onToggleWorkspace={() => setWorkspaceOpen((open) => !open)}
-          recording={engine.recording}
-          onToggleRecording={props.onRecordConsent}
-          onToggleMic={() => void engine.toggleMic()}
-          onToggleCamera={() => void engine.toggleCamera()}
-          onToggleScreenShare={() => void engine.toggleScreenShare()}
-          onToggleHand={() => engine.toggleHand()}
-          onToggleChat={() => {
-            setChatOpen((open) => !open);
-            if (!chatOpen) engine.setUnreadChatCount(0);
-            if (participantsOpen) setParticipantsOpen(false);
-          }}
-          onToggleParticipants={() => {
-            setParticipantsOpen((open) => !open);
-            if (chatOpen) setChatOpen(false);
-          }}
-          onLayoutChange={setLayout}
-          onReaction={(emoji) => engine.sendReaction(emoji)}
-          onLeave={() => void engine.leave(false)}
-          onEndForEveryone={() => void engine.leave(true)}
-          onOpenDevices={props.onOpenDevices}
-          onOpenDetails={props.onOpenDetails}
-        />
-      </div>
-
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Mode stages
-// ---------------------------------------------------------------------------
-
-function ConversationStage({
-  tiles,
-  attachVideo,
-  layout,
-  pinnedId,
-  onTogglePin,
-  spotlightId,
-}: {
-  tiles: ReturnType<typeof useMeetingEngine>["participants"];
-  attachVideo: (identity: string, element: HTMLVideoElement | null, source?: Track.Source) => void;
-  layout: MeetingLayout;
-  pinnedId: string | null;
-  onTogglePin: (identity: string) => void;
-  spotlightId: string | null;
-}) {
-  const spotlight = tiles.find((tile) => tile.identity === spotlightId) ?? null;
-  const strip = tiles.filter((tile) => tile.identity !== spotlightId);
-
-  if (layout === "speaker" && spotlight) {
-    return (
-      <div className="flex min-h-0 flex-1 flex-col gap-2">
-        <VideoTile
-          {...spotlight}
-          attachVideo={attachVideo}
-          className="min-h-0 flex-1"
-          onTogglePin={() => onTogglePin(spotlight.identity)}
-        />
-        {strip.length > 0 ? (
-          <div className="flex h-28 shrink-0 gap-2 overflow-x-auto pb-1">
-            {strip.map((tile) => (
-              <VideoTile
-                key={tile.identity}
-                {...tile}
-                attachVideo={attachVideo}
-                className="aspect-video h-full shrink-0"
-                onTogglePin={() => onTogglePin(tile.identity)}
-              />
-            ))}
-          </div>
-        ) : null}
-      </div>
-    );
-  }
-
-  const count = tiles.length;
-  return (
-    <div
-      className="grid min-h-0 flex-1 gap-2"
-      style={{
-        gridTemplateColumns: `repeat(${Math.min(count <= 1 ? 1 : count <= 4 ? 2 : count <= 9 ? 3 : 4, count || 1)}, minmax(0, 1fr))`,
-        gridAutoRows: "1fr",
-      }}
-    >
-      {tiles.map((tile) => (
-        <VideoTile
-          key={tile.identity}
-          {...tile}
-          attachVideo={attachVideo}
-          pinned={pinnedId === tile.identity}
-          onTogglePin={() => onTogglePin(tile.identity)}
-        />
-      ))}
-    </div>
-  );
-}
-
-function CollaborationVideoArea({
-  tiles,
-  attachVideo,
-  spotlightId,
-  onTogglePin,
-}: {
-  tiles: ReturnType<typeof useMeetingEngine>["participants"];
-  attachVideo: (identity: string, element: HTMLVideoElement | null, source?: Track.Source) => void;
-  spotlightId: string | null;
-  onTogglePin: (identity: string) => void;
-}) {
-  const spotlight = tiles.find((tile) => tile.identity === spotlightId) ?? null;
-  const strip = tiles.filter((tile) => tile.identity !== spotlightId);
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2">
-      {spotlight ? (
-        <VideoTile
-          {...spotlight}
-          attachVideo={attachVideo}
-          className="min-h-0 flex-[3]"
-          onTogglePin={() => onTogglePin(spotlight.identity)}
-        />
-      ) : null}
-      {strip.length > 0 ? (
-        <div className="grid shrink-0 grid-cols-3 gap-1.5" style={{ flex: strip.length > 2 ? "1.2" : "0 0 auto" }}>
-          {strip.slice(0, 6).map((tile) => (
-            <VideoTile
-              key={tile.identity}
-              {...tile}
-              attachVideo={attachVideo}
-              className="aspect-video"
-              onTogglePin={() => onTogglePin(tile.identity)}
-            />
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function ParticipantStrip({
-  tiles,
-  attachVideo,
-}: {
-  tiles: ReturnType<typeof useMeetingEngine>["participants"];
-  attachVideo: (identity: string, element: HTMLVideoElement | null, source?: Track.Source) => void;
-}) {
-  return (
-    <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
-      {tiles.map((tile) => (
-        <VideoTile
-          key={tile.identity}
-          {...tile}
-          attachVideo={attachVideo}
-          className="aspect-video w-full shrink-0"
-        />
-      ))}
-    </div>
-  );
-}
-
-function ScreenShareStage({
-  sharer,
-  attachVideo,
-}: {
-  sharer: ReturnType<typeof useMeetingEngine>["participants"][number];
-  attachVideo: (identity: string, element: HTMLVideoElement | null, source?: Track.Source) => void;
-}) {
-  return (
-    <VideoTile
-      identity={sharer.identity}
-      name={`${sharer.name} — shared screen`}
-      isLocal={sharer.isLocal}
-      videoEnabled
-      audioEnabled={sharer.audioEnabled}
-      screenShare
-      speaking={false}
-      attachVideo={attachVideo}
-      className="min-h-0 flex-1"
-    />
-  );
-}
-
-function DocumentStage({ doc, page }: { doc: WorkspaceState["documents"][number]; page: number }) {
-  const { mutate } = useWorkspace();
-  const [localPage, setLocalPage] = React.useState(page);
-  React.useEffect(() => setLocalPage(page), [page]);
-
-  const isImage = doc.mimeType.startsWith("image/");
-  const isPdf = doc.mimeType === "application/pdf";
-  const isText = doc.mimeType.startsWith("text/");
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-white text-slate-900">
-      <div className="flex h-10 shrink-0 items-center gap-2 border-b px-3">
-        <p className="min-w-0 flex-1 truncate text-xs font-semibold">{doc.name}</p>
-        {(isPdf || isImage) ? (
-          <div className="flex items-center gap-1 text-xs">
-            <button
-              type="button"
-              aria-label="Previous page"
-              onClick={() => setLocalPage((value) => Math.max(1, value - 1))}
-              className="rounded-md border px-2 py-0.5 hover:bg-muted"
-            >
-              ‹
-            </button>
-            <span className="tabular-nums">{localPage}</span>
-            <button
-              type="button"
-              aria-label="Next page"
-              onClick={() => setLocalPage((value) => value + 1)}
-              className="rounded-md border px-2 py-0.5 hover:bg-muted"
-            >
-              ›
-            </button>
-          </div>
-        ) : null}
-        <button
-          type="button"
-          onClick={() =>
-            void mutate({ type: "facilitate.stage", stage: { kind: "none", documentId: null, page: 1, presenterName: "" } })
-          }
-          className="rounded-md border px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted"
+        <aside
+          aria-label={panel ? { chat: "Chat", people: "People", workspace: "Workspace" }[panel] : undefined}
+          className={cn(
+            "absolute inset-x-2 bottom-0 top-0 z-30 flex-col overflow-hidden rounded-2xl bg-background text-foreground sm:inset-x-4 md:left-auto md:w-[min(26rem,70%)] lg:static lg:inset-auto lg:z-auto",
+            panel ? "flex max-lg:animate-slide-up" : "hidden",
+            beside ? "lg:w-auto lg:min-w-0 lg:flex-1" : panel === "workspace" ? "lg:w-[28rem] lg:shrink-0" : "lg:w-[21rem] lg:shrink-0",
+          )}
         >
-          Stop presenting
-        </button>
-      </div>
-      <div className="min-h-0 flex-1 bg-slate-100 p-2">
-        {isImage ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={doc.url} alt={doc.name} className="mx-auto h-full max-h-full rounded-lg object-contain shadow" />
-        ) : isPdf ? (
-          <iframe src={`${doc.url}#page=${localPage}`} title={doc.name} className="h-full w-full rounded-lg bg-white shadow" />
-        ) : isText ? (
-          <iframe src={doc.url} title={doc.name} className="h-full w-full rounded-lg bg-white shadow" />
-        ) : (
-          <div className="flex h-full flex-col items-center justify-center gap-2 text-sm text-muted-foreground">
-            <p>No inline preview for this file type.</p>
-            <a href={`${doc.url}?download=1`} download={doc.name} className="font-medium text-brand-700 underline">
-              Download to view
-            </a>
+          <div className="flex h-11 shrink-0 items-center justify-between border-b pl-4 pr-2">
+            <h2 className="text-[13px] font-semibold">{panel === "chat" ? "Chat" : panel === "people" ? `People (${participants.length})` : "Workspace"}</h2>
+            <button type="button" onClick={() => onPanel(null)} aria-label="Close panel" className="flex size-9 items-center justify-center rounded-md text-muted-foreground outline-none hover:bg-surface-strong hover:text-foreground focus-visible:ring-2 focus-visible:ring-brand-500/70 max-md:size-11">
+              <X className="size-4" aria-hidden="true" />
+            </button>
           </div>
-        )}
+          {panel === "chat" ? chat : null}
+          {panel === "people" ? <MeetingParticipantsPanel meetingId={meetingId} participants={participants} host={host} hasAuthority={props.hasAuthority} canShareLink={props.canShareLink} onAction={props.onAction} /> : null}
+          {workspaceOpened ? (
+            // Stays in place while another panel is open, so nothing typed is lost.
+            <div className={cn("min-h-0 flex-1 flex-col", panel === "workspace" ? "flex" : "hidden")}>
+              <WorkspaceGate>
+                {isFacilitator && tab === "canvas" && stage?.kind !== "canvas" ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      present({ kind: "canvas" });
+                      changeMode("presentation");
+                    }}
+                    className="flex items-center justify-center gap-1.5 border-b py-1.5 text-xs font-medium text-brand-700 hover:bg-surface"
+                  >
+                    <Presentation className="size-3.5" aria-hidden="true" /> Present the whiteboard to everyone
+                  </button>
+                ) : null}
+                <WorkspacePanels
+                  activeTab={tab}
+                  onTabChange={setTab}
+                  chatSlot={chat}
+                  onStageDocument={
+                    isFacilitator
+                      ? (doc) => {
+                          present({ kind: "document", documentId: doc.id });
+                          changeMode("presentation");
+                        }
+                      : undefined
+                  }
+                />
+              </WorkspaceGate>
+            </div>
+          ) : null}
+        </aside>
       </div>
+
+      <footer className="shrink-0 px-2 pb-[calc(0.625rem+env(safe-area-inset-bottom))] pt-3 sm:px-4 lg:px-5 [@media(max-height:480px)]:pt-1.5">
+        <MeetingToolbar
+          engine={engine}
+          isHost={props.isHost}
+          hasAuthority={props.hasAuthority}
+          attention={(host?.waiting.length ?? 0) + hands}
+          mode={mode}
+          layout={preferences.view}
+          onView={changeMode}
+          panel={panel}
+          onTogglePanel={toggle}
+          hideSelf={preferences.hideSelf}
+          onHideSelf={(hideSelf) => props.onPreferences({ hideSelf })}
+          blur={props.blur}
+          onBlur={(blur) => props.onPreferences({ blur })}
+          showCaptions={preferences.captions}
+          onShowCaptions={(captions) => props.onPreferences({ captions })}
+          onTranscript={() => onDialog("transcript")}
+          onRecord={() => (engine.recording === "on" ? void engine.stopRecording() : onDialog("record"))}
+          onEnd={() => onDialog("end")}
+          onOpenDevices={() => onDialog("devices")}
+          onOpenDetails={() => onDialog("details")}
+          onOpenKeys={() => onDialog("keys")}
+          onMinimise={props.onMinimise}
+          onPictureInPicture={props.onPictureInPicture}
+          onFullScreen={fullScreen}
+          status={
+            <p className="flex items-center gap-2.5 pl-1 text-[13px] text-white/70">
+              <Elapsed since={engine.join?.startedAtMs ?? null} />
+              <span className="truncate">Hosted by {props.hostName}</span>
+            </p>
+          }
+        />
+        <span className="sr-only" role="status">{view.label} view</span>
+      </footer>
+    </section>
+  );
+}
+
+function HeaderButton({ icon: Icon, label, onClick, busy = false, className }: { icon: LucideIcon; label: string; onClick: () => void; busy?: boolean; className?: string }) {
+  return (
+    <Tooltip content={label} side="bottom">
+      <button type="button" onClick={onClick} disabled={busy} aria-busy={busy} aria-label={label.replace(/ \(.\)$/, "")} className={cn("flex size-11 shrink-0 items-center justify-center rounded-lg text-white/80 outline-none transition-colors hover:bg-white/10 hover:text-white focus-visible:ring-2 focus-visible:ring-white/90 md:size-9", className)}>{busy ? <Loader2 className="size-[18px] animate-spin" aria-hidden="true" /> : <Icon className="size-[18px]" aria-hidden="true" />}</button>
+    </Tooltip>
+  );
+}
+
+/* ── Keyboard ───────────────────────────────────────────────────────────────── */
+
+/** Single keys, as long as nobody is typing. Holding the space bar talks. */
+function useKeys(section: React.RefObject<HTMLElement | null>, keys: Record<string, () => unknown>, micOn: boolean, setMic: (on: boolean) => Promise<void>): boolean {
+  const [talking, setTalking] = React.useState(false);
+  const latest = React.useRef({ keys, micOn, setMic });
+  React.useEffect(() => {
+    latest.current = { keys, micOn, setMic };
+  });
+  React.useEffect(() => {
+    let held = false;
+    const typing = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement;
+      // Open dialogs and menus have keys of their own. Closed ones may still be in the page.
+      if (document.querySelector(":is([role=dialog],[role=alertdialog],[role=menu],[role=listbox])[data-state=open]")) return true;
+      return target !== document.body && (!section.current?.contains(target) || target.closest("input,textarea,select,[contenteditable=true],.excalidraw") !== null);
+    };
+    const down = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || typing(event)) return;
+      if (event.key === " ") {
+        // On a button the space bar presses it.
+        if ((event.target as HTMLElement).closest("button,a,[role=separator],[role=tab],[role=region]")) return;
+        event.preventDefault();
+        if (event.repeat || latest.current.micOn) return;
+        held = true;
+        setTalking(true);
+        void latest.current.setMic(true);
+        return;
+      }
+      if (event.repeat) return;
+      const run = latest.current.keys[event.key.toLowerCase()];
+      if (!run) return;
+      event.preventDefault();
+      run();
+    };
+    const release = () => {
+      if (!held) return;
+      held = false;
+      setTalking(false);
+      void latest.current.setMic(false);
+    };
+    const up = (event: KeyboardEvent) => event.key === " " && release();
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    // Letting go outside of the window is not reported.
+    window.addEventListener("blur", release);
+    return () => {
+      release();
+      window.removeEventListener("keydown", down);
+      window.removeEventListener("keyup", up);
+      window.removeEventListener("blur", release);
+    };
+  }, [section]);
+  return talking;
+}
+
+/* ── The agenda, always in sight ────────────────────────────────────────────── */
+
+/** What is being discussed and how far the meeting is. Opens the agenda. */
+function TopicBar({ state, onOpen }: { state: WorkspaceState; onOpen: () => void }) {
+  const { agenda } = state;
+  if (agenda.length === 0) return null;
+  const index = agenda.findIndex((item) => item.id === state.workspace.activeAgendaItemId);
+  const active = index >= 0 ? agenda[index]! : null;
+  const upNext = agenda.find((item) => item.status === "planned");
+  if (!active && !upNext) return null;
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={active ? `Topic ${index + 1} of ${agenda.length}: ${active.title}. Open the agenda` : `First topic: ${upNext!.title}. Open the agenda`}
+      className="hidden min-w-0 max-w-[30rem] items-center gap-3 rounded-xl px-3 py-1.5 transition-colors hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/70 md:flex"
+    >
+      <span className="flex shrink-0 gap-1" aria-hidden="true">
+        {agenda.slice(0, 10).map((item) => (
+          <span key={item.id} className={cn("h-1.5 rounded-full transition-all", item.id === active?.id ? "w-6 bg-[#9db0ff]" : item.status === "done" ? "w-3 bg-white/60" : "w-3 bg-white/20")} />
+        ))}
+      </span>
+      <span className="min-w-0 truncate text-[13px] font-medium">
+        {active ? null : <span className="font-normal text-white/60">First: </span>}
+        {(active ?? upNext)!.title}
+      </span>
+      {active?.presenterName ? <span className="hidden shrink-0 text-[13px] text-white/60 xl:inline">{active.presenterName}</span> : null}
+    </button>
+  );
+}
+
+/** Nobody else is here yet: the link is what you need. */
+function AloneHint({ meetingId, canShareLink }: { meetingId: string; canShareLink: boolean }) {
+  const { copied, problem, copy } = useCopyLink(meetingId);
+  return (
+    <div className="flex w-fit max-w-full items-center gap-4 rounded-xl bg-[#1a1d24]/95 px-4 py-2.5 text-[13px] ring-1 ring-white/10">
+      <p className="min-w-0" role={problem ? "alert" : undefined}>{problem ?? (canShareLink ? "You're the only one here" : "Nobody else is here yet")}</p>
+      {canShareLink ? <button type="button" onClick={copy} className="-mr-1.5 shrink-0 rounded-lg bg-white px-3 py-1.5 font-semibold text-[#14161c] outline-none hover:bg-white/90 focus-visible:ring-2 focus-visible:ring-white/70">
+        {copied ? "Link copied" : "Copy the link"}
+      </button> : null}
     </div>
   );
 }
 
-// ---------------------------------------------------------------------------
-// Shared widgets
-// ---------------------------------------------------------------------------
-
-function TimerChip() {
-  const { state } = useWorkspace();
-  const timer = state.workspace.timer;
-  const [now, setNow] = React.useState(Date.now());
+/** The newest message for a moment, so nobody has to keep the chat open. */
+function ChatPreview({ engine, onOpen }: { engine: MeetingEngine; onOpen: () => void }) {
+  const latest = engine.chat.at(-1);
+  const unread = engine.unreadChatCount;
+  const [seen, setSeen] = React.useState<string | null>(latest?.id ?? null);
+  const fresh = latest && !latest.mine && unread > 0 && latest.id !== seen ? latest : null;
+  const id = fresh?.id;
   React.useEffect(() => {
-    if (!timer?.running) return;
-    const interval = window.setInterval(() => setNow(Date.now()), 500);
-    return () => window.clearInterval(interval);
-  }, [timer?.running]);
-  if (!timer) return null;
-  const remaining =
-    timer.durationMs === null
-      ? null
-      : timer.running
-        ? timer.durationMs - (now - (timer.startedAtMs ?? now))
-        : timer.remainingMs;
-  const overtime = remaining !== null && remaining < 0;
-  const total = Math.max(0, Math.floor((remaining ?? 0) / 1000));
-  const pad = (value: number) => String(value).padStart(2, "0");
-  const label =
-    total >= 3600
-      ? `${Math.floor(total / 3600)}:${pad(Math.floor((total % 3600) / 60))}:${pad(total % 60)}`
-      : `${pad(Math.floor(total / 60))}:${pad(total % 60)}`;
-
-  return (
-    <span
-      className={cn(
-        "rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums",
-        overtime ? "bg-rose-500/90 text-white" : "bg-white/10 text-white/80",
-      )}
-    >
-      {overtime ? `+${label}` : label}
-    </span>
-  );
-}
-
-function ActivityToasts() {
-  const { state } = useWorkspace();
-  const [toast, setToast] = React.useState<{ id: string; text: string; actorName: string } | null>(null);
-  const seen = React.useRef(new Set<string>());
-
-  React.useEffect(() => {
-    const latest = state.timeline[0];
-    if (!latest) return;
-    if (seen.current.has(latest.id)) return;
-    // Skip entries older than 30s (snapshot replays on reconnect).
-    if (Date.now() - new Date(latest.createdAt).getTime() > 30_000) {
-      seen.current.add(latest.id);
-      return;
-    }
-    seen.current.add(latest.id);
-    setToast({ id: latest.id, text: latest.text, actorName: latest.actorName });
-    const timer = window.setTimeout(() => setToast(null), 3600);
+    if (!id) return;
+    const timer = window.setTimeout(() => setSeen(id), 6000);
     return () => window.clearTimeout(timer);
-  }, [state.timeline]);
-
-  if (!toast) return null;
+  }, [id]);
+  if (!fresh) return null;
   return (
-    <div
-      key={toast.id}
-      role="status"
-      className="pointer-events-none fixed bottom-24 left-4 z-40 max-w-xs rounded-xl bg-slate-900/95 px-3.5 py-2 text-xs text-slate-100 shadow-xl ring-1 ring-white/10"
-    >
-      <span className="font-semibold">{toast.actorName || "MeetingOS"}</span> {toast.text}
+    <button key={fresh.id} type="button" onClick={onOpen} className="max-w-sm self-end rounded-xl bg-[#2a2e38] px-3.5 py-2 text-left text-[13px] leading-5 shadow-lg ring-1 ring-white/10 outline-none animate-slide-up hover:bg-[#343946] focus-visible:ring-2 focus-visible:ring-white/90">
+      <span className="block font-semibold">{fresh.participant.name}</span>
+      <span className="line-clamp-2 text-white/85">{fresh.body}</span>
+    </button>
+  );
+}
+
+/* ── What is presented ──────────────────────────────────────────────────────── */
+
+function SharedStage({ stage, doc, canSteer, onPage, onStop }: { stage: StageState; doc: DocumentDTO | null; canSteer: boolean; onPage: (page: number) => void; onStop: () => void }) {
+  const isPdf = doc?.mimeType.startsWith("application/pdf") ?? false;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl bg-background text-foreground">
+      <div className="flex h-10 shrink-0 items-center gap-2 border-b px-3 text-xs">
+        <p className="min-w-0 flex-1 truncate font-semibold">
+          {doc?.name ?? "Whiteboard"}
+          <span className="font-normal text-muted-foreground"> · {stage.presenterName}</span>
+        </p>
+        {isPdf ? (
+          <span className="flex items-center gap-1">
+            {canSteer ? (
+              <button type="button" aria-label="Previous page" disabled={stage.page <= 1} onClick={() => onPage(stage.page - 1)} className="rounded-md p-1 hover:bg-surface-strong disabled:opacity-40">
+                <ChevronLeft className="size-4" aria-hidden="true" />
+              </button>
+            ) : null}
+            <span className="tabular-nums">Page {stage.page}</span>
+            {canSteer ? (
+              <button type="button" aria-label="Next page" onClick={() => onPage(stage.page + 1)} className="rounded-md p-1 hover:bg-surface-strong">
+                <ChevronRight className="size-4" aria-hidden="true" />
+              </button>
+            ) : null}
+          </span>
+        ) : null}
+        {canSteer ? (
+          <button type="button" onClick={onStop} className="rounded-md border px-2 py-1 font-medium hover:bg-surface-strong">
+            Stop presenting
+          </button>
+        ) : null}
+      </div>
+      {!doc ? (
+        <CanvasBoard />
+      ) : doc.mimeType.startsWith("image/") ? (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={doc.url} alt={doc.name} className="min-h-0 flex-1 bg-surface-strong object-contain" />
+      ) : (
+        // The page is part of the key: the viewer reads it only when it opens.
+        <iframe key={stage.page} src={isPdf ? `${doc.url}#page=${stage.page}` : doc.url} title={doc.name} className="min-h-0 w-full flex-1 bg-white" />
+      )}
     </div>
   );
 }
 
-function ReactionOverlay({ reactions }: { reactions: { id: string; emoji: string; name: string; at: number }[] }) {
+/* ── Small parts ────────────────────────────────────────────────────────────── */
+
+function Reactions({ reactions }: { reactions: FloatingReaction[] }) {
   return (
-    <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden" aria-hidden="true">
-      {reactions.map((reaction, index) => (
+    <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden" aria-live="polite">
+      {reactions.map((reaction) => (
         <span
           key={reaction.id}
-          className="absolute bottom-8 select-none text-3xl drop-shadow-lg animate-[reaction-float_3.5s_ease-out_forwards]"
-          style={{ left: `${8 + ((index * 13) % 80)}%` }}
+          className="absolute bottom-6 flex flex-col items-center text-3xl motion-safe:animate-[reaction-float_3.8s_ease-out_forwards]"
+          style={{ left: `${10 + (reaction.at % 75)}%` }}
         >
           {reaction.emoji}
+          <span className="rounded bg-black/60 px-1.5 py-0.5 text-[11px] font-medium">{reaction.name}</span>
         </span>
       ))}
     </div>
   );
 }
 
-function identityToParticipantId(identity: string): string {
-  return identity.startsWith("p_") ? identity.slice(2) : identity;
+function Divider({ value, onChange }: { value: number; onChange: (value: number) => void }) {
+  const clamp = (next: number) => Math.min(75, Math.max(25, next));
+  return (
+    <div
+      role="separator"
+      tabIndex={0}
+      aria-orientation="vertical"
+      aria-label="Width of the video"
+      aria-valuenow={Math.round(value)}
+      aria-valuemin={25}
+      aria-valuemax={75}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowLeft") onChange(clamp(value - 5));
+        if (event.key === "ArrowRight") onChange(clamp(value + 5));
+      }}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={(event) => {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+        const box = event.currentTarget.parentElement!.getBoundingClientRect();
+        onChange(clamp(((event.clientX - box.left) / box.width) * 100));
+      }}
+      className="w-1.5 shrink-0 cursor-col-resize touch-none rounded-full bg-white/10 transition-colors hover:bg-white/30 focus-visible:bg-white/50 focus-visible:outline-none"
+    />
+  );
 }
 
-function useElapsed(live: boolean): number {
-  const [elapsed, setElapsed] = React.useState(0);
+/** Says briefly what someone else just did in the workspace. */
+function ActivityToast({ state }: { state: WorkspaceState }) {
+  const latest = state.timeline[0];
+  const [seen, setSeen] = React.useState(latest?.id);
+  const fresh = latest && latest.id !== seen && latest.actorName !== state.permissions.actorName ? latest : null;
   React.useEffect(() => {
-    if (!live) return;
-    const start = Date.now();
-    const tick = () => setElapsed(Date.now() - start);
-    const interval = window.setInterval(tick, 1000);
-    return () => window.clearInterval(interval);
-  }, [live]);
-  return elapsed;
-}
-
-function formatElapsed(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(totalSeconds / 3600);
-  const minutes = Math.floor((totalSeconds % 3600) / 60);
-  const seconds = totalSeconds % 60;
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return hours > 0 ? `${hours}:${pad(minutes)}:${pad(seconds)}` : `${pad(minutes)}:${pad(seconds)}`;
-}
-
-function connectionLabel(participants: { connectionQuality?: ConnectionQuality }[]): string {
-  if (participants.length === 0) return "—";
-  const worst = participants.reduce((min, p) => Math.min(min, qualityScore(p.connectionQuality)), 4);
-  return ["unknown", "poor", "fair", "good", "excellent"][worst] ?? "unknown";
-}
-
-function qualityScore(quality?: ConnectionQuality): number {
-  switch (quality) {
-    case "excellent": return 4;
-    case "good": return 3;
-    case "poor": return 2;
-    case "lost": return 1;
-    default: return 0;
-  }
+    if (!latest || latest.id === seen) return;
+    const timer = window.setTimeout(() => setSeen(latest.id), 4000);
+    return () => window.clearTimeout(timer);
+  }, [latest, seen]);
+  if (!fresh) return null;
+  return (
+    <p role="status" className="max-w-xs self-start truncate rounded-xl bg-[#1a1d24] px-3.5 py-2 text-xs text-white/85 ring-1 ring-white/10 animate-slide-up">
+      <span className="font-semibold">{fresh.actorName || "MeetingOS"}</span> {fresh.text}
+    </p>
+  );
 }

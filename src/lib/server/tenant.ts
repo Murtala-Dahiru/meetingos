@@ -2,7 +2,7 @@ import { cache } from "react";
 import { cookies } from "next/headers";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser, type SessionUser } from "@/lib/server/session";
+import { getSessionClaims, getSessionUser, type SessionUser } from "@/lib/server/session";
 
 /**
  * Organization tenancy — request context and permission rules.
@@ -77,10 +77,13 @@ export async function personalOrganizationId(userId: string): Promise<string> {
 
 /** Resolves user + active organization for this request, or null if signed out. */
 export const getTenantContext = cache(async (): Promise<TenantContext | null> => {
-  const user = await getSessionUser();
+  const claims = await getSessionClaims();
+  if (!claims) return null;
+  // Asked together to save every request a wait. Nothing is used before the session has proved to be live.
+  const [user, own] = await Promise.all([getSessionUser(), listMemberships(claims.sub)]);
   if (!user) return null;
 
-  let memberships = await listMemberships(user.id);
+  let memberships = user.id === claims.sub ? own : await listMemberships(user.id);
   if (memberships.length === 0) {
     await ensurePersonalOrganization(user.id);
     memberships = await listMemberships(user.id);
@@ -126,6 +129,7 @@ export type OrgAction =
   | "members.view"
   | "invitations.manage"
   | "audit.view"
+  | "policy.manage"
   | "meetings.administer";
 
 const MATRIX: Record<OrgAction, readonly OrgRole[]> = {
@@ -134,6 +138,7 @@ const MATRIX: Record<OrgAction, readonly OrgRole[]> = {
   "org.rename": ["owner", "admin"],
   "invitations.manage": ["owner", "admin"],
   "audit.view": ["owner", "admin"],
+  "policy.manage": ["owner", "admin"],
   "meetings.administer": ["owner", "admin"],
   "org.delete": ["owner"],
 };

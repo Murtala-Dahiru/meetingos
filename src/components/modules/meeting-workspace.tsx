@@ -49,7 +49,7 @@ export function MeetingWorkspacePreview() {
   const [notes, setNotes] = React.useState("");
 
   return (
-    <div className="flex h-[calc(100svh-3.5rem)] flex-col">
+    <div className="flex h-[calc(100svh-3rem-1px)] flex-col">
       {/* Meeting header */}
       <div className="flex flex-wrap items-center gap-3 border-b bg-background px-4 py-3 sm:px-6">
         <div className="flex min-w-0 items-center gap-3">

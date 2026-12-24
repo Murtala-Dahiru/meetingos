@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight } from "lucide-react";
 import { AuthNotice } from "@/components/auth/auth-notice";
+import { MfaStep } from "@/components/auth/mfa-step";
 import { PasswordInput } from "@/components/auth/password-input";
 import { Button } from "@/components/ui/button";
 import { CheckboxLabel } from "@/components/ui/checkbox";
@@ -12,9 +13,13 @@ import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { authGateway } from "@/lib/auth";
 import { routes } from "@/lib/routes";
-import { validateEmail, validatePassword } from "@/lib/validation";
+import { withNext } from "@/lib/safe-next";
+import { validateEmail } from "@/lib/validation";
 
-export function SignInForm({ next }: { next?: string }) {
+/** The rules for new passwords don't belong here: the server knows whether it is right. */
+const passwordMissing = (value: string) => (value ? null : "Enter your password.");
+
+export function SignInForm({ next, codeNeeded = false }: { next?: string; /** The password was given, the two-step code wasn't. */ codeNeeded?: boolean }) {
   const router = useRouter();
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -23,10 +28,11 @@ export function SignInForm({ next }: { next?: string }) {
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState<string | null>(null);
   const [unconfirmed, setUnconfirmed] = React.useState(false);
+  const [codeStep, setCodeStep] = React.useState(codeNeeded);
 
   function validateField(field: "email" | "password") {
     const error =
-      field === "email" ? validateEmail(email) : validatePassword(password);
+      field === "email" ? validateEmail(email) : passwordMissing(password);
     setErrors((current) => ({ ...current, [field]: error ?? undefined }));
   }
 
@@ -34,30 +40,38 @@ export function SignInForm({ next }: { next?: string }) {
     event.preventDefault();
     const nextErrors = {
       email: validateEmail(email) ?? undefined,
-      password: validatePassword(password) ?? undefined,
+      password: passwordMissing(password) ?? undefined,
     };
     setErrors(nextErrors);
     if (nextErrors.email || nextErrors.password) return;
+    setFailure(null);
 
     setSubmitting(true);
     const result = await authGateway.signIn({ email, password, remember });
     if (result.ok) {
-      router.replace(next ?? routes.app.home);
-      router.refresh();
+      enter(result.data);
       return;
     }
     setSubmitting(false);
+    if (result.code === "mfa-required") return setCodeStep(true);
     setUnconfirmed(result.code === "email-not-confirmed");
     setFailure(result.message);
   }
 
+  function enter(data?: { setup?: boolean; startPage?: string }) {
+    router.replace(next ?? (data?.setup ? routes.onboarding : (data?.startPage ?? routes.app.home)));
+    router.refresh();
+  }
+
+  if (codeStep) return <MfaStep onDone={enter} onBack={() => setCodeStep(false)} />;
+
   return (
     <form noValidate onSubmit={handleSubmit} className="space-y-5">
       {failure ? (
-        <AuthNotice message={failure}>
+        <AuthNotice tone={unconfirmed ? "info" : "danger"} message={failure}>
           {unconfirmed ? (
             <Link
-              href={`${routes.verifyEmail}?email=${encodeURIComponent(email)}`}
+              href={withNext(`${routes.verifyEmail}?email=${encodeURIComponent(email)}`, next)}
               className="text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
             >
               Resend the confirmation email
@@ -65,15 +79,15 @@ export function SignInForm({ next }: { next?: string }) {
           ) : (
           <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <Link
-              href={routes.signUp}
-              className="inline-flex items-center gap-1 text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
+              href={withNext(routes.signUp, next)}
+              className="inline-flex items-center gap-1 underline underline-offset-4 transition-colors hover:no-underline"
             >
               Create an account
               <ArrowRight className="size-3.5" aria-hidden="true" />
             </Link>
             <Link
               href={routes.forgotPassword}
-              className="inline-flex items-center gap-1 text-info-700 underline underline-offset-4 transition-colors hover:text-info-600"
+              className="inline-flex items-center gap-1 underline underline-offset-4 transition-colors hover:no-underline"
             >
               Reset your password
               <ArrowRight className="size-3.5" aria-hidden="true" />
@@ -101,7 +115,7 @@ export function SignInForm({ next }: { next?: string }) {
         labelAction={
           <Link
             href={routes.forgotPassword}
-            className="text-xs font-medium text-brand-600 transition-colors hover:text-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
+            className="text-xs font-medium text-foreground underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
           >
             Forgot password?
           </Link>
@@ -126,10 +140,6 @@ export function SignInForm({ next }: { next?: string }) {
       <Button type="submit" className="w-full" loading={submitting}>
         {submitting ? "Signing in…" : "Sign in"}
       </Button>
-
-      <p className="text-center text-xs leading-relaxed text-subtle-foreground">
-        Single sign-on (Google, Microsoft) arrives with the integrations phase.
-      </p>
     </form>
   );
 }

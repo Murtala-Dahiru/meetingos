@@ -2,7 +2,9 @@ import { z } from "zod";
 import { getSessionUser } from "@/lib/server/session";
 import { rateLimit } from "@/lib/server/rate-limit";
 import { prisma } from "@/lib/server/db";
+import { AiDisabledError } from "@/lib/server/ai/gateway";
 import { copilotAnswer } from "@/lib/server/ai/rag";
+import { reportError } from "@/lib/server/report-error";
 
 /**
  * POST /api/ai/copilot — streaming Copilot answers over SSE.
@@ -76,10 +78,13 @@ export async function POST(request: Request) {
           send(event);
         }
       } catch (error) {
+        // Only messages written for people go out; anything else may name our insides.
+        const known = error instanceof AiDisabledError;
+        if (!known && !abort.signal.aborted) reportError(error, { kind: "request", where: "/api/ai/copilot" });
         send({
           type: "error",
           code: "provider-error",
-          message: error instanceof Error ? error.message : "The AI service failed.",
+          message: known ? error.message : "The assistant couldn't answer. Try again.",
         });
       } finally {
         controller.close();

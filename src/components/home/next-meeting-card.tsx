@@ -2,219 +2,282 @@
 
 import * as React from "react";
 import Link from "next/link";
-import {
-  ArrowRight,
-  CalendarCheck,
-  CheckCircle2,
-  CircleSlash,
-  FileText,
-  ListTodo,
-  Sparkles,
-  Video,
-} from "lucide-react";import { Badge } from "@/components/ui/badge";
+import { ArrowUpRight, Sparkles, Video } from "lucide-react";
+import { Person } from "@/components/home/person";
+import { HomePart, plural, textLink } from "@/components/home/shared";
+import { useHome, useRefreshAt } from "@/components/home/use-home";
+import { Avatar, AvatarGroup } from "@/components/ui/avatar";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+import { capital } from "@/lib/home/clock";
+import { timingOf, untilLabel, type DayPart, type NextMeeting } from "@/lib/home/model";
 import { cn } from "@/lib/utils";
-import type { NextMeetingCard as NextMeetingData } from "@/lib/server/home/today";
 
 /**
- * Flagship next-meeting card — the one meeting that matters next, with
- * preparation status, outstanding actions, and direct navigation into the
- * workspace, the pre-join flow, and a grounded AI prep brief (reusing the
- * Phase 3 calendar preparation endpoint).
+ * The one framed panel on Home: the meeting that is running or comes next, and
+ * whether it is ready. From ten minutes before it starts, joining is the only
+ * loud thing on it.
  */
 
-function formatStartsIn(minutes: number | null): string | null {
-  if (minutes === null) return null;
-  if (minutes <= 0) return "starting now";
-  if (minutes < 60) return `in ${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `in ${hours} h ${rest} min` : `in ${hours} h`;
+const PANEL = "overflow-hidden rounded-xl border shadow-sm";
+
+export function NextMeetingSection({ onSchedule }: { onSchedule: () => void }) {
+  return (
+    <HomePart
+      name="day"
+      title="Your next meeting"
+      className="order-2 md:col-span-2"
+      fallback={
+        <div className={cn(PANEL, "order-2 space-y-3 p-5 md:col-span-2")} aria-busy="true">
+          <Skeleton className="h-3.5 w-24" />
+          <Skeleton className="h-6 w-4/5" />
+          <Skeleton className="h-3.5 w-2/5" />
+          <Skeleton className="h-7 w-1/2" />
+        </div>
+      }
+    >
+      {(day) => <Panel day={day} onSchedule={onSchedule} />}
+    </HomePart>
+  );
 }
 
-export function NextMeetingCard({ meeting }: { meeting: NextMeetingData | null }) {
-  const [prep, setPrep] = React.useState<{ summary: string; sections: { heading: string; body: string }[] } | null>(null);
-  const [prepBusy, setPrepBusy] = React.useState(false);
-  const [prepError, setPrepError] = React.useState<string | null>(null);
-
-  const runPrep = async () => {
-    if (prepBusy || !meeting) return;
-    setPrepBusy(true);
-    setPrepError(null);
-    try {
-      const response = await fetch("/api/calendar/prep", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ eventId: meeting.eventId }),
-      });
-      const data = await response.json();
-      if (!data.ok) {
-        setPrepError(data.message ?? "Preparation is unavailable right now.");
-        return;
-      }
-      setPrep({ summary: data.summary, sections: data.sections ?? [] });
-    } catch {
-      setPrepError("The request was interrupted. Please try again.");
-    } finally {
-      setPrepBusy(false);
-    }
-  };
-
-  if (!meeting) {
-    return (
-      <Card id="next-meeting">
-        <CardHeader>
-          <CardTitle>Next meeting</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="flex items-start gap-3">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border bg-surface text-muted-foreground">
-              <CalendarCheck className="size-4" aria-hidden="true" />
-            </span>
-            <div>
-              <p className="text-sm font-medium text-foreground">Nothing on the calendar ahead</p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                When you schedule a meeting it appears here with preparation and quick actions.
-              </p>
-              <Link
-                href="/calendar"
-                className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-brand-700 underline-offset-4 hover:underline"
-              >
-                Open Calendar
-                <ArrowRight className="size-3.5" aria-hidden="true" />
-              </Link>
-            </div>
-          </div>
-        </CardContent>
-      </Card>
-    );
-  }
-
-  const startsIn = formatStartsIn(meeting.startsInMinutes);
-  const participantNames = meeting.participants.map((p) => p.name);
-
+function Panel({ day, onSchedule }: { day: DayPart; onSchedule: () => void }) {
+  const { now } = useHome();
+  const { next } = day;
+  useRefreshAt(next?.endUtc);
+  useRefreshAt(day.dayEndUtc);
+  const planned = next ? timingOf(next, now) : null;
+  // Somebody already in the room makes joining the point, whatever the plan says.
+  const timing = next && planned ? { ...planned, soon: planned.soon || next.inRoom > 0 } : null;
   return (
-    <Card id="next-meeting" className="overflow-hidden">
-      <CardHeader className="flex-row items-center justify-between space-y-0">
-        <CardTitle>Next meeting</CardTitle>
-        {meeting.isLive ? (
-          <Badge variant="brand" className="gap-1.5">
-            <span className="size-1.5 animate-pulse rounded-full bg-brand-600" aria-hidden="true" />
-            Live now
-          </Badge>
-        ) : startsIn ? (
-          <Badge variant="outline">{startsIn}</Badge>
-        ) : null}
-      </CardHeader>
-      <CardContent>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <Link
-              href={meeting.meetingRecordId ? `/meetings/${meeting.meetingRecordId}` : `/calendar?event=${meeting.eventId}`}
-              className="text-base font-semibold tracking-tight text-foreground underline-offset-4 hover:text-brand-700 hover:underline"
-            >
-              {meeting.title}
-            </Link>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {meeting.timeLabel} · {meeting.durationMinutes} min
-              {participantNames.length > 0 ? ` · ${participantNames.slice(0, 3).join(", ")}${participantNames.length > 3 ? ` +${participantNames.length - 3}` : ""}` : ""}
-            </p>
-            {meeting.purpose ? <p className="mt-1 line-clamp-2 text-xs text-subtle-foreground">{meeting.purpose}</p> : null}
+    // On a phone a meeting that is about to start comes before everything else.
+    <div className={cn("space-y-3 md:col-span-2", timing?.soon || day.live.length > 0 ? "-order-1" : "order-2")}>
+      {day.live.map((room) => (
+        <section key={room.id} aria-label={`${room.title} is running`} className={cn(PANEL, "flex items-center gap-3 border-live-200 px-4 py-3")}>
+          <span className="size-1.5 shrink-0 animate-live-pulse rounded-full bg-live-600" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-body font-medium text-foreground">{room.title}</p>
+            <p className="text-caption text-live-700">Running, {plural(room.inRoom, "person", "people")} in the room</p>
           </div>
-          <Badge variant="outline" className="capitalize">{meeting.meetingKind.replace(/-/g, " ")}</Badge>
-        </div>
-
-        {/* Preparation status */}
-        <div className="mt-4 flex flex-wrap items-center gap-2">
-          {meeting.prep.agendaPlanned > 0 ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border bg-surface px-2.5 py-1 text-xs text-muted-foreground">
-              <CheckCircle2 className="size-3.5 text-success-600" aria-hidden="true" />
-              {meeting.prep.agendaPlanned} agenda item{meeting.prep.agendaPlanned === 1 ? "" : "s"}
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-dashed bg-surface px-2.5 py-1 text-xs text-subtle-foreground">
-              <CircleSlash className="size-3.5" aria-hidden="true" />
-              No agenda yet
-            </span>
-          )}
-          <span className="inline-flex items-center gap-1.5 rounded-full border bg-surface px-2.5 py-1 text-xs text-muted-foreground">
-            <FileText className="size-3.5" aria-hidden="true" />
-            {meeting.prep.documents} document{meeting.prep.documents === 1 ? "" : "s"}
-          </span>
-          <span className="inline-flex items-center gap-1.5 rounded-full border bg-surface px-2.5 py-1 text-xs text-muted-foreground">
-            <ListTodo className="size-3.5" aria-hidden="true" />
-            {meeting.prep.openActions} open action{meeting.prep.openActions === 1 ? "" : "s"}
-          </span>
-        </div>
-
-        {/* Outstanding actions for this meeting */}
-        {meeting.outstandingActions.length > 0 ? (
-          <ul className="mt-4 space-y-1.5">
-            {meeting.outstandingActions.map((action) => (
-              <li key={action.id} className="flex items-center justify-between gap-3 text-sm">
-                <span className="min-w-0 truncate text-foreground">{action.title}</span>
-                <span className="shrink-0 text-xs capitalize text-subtle-foreground">{action.status}</span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-
-        {/* Quick actions */}
-        <div className="mt-5 flex flex-wrap gap-2">
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={runPrep}
-            disabled={prepBusy}
-          >
-            <Sparkles className={cn("size-3.5", prepBusy && "animate-pulse")} aria-hidden="true" />
-            {prepBusy ? "Preparing…" : "Prepare with AI"}
-          </Button>
-          {meeting.meetingRecordId ? (
-            <>
-              <Link
-                href={`/meetings/join/${meeting.meetingRecordId}`}
-                className={buttonVariants({ variant: "outline", size: "sm" })}
-              >
-                <Video className="size-3.5" aria-hidden="true" />
-                {meeting.isLive ? "Join" : "Pre-join"}
-              </Link>
-              <Link
-                href={`/meetings/${meeting.meetingRecordId}`}
-                className={buttonVariants({ variant: "outline", size: "sm" })}
-              >
-                Open workspace
-              </Link>
-            </>
-          ) : (
-            <Link
-              href={`/calendar?event=${meeting.eventId}`}
-              className={buttonVariants({ variant: "outline", size: "sm" })}
-            >
-              View in Calendar
-            </Link>
-          )}
-        </div>
-
-        {prepError ? <p className="mt-3 text-sm text-warning-700">{prepError}</p> : null}
-        {prep ? (
-          <div className="mt-4 rounded-xl border bg-surface/60 p-4">
-            <p className="text-sm font-medium text-foreground">{prep.summary}</p>
-            {prep.sections.length > 0 ? (
-              <dl className="mt-3 space-y-2.5">
-                {prep.sections.map((section) => (
-                  <div key={section.heading}>
-                    <dt className="text-xs font-semibold uppercase tracking-wide text-subtle-foreground">{section.heading}</dt>
-                    <dd className="mt-0.5 text-sm leading-relaxed text-foreground">{section.body}</dd>
-                  </div>
-                ))}
-              </dl>
-            ) : null}
-            <p className="mt-3 text-[11px] text-subtle-foreground">AI-generated from records you can access — verify specifics in the workspace.</p>
-          </div>
-        ) : null}
-      </CardContent>
-    </Card>
+          <Link href={`/meetings/join/${room.id}`} aria-label={`Join ${room.title}`} className={cn(buttonVariants({ variant: "live", size: "sm" }), "max-sm:h-11")}>
+            Join
+          </Link>
+        </section>
+      ))}
+      {next && timing ? <Next key={next.key} meeting={next} then={day.then} timing={timing} /> : <Nothing onSchedule={onSchedule} />}
+    </div>
   );
+}
+
+function Nothing({ onSchedule }: { onSchedule: () => void }) {
+  return (
+    <section id="next-meeting" className={cn(PANEL, "p-5")}>
+      <h2 className="text-caption font-semibold text-muted-foreground">Next meeting</h2>
+      <p className="mt-1.5 text-subtitle font-semibold text-foreground">Nothing in the next two weeks</p>
+      <p className="mt-0.5 text-body text-muted-foreground">Meetings you plan or accept show here, ready to join.</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Button variant="outline" size="sm" className="max-sm:h-11" onClick={onSchedule}>
+          Schedule a meeting
+        </Button>
+      </div>
+    </section>
+  );
+}
+
+function Next({ meeting, then, timing }: { meeting: NextMeeting; then: DayPart["then"]; timing: ReturnType<typeof timingOf> }) {
+  const { clock, now } = useHome();
+  const outside = meeting.joinHref !== null && !meeting.joinHref.startsWith("/");
+  const left = Math.max(1, Math.ceil((Date.parse(meeting.endUtc) - now) / 60_000));
+  const day = clock.day(meeting.startUtc);
+  const prep = usePreparation(meeting.id);
+  return (
+    <section id="next-meeting" aria-labelledby="next-meeting-title" className={cn(PANEL, timing.soon && "border-live-200")}>
+      <div className="p-5 group-data-[density=compact]/home:p-4">
+        <div className="flex items-center justify-between gap-3 text-caption">
+          <h2 className="font-semibold text-muted-foreground">{timing.live ? "Happening now" : "Next meeting"}</h2>
+          <span className={cn("flex items-center gap-1.5 font-medium tabular-nums", timing.soon ? "text-live-700" : "text-muted-foreground")}>
+            {timing.live ? <span className="size-1.5 animate-live-pulse rounded-full bg-live-600" aria-hidden="true" /> : null}
+            {timing.live ? `${left} min left` : timing.minutes < 1 ? "Starts now" : capital(untilLabel(timing.minutes))}
+          </span>
+        </div>
+        <h3 id="next-meeting-title" className="mt-2 text-[19px] font-semibold leading-6 tracking-[-0.015em]">
+          <Link href={meeting.href} className="line-clamp-2 break-words rounded-sm text-foreground underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">
+            {meeting.title}
+          </Link>
+        </h3>
+        <p className="mt-1 text-body tabular-nums text-muted-foreground">
+          {day === "today" ? "" : `${capital(day)}, `}
+          {clock.time(meeting.startUtc)} – {clock.time(meeting.endUtc)}
+          {meeting.location && !meeting.joinHref ? `, ${meeting.location}` : ""}
+        </p>
+        {meeting.purpose ? <p className="mt-2 line-clamp-2 text-[13px] leading-5 text-muted-foreground">{meeting.purpose}</p> : null}
+        <People meeting={meeting} />
+        <Ready meeting={meeting} live={timing.live} />
+        {timing.soon && meeting.joinHref ? <Join href={meeting.joinHref} outside={outside} live={timing.live} /> : null}
+      </div>
+      {!timing.live || then ? (
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5 border-t bg-surface px-5 py-2.5 group-data-[density=compact]/home:px-4 max-sm:[&_a]:min-h-11 max-sm:[&_button]:min-h-11">
+          {!timing.soon && meeting.joinHref ? (
+            <a href={meeting.joinHref} {...(outside ? { target: "_blank", rel: "noreferrer noopener" } : {})} className={buttonVariants({ variant: "outline", size: "sm" })}>
+              {outside ? <ArrowUpRight aria-hidden="true" /> : <Video aria-hidden="true" />}
+              {outside ? "Open the link" : "Open the room"}
+            </a>
+          ) : !timing.soon ? (
+            <Link href={meeting.href} className={buttonVariants({ variant: "outline", size: "sm" })}>
+              Details
+            </Link>
+          ) : null}
+          {meeting.canPrepare && !timing.live ? (
+            <Button variant="ghost" size="sm" onClick={prep.run} loading={prep.busy}>
+              {prep.busy ? null : <Sparkles className="text-brand-600" aria-hidden="true" />} Prepare me
+            </Button>
+          ) : null}
+          {then ? (
+            <p className="min-w-0 flex-1 basis-40 truncate py-1 text-caption text-muted-foreground">
+              Then{" "}
+              <Link href={then.href} className="font-medium text-foreground underline-offset-4 hover:underline">
+                {then.title}
+              </Link>{" "}
+              at {clock.time(then.startUtc)}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {prep.error ? (
+        <p role="alert" className="border-t px-5 py-3 text-[13px] text-warning-700">
+          {prep.error}
+        </p>
+      ) : null}
+      {prep.brief ? (
+        <div className="border-t px-5 py-4">
+          {prep.brief.summary ? <p className="mb-3 text-body text-foreground">{prep.brief.summary}</p> : null}
+          {prep.brief.sections.length === 0 ? <p className="text-body text-muted-foreground">There is nothing on record about this meeting yet: no earlier meetings with these people and no linked conversation.</p> : null}
+          {prep.brief.sections.map((section) => (
+            <div key={section.label} className="mt-3 first:mt-0">
+              <p className="text-caption font-semibold text-muted-foreground">{section.label}</p>
+              <ul className="mt-0.5 space-y-0.5 text-[13px] leading-5 text-foreground">
+                {section.lines.map((line, index) => (
+                  <li key={index}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          ))}
+          {prep.brief.sections.length > 0 ? <p className="mt-3 text-caption text-subtle-foreground">{prep.brief.summary ? "The summary is written by AI from these records." : "Put together from your own records."}</p> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function Join({ href, outside, live }: { href: string; outside: boolean; live: boolean }) {
+  const label = live ? "Join now" : "Join";
+  const style = cn(buttonVariants({ variant: "live", size: "lg" }), "mt-4 w-full max-sm:h-11");
+  return outside ? (
+    <a href={href} target="_blank" rel="noreferrer noopener" className={style}>
+      <ArrowUpRight aria-hidden="true" /> {label}
+    </a>
+  ) : (
+    <Link href={href} className={style}>
+      <Video aria-hidden="true" /> {label}
+    </Link>
+  );
+}
+
+function People({ meeting }: { meeting: NextMeeting }) {
+  const { people } = meeting;
+  if (people.length === 0) return null;
+  const named = people.slice(0, 2);
+  const more = meeting.others - named.length;
+  const declined = people.filter((person) => person.rsvp === "declined").length;
+  return (
+    <div className="mt-3 flex items-center gap-2.5">
+      <AvatarGroup aria-hidden="true">
+        {people.slice(0, 4).map((person) => (
+          <Avatar key={person.email} name={person.name} size="sm" />
+        ))}
+      </AvatarGroup>
+      <p className="min-w-0 text-[13px] leading-5 text-muted-foreground">
+        {named.map((person, index) => (
+          <React.Fragment key={person.email}>
+            {index > 0 ? (more > 0 ? ", " : " and ") : ""}
+            <Person person={person.email} name={person.name} className="font-medium text-foreground underline-offset-4 hover:underline">
+              {person.name}
+            </Person>
+          </React.Fragment>
+        ))}
+        {more > 0 ? ` and ${more} more` : ""}
+        {declined > 0 ? `. ${declined} declined` : ""}
+      </p>
+    </div>
+  );
+}
+
+/** One sentence on what is there and what is missing, not a checklist. */
+function Ready({ meeting, live }: { meeting: NextMeeting; live: boolean }) {
+  if (!meeting.meetingRecordId) return null;
+  const href = `/meetings/${meeting.meetingRecordId}`;
+  const parts = [
+    meeting.inRoom > 0 ? <span key="room" className="font-medium text-live-700">{plural(meeting.inRoom, "person", "people")} in the room</span> : null,
+    meeting.agenda.length > 0 ? <span key="agenda">{plural(meeting.agenda.length, "topic")} on the agenda</span> : null,
+    meeting.documents > 0 ? <span key="files">{plural(meeting.documents, "file")}</span> : null,
+    meeting.openActionCount > 0 ? (
+      <Link key="actions" href={`${href}?tab=actions`} className="underline decoration-border-strong underline-offset-4 hover:decoration-foreground">
+        {plural(meeting.openActionCount, "open action")}
+      </Link>
+    ) : null,
+  ].filter((part) => part !== null);
+  const bare = meeting.agenda.length === 0 && meeting.isOwner && meeting.others > 0 && !live;
+  if (parts.length === 0 && !bare) return null;
+  return (
+    <div className="mt-3 border-t pt-3 text-[13px] leading-5 text-muted-foreground">
+      <p>
+        {parts.map((part, index) => (
+          <React.Fragment key={index}>
+            {index > 0 ? ", " : ""}
+            {part}
+          </React.Fragment>
+        ))}
+        {parts.length > 0 && bare ? ". " : ""}
+        {bare ? (
+          <>
+            No agenda yet.{" "}
+            <Link href={href} className={textLink}>
+              Add one
+            </Link>
+          </>
+        ) : null}
+      </p>
+      {meeting.agenda.length > 0 ? (
+        <ol className="mt-1.5 list-inside list-decimal space-y-0.5 marker:tabular-nums marker:text-subtle-foreground">
+          {meeting.agenda.slice(0, 3).map((topic, index) => (
+            <li key={index} className="truncate text-foreground">
+              {topic}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+    </div>
+  );
+}
+
+interface Brief {
+  summary: string;
+  sections: { label: string; lines: string[] }[];
+}
+
+/** The preparation the calendar offers, over the user's own records. */
+function usePreparation(eventId: string) {
+  const [state, setState] = React.useState<{ busy: boolean; error: string | null; brief: Brief | null }>({ busy: false, error: null, brief: null });
+  const run = async () => {
+    setState({ busy: true, error: null, brief: null });
+    const answer = await fetch("/api/calendar/prep", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ eventId }) })
+      .then((response) => response.json() as Promise<{ ok: boolean; message?: string } & Partial<Brief>>)
+      .catch(() => ({ ok: false, message: "That didn’t get through. Try again." }) as { ok: boolean; message?: string } & Partial<Brief>);
+    setState(
+      answer.ok
+        ? { busy: false, error: null, brief: { summary: answer.summary ?? "", sections: (answer.sections ?? []).filter((section) => section.lines.length > 0 && section.label !== "Agenda") } }
+        : { busy: false, error: answer.message ?? "Preparation isn’t available right now.", brief: null },
+    );
+  };
+  return { ...state, run };
 }

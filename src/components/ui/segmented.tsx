@@ -28,7 +28,7 @@ export function SegmentedControl<T extends string>({
       value={value}
       onValueChange={(next) => onValueChange(next as T)}
       className={cn(
-        "inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface p-0.5",
+        "inline-flex items-center gap-0.5 rounded-lg bg-surface-strong p-0.5",
         className,
       )}
       aria-label={ariaLabel}
@@ -42,7 +42,7 @@ export function SegmentedControl<T extends string>({
           />
           <span
             className={cn(
-              "block rounded-[7px] font-medium text-muted-foreground transition-[background-color,color,box-shadow] duration-150 hover:text-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-brand-500/60 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-background peer-data-[state=checked]:bg-background peer-data-[state=checked]:text-foreground peer-data-[state=checked]:shadow-xs",
+              "block whitespace-nowrap rounded-[7px] font-medium text-muted-foreground transition-[background-color,color,box-shadow] duration-150 hover:text-foreground peer-focus-visible:ring-2 peer-focus-visible:ring-brand-500/60 peer-focus-visible:ring-offset-1 peer-focus-visible:ring-offset-background peer-data-[state=checked]:bg-background peer-data-[state=checked]:text-foreground peer-data-[state=checked]:shadow-sm dark:peer-data-[state=checked]:bg-border-strong",
               size === "sm" ? "px-2.5 py-1 text-xs" : "px-3 py-1.5 text-[13px]",
             )}
           >

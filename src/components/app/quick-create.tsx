@@ -8,7 +8,6 @@ import {
   UserPlus,
   Video,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -20,8 +19,8 @@ import {
 import { routes } from "@/lib/routes";
 
 /**
- * Quick-create menu. Create flows ship with their modules, so every entry
- * routes to the module's designed surface — clearly badged "Soon".
+ * Quick-create menu: each entry opens the module's real creation flow
+ * (instant/scheduled meeting, event dialog, composer, contact directory).
  */
 export function QuickCreate() {
   const router = useRouter();
@@ -29,23 +28,27 @@ export function QuickCreate() {
   const items = [
     {
       icon: Video,
-      label: "New meeting",
-      href: routes.app.meetingWorkspace("preview"),
+      label: "Meeting",
+      hint: "Start or schedule",
+      href: routes.app.meetings,
     },
     {
       icon: CalendarPlus,
-      label: "New event",
-      href: routes.app.calendar,
+      label: "Event",
+      hint: "Add to calendar",
+      href: `${routes.app.calendar}?new=1`,
     },
     {
       icon: Mail,
-      label: "New message",
-      href: routes.app.inbox,
+      label: "Message",
+      hint: "Compose email",
+      href: `${routes.app.inbox}?compose=1`,
     },
     {
       icon: UserPlus,
-      label: "New contact",
-      href: routes.app.people,
+      label: "Contact",
+      hint: "Open the directory",
+      href: `${routes.app.people}?tab=directory`,
     },
   ];
 
@@ -62,10 +65,8 @@ export function QuickCreate() {
         {items.map((item) => (
           <DropdownMenuItem key={item.label} onSelect={() => router.push(item.href)}>
             <item.icon aria-hidden="true" />
-            {item.label}
-            <Badge variant="outline" size="sm" className="ml-auto">
-              Soon
-            </Badge>
+            <span className="flex-1">{item.label}</span>
+            <span className="text-2xs text-subtle-foreground">{item.hint}</span>
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

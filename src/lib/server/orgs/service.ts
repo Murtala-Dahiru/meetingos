@@ -1,7 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
+import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 import { writeAudit } from "@/lib/server/audit";
+import { filesOf, removeFiles } from "@/lib/server/stored-files";
+import { afterRemoval } from "@/lib/server/communicate/conversations";
 import {
   can,
   canAssignRole,
@@ -101,7 +104,9 @@ export async function deleteOrganization(actorId: string, organizationId: string
   if (confirmName.trim() !== auth.data.name) return fail("invalid", "Type the organization's exact name to confirm.");
   // Audit first (the org row and its audit link go with the delete; the event keeps the id in metadata).
   await writeAudit({ userId: actorId, action: "org.delete", targetType: "organization", targetId: organizationId, metadata: { organizationId } });
+  const files = await filesOf({ organizationIds: [organizationId] });
   await prisma.organization.delete({ where: { id: organizationId } });
+  await removeFiles(files);
   return { ok: true, data: undefined };
 }
 
@@ -175,6 +180,40 @@ export async function changeMemberRole(
   return result;
 }
 
+/** What somebody had in an organization, to give back after a suspension. */
+interface Kept {
+  teams: { teamId: string; isLead: boolean }[];
+  chats: Prisma.ChatMemberCreateManyInput[];
+  shares: string[];
+  seats: string[];
+  invitations: { id: string; status: string }[];
+}
+
+/** Ends a membership with everything that came from it, and says what that was. */
+async function endMembership(tx: Prisma.TransactionClient, organizationId: string, userId: string, membershipId: string): Promise<{ conversationIds: string[]; kept: Kept }> {
+  const user = await tx.user.findUnique({ where: { id: userId }, select: { email: true } });
+  const [chats, teams, shares, seats, invitations] = [
+    await tx.chatMember.findMany({ where: { userId, conversation: { organizationId } } }),
+    await tx.organizationTeamMember.findMany({ where: { userId, team: { organizationId } }, select: { teamId: true, isLead: true } }),
+    await tx.contactShare.findMany({ where: { organizationId, sharedById: userId }, select: { contactId: true } }),
+    await tx.meetingParticipant.findMany({ where: { userId, removedAt: null, meetingRoom: { meetingRecord: { organizationId } } }, select: { id: true } }),
+    user ? await tx.meetingInvitation.findMany({ where: { email: user.email, status: { in: ["pending", "accepted"] }, meetingRecord: { organizationId } }, select: { id: true, status: true } }) : [],
+  ];
+  // Their conversations in Communicate, teams and shares end with the
+  // membership, whether or not the database's own guards are installed.
+  await tx.chatMember.deleteMany({ where: { userId, conversation: { organizationId } } });
+  await tx.organizationTeamMember.deleteMany({ where: { userId, team: { organizationId } } });
+  await tx.contactShare.deleteMany({ where: { organizationId, sharedById: userId } });
+  await tx.membership.delete({ where: { id: membershipId } });
+  // Meeting access that came from being part of this organization.
+  await tx.meetingParticipant.updateMany({ where: { id: { in: seats.map((seat) => seat.id) } }, data: { removedAt: new Date() } });
+  await tx.meetingInvitation.updateMany({ where: { id: { in: invitations.map((row) => row.id) } }, data: { status: "revoked" } });
+  return {
+    conversationIds: chats.map((chat) => chat.conversationId),
+    kept: { teams, chats, shares: shares.map((share) => share.contactId), seats: seats.map((seat) => seat.id), invitations },
+  };
+}
+
 /**
  * Removes a member (or the actor leaves when targetUserId === actorId).
  * In the same transaction the member loses participant seats and pending
@@ -182,6 +221,7 @@ export async function changeMemberRole(
  */
 export async function removeMember(actorId: string, organizationId: string, targetUserId: string): Promise<OrgResult> {
   const leaving = actorId === targetUserId;
+  let conversationIds: string[] = [];
   const result = await prisma.$transaction(async (tx) => {
     await lockOrg(tx, organizationId);
     const org = await tx.organization.findUnique({ where: { id: organizationId }, select: { personal: true } });
@@ -206,23 +246,11 @@ export async function removeMember(actorId: string, organizationId: string, targ
       }
     }
 
-    await tx.membership.delete({ where: { id: target.id } });
-
-    // Revoke meeting access that came from being part of this organization.
-    const now = new Date();
-    await tx.meetingParticipant.updateMany({
-      where: { userId: targetUserId, removedAt: null, meetingRoom: { meetingRecord: { organizationId } } },
-      data: { removedAt: now },
-    });
-    const removedUser = await tx.user.findUnique({ where: { id: targetUserId }, select: { email: true } });
-    if (removedUser) {
-      await tx.meetingInvitation.updateMany({
-        where: { email: removedUser.email, status: { in: ["pending", "accepted"] }, meetingRecord: { organizationId } },
-        data: { status: "revoked" },
-      });
-    }
+    conversationIds = (await endMembership(tx, organizationId, targetUserId, target.id)).conversationIds;
     return { ok: true as const, data: undefined };
   });
+  // Running calls and notifications can't wait for the next visit either.
+  if (result.ok) await afterRemoval(targetUserId, conversationIds).catch((error) => console.error("[orgs] communicate clean-up", error));
   await writeAudit({
     userId: actorId,
     organizationId,
@@ -233,6 +261,97 @@ export async function removeMember(actorId: string, organizationId: string, targ
     metadata: result.ok ? undefined : { code: result.code },
   });
   return result;
+}
+
+// --- Suspension ----------------------------------------------------------------------------
+
+/**
+ * Puts a membership on hold. The membership itself ends, so nothing in the app
+ * or the database can forget to refuse them; a row of its own remembers the
+ * role, teams and conversations for the day they come back.
+ */
+export async function suspendMember(actorId: string, organizationId: string, targetUserId: string): Promise<OrgResult> {
+  let conversationIds: string[] = [];
+  const result = await prisma.$transaction(async (tx) => {
+    await lockOrg(tx, organizationId);
+    const [org, actor, target] = [
+      await tx.organization.findUnique({ where: { id: organizationId }, select: { personal: true } }),
+      await tx.membership.findUnique({ where: { userId_organizationId: { userId: actorId, organizationId } } }),
+      await tx.membership.findUnique({ where: { userId_organizationId: { userId: targetUserId, organizationId } } }),
+    ];
+    if (!org || !actor || org.personal) return fail("not-found", "Organization not found.");
+    if (!target) return fail("not-found", "That person isn't a member of this organization.");
+    if (actorId === targetUserId) return fail("invalid", "You can't suspend yourself.");
+    const actorRole = isOrgRole(actor.role) ? actor.role : "member";
+    const targetRole = isOrgRole(target.role) ? target.role : "member";
+    if (!canManageMember(actorRole, targetRole, "remove")) return fail("forbidden", "You don't have permission to suspend this member.");
+    if (targetRole === "owner" && (await tx.membership.count({ where: { organizationId, role: "owner" } })) <= 1) return fail("conflict", "An organization needs at least one owner.");
+    const ended = await endMembership(tx, organizationId, targetUserId, target.id);
+    conversationIds = ended.conversationIds;
+    await tx.suspendedMember.create({ data: { organizationId, userId: targetUserId, role: targetRole, title: target.title, suspendedById: actorId, restoreJson: JSON.stringify(ended.kept) } });
+    return { ok: true as const, data: undefined };
+  }, { timeout: 30_000, maxWait: 10_000 });
+  if (result.ok) await afterRemoval(targetUserId, conversationIds).catch((error) => console.error("[orgs] communicate clean-up", error));
+  await writeAudit({ userId: actorId, organizationId, action: "org.member.suspend", targetType: "user", targetId: targetUserId, outcome: result.ok ? "success" : "denied", metadata: result.ok ? undefined : { code: result.code } });
+  return result;
+}
+
+/** Gives a suspended person back what still exists of what they had. */
+export async function reactivateMember(actorId: string, organizationId: string, targetUserId: string): Promise<OrgResult> {
+  const result = await prisma.$transaction(async (tx) => {
+    await lockOrg(tx, organizationId);
+    const actor = await tx.membership.findUnique({ where: { userId_organizationId: { userId: actorId, organizationId } } });
+    if (!actor) return fail("not-found", "Organization not found.");
+    const held = await tx.suspendedMember.findUnique({ where: { organizationId_userId: { organizationId, userId: targetUserId } } });
+    const actorRole = isOrgRole(actor.role) ? actor.role : "member";
+    const role = held && isOrgRole(held.role) ? held.role : "member";
+    if (!can(actorRole, "invitations.manage") || !canManageMember(actorRole, role, "remove")) return fail("forbidden", "You don't have permission to reactivate this member.");
+    if (!held) return fail("not-found", "That person isn't suspended.");
+    const kept = JSON.parse(held.restoreJson) as Partial<Kept>;
+    // The database refuses a membership while the suspension exists.
+    await tx.suspendedMember.delete({ where: { id: held.id } });
+    await tx.membership.create({ data: { organizationId, userId: targetUserId, role, title: held.title } });
+    const teams = await tx.organizationTeam.findMany({ where: { organizationId, id: { in: (kept.teams ?? []).map((team) => team.teamId) } }, select: { id: true } });
+    await tx.organizationTeamMember.createMany({ skipDuplicates: true, data: (kept.teams ?? []).filter((team) => teams.some((row) => row.id === team.teamId)).map((team) => ({ ...team, userId: targetUserId })) });
+    const chats = await tx.chatConversation.findMany({ where: { organizationId, id: { in: (kept.chats ?? []).map((chat) => chat.conversationId) } }, select: { id: true } });
+    await tx.chatMember.createMany({ skipDuplicates: true, data: (kept.chats ?? []).filter((chat) => chats.some((row) => row.id === chat.conversationId)) });
+    const contacts = await tx.contact.findMany({ where: { userId: targetUserId, id: { in: kept.shares ?? [] } }, select: { id: true } });
+    await tx.contactShare.createMany({ skipDuplicates: true, data: contacts.map((contact) => ({ contactId: contact.id, organizationId, sharedById: targetUserId })) });
+    await tx.meetingParticipant.updateMany({ where: { userId: targetUserId, id: { in: kept.seats ?? [] } }, data: { removedAt: null } });
+    for (const status of ["pending", "accepted"]) {
+      const ids = (kept.invitations ?? []).filter((row) => row.status === status).map((row) => row.id);
+      if (ids.length > 0) await tx.meetingInvitation.updateMany({ where: { id: { in: ids }, status: "revoked", meetingRecord: { organizationId } }, data: { status } });
+    }
+    return { ok: true as const, data: undefined };
+  }, { timeout: 30_000, maxWait: 10_000 });
+  await writeAudit({ userId: actorId, organizationId, action: "org.member.reactivate", targetType: "user", targetId: targetUserId, outcome: result.ok ? "success" : "denied", metadata: result.ok ? undefined : { code: result.code } });
+  return result;
+}
+
+/** Ends a suspension for good: they are out, and can be invited again. */
+export async function removeSuspended(actorId: string, organizationId: string, targetUserId: string): Promise<OrgResult> {
+  const auth = await authorize(actorId, organizationId, "invitations.manage");
+  if (!auth.ok) return auth;
+  const held = await prisma.suspendedMember.findUnique({ where: { organizationId_userId: { organizationId, userId: targetUserId } } });
+  if (!held) return fail("not-found", "That person isn't suspended.");
+  if (!canManageMember(auth.data.role, isOrgRole(held.role) ? held.role : "member", "remove")) return fail("forbidden", "You don't have permission to remove this member.");
+  await prisma.suspendedMember.deleteMany({ where: { id: held.id } });
+  await writeAudit({ userId: actorId, organizationId, action: "org.member.remove", targetType: "user", targetId: targetUserId, metadata: { suspended: true } });
+  return { ok: true, data: undefined };
+}
+
+export interface SuspendedView {
+  userId: string;
+  name: string;
+  email: string;
+  role: OrgRole;
+  since: string;
+}
+export async function listSuspended(actorId: string, organizationId: string): Promise<OrgResult<SuspendedView[]>> {
+  const auth = await authorize(actorId, organizationId, "invitations.manage");
+  if (!auth.ok) return auth;
+  const rows = await prisma.suspendedMember.findMany({ where: { organizationId }, orderBy: { createdAt: "desc" }, select: { role: true, createdAt: true, user: { select: { id: true, name: true, email: true } } } });
+  return { ok: true, data: rows.map((row) => ({ userId: row.user.id, name: row.user.name, email: row.user.email, role: isOrgRole(row.role) ? row.role : "member", since: row.createdAt.toISOString() })) };
 }
 
 // --- Invitations -----------------------------------------------------------------------
@@ -268,9 +387,16 @@ export async function createInvitation(
   const email = emailInput.trim().toLowerCase();
   if (!EMAIL.test(email) || email.length > 320) return fail("invalid", "Enter a valid email address.");
 
+  const { inviteDomains } = await getOrgPolicy(organizationId);
+  if (inviteDomains.length > 0 && !inviteDomains.includes(email.split("@")[1]!)) {
+    return fail("forbidden", `This organization only invites addresses at ${inviteDomains.join(", ")}.`);
+  }
+
   const token = randomBytes(32).toString("base64url");
   const result = await prisma.$transaction(async (tx) => {
     await lockOrg(tx, organizationId);
+    const onHold = await tx.suspendedMember.findFirst({ where: { organizationId, user: { email } }, select: { id: true } });
+    if (onHold) return fail<{ invitation: InvitationView; token: string }>("conflict", "That person is suspended here. Reactivate them instead.");
     const alreadyMember = await tx.membership.findFirst({ where: { organizationId, user: { email } }, select: { id: true } });
     if (alreadyMember) return fail<{ invitation: InvitationView; token: string }>("conflict", "That person is already a member.");
     // One live invitation per address: a new invite replaces the previous one.
@@ -355,20 +481,36 @@ export async function previewInvitation(token: string): Promise<OrgResult<{ orga
   return { ok: true, data: { organizationName: row.organization.name, email: row.email, role: isOrgRole(row.role) ? row.role : "member" } };
 }
 
+/** Open invitations sent to the confirmed address of the signed-in user. */
+export async function invitationsFor(user: { email: string; emailVerifiedAt: Date | null }): Promise<{ id: string; organizationName: string; role: OrgRole }[]> {
+  if (!user.emailVerifiedAt) return [];
+  const rows = await prisma.organizationInvitation.findMany({
+    where: { email: user.email.toLowerCase(), acceptedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },
+    select: { id: true, role: true, organization: { select: { name: true } } },
+    orderBy: { createdAt: "desc" },
+    take: 10,
+  });
+  return rows.map((row) => ({ id: row.id, organizationName: row.organization.name, role: isOrgRole(row.role) ? row.role : "member" }));
+}
+
 /** Accepts an invitation for the signed-in user. Single use, email-bound, expiring. */
 export async function acceptInvitation(
   user: { id: string; email: string; emailVerifiedAt: Date | null },
-  token: string,
+  invitation: string | { id: string },
 ): Promise<OrgResult<{ organizationId: string }>> {
-  const tokenHash = hashInviteToken(token);
+  // Either the link, or one of the invitations listed for the confirmed address of the account.
+  const where = typeof invitation === "string" ? { tokenHash: hashInviteToken(invitation) } : { id: invitation.id };
   const result = await prisma.$transaction(async (tx) => {
-    const row = await tx.organizationInvitation.findUnique({ where: { tokenHash } });
+    const row = await tx.organizationInvitation.findUnique({ where });
     if (!row) return fail<{ organizationId: string }>("not-found", "This invitation link isn't valid.");
     await lockOrg(tx, row.organizationId);
     if (row.email !== user.email.toLowerCase()) {
       return fail<{ organizationId: string }>("forbidden", "This invitation was sent to a different email address. Sign in with that address to accept it.");
     }
     if (!user.emailVerifiedAt) return fail<{ organizationId: string }>("forbidden", "Confirm your email address first.");
+    if ((await tx.suspendedMember.count({ where: { organizationId: row.organizationId, userId: user.id } })) > 0) {
+      return fail<{ organizationId: string }>("forbidden", "Your access to this organization is on hold. Ask one of its admins.");
+    }
     // Atomic single use: only one transaction can flip a live invitation.
     const claimed = await tx.organizationInvitation.updateMany({
       where: { id: row.id, acceptedAt: null, revokedAt: null, expiresAt: { gt: new Date() } },

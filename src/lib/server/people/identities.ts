@@ -1,163 +1,88 @@
+import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
-import { normalizeEmail, type IdentitySource } from "./model";
+import { normalizeEmail, normalizePhone } from "./model";
 
 /**
- * Contact identity synchronization (Phase 8, Part 7).
- *
- * MeetingOS already creates canonical Contact rows from observed identities
- * (inbox sightings, calendar attendees). This layer adds the identity ledger:
- * every email/phone a person was seen with becomes a ContactIdentity row,
- * source-labeled, so profiles can answer "which identities belong to this
- * person" and duplicate detection has exact data to work with.
- *
- * Exact-match only — no name-based inference anywhere in this file.
+ * Which identity belongs to whom. An address has exactly one owner per user:
+ * the contact it is the main address of, or the one that lists it. A merged
+ * contact stands for the person it was merged into.
  */
 
-interface IdentitySighting {
-  email: string;
+type Tx = Prisma.TransactionClient | PrismaClient;
+
+export interface IdentityOwner {
+  id: string;
   name: string;
-  sentAt: Date;
-  source: IdentitySource;
-  sourceRef?: string;
+  archived: boolean;
 }
 
-/** In-memory per-user throttle so routine page loads don't re-scan constantly. */
-const SYNC_THROTTLE_MS = 60_000;
-const lastSyncByUser = new Map<string, number>();
-
-export function identitySyncDue(userId: string): boolean {
-  const last = lastSyncByUser.get(userId) ?? 0;
-  return Date.now() - last >= SYNC_THROTTLE_MS;
+/** Owners of these addresses. Addresses nobody owns are left out. */
+export async function ownersOfEmails(userId: string, emails: string[], tx: Tx = prisma): Promise<Map<string, IdentityOwner>> {
+  const wanted = [...new Set(emails.map(normalizeEmail))];
+  if (wanted.length === 0) return new Map();
+  const person = { select: { id: true, name: true, archivedAt: true, mergedInto: { select: { id: true, name: true, archivedAt: true } } } } as const;
+  const [identities, contacts] = await Promise.all([
+    tx.contactIdentity.findMany({ where: { userId, kind: "email", value: { in: wanted } }, select: { value: true, contact: person } }),
+    tx.contact.findMany({ where: { userId, emailAddress: { in: wanted } }, select: { emailAddress: true, ...person.select } }),
+  ]);
+  const owner = (row: (typeof identities)[number]["contact"]): IdentityOwner => {
+    const target = row.mergedInto ?? row;
+    return { id: target.id, name: target.name, archived: target.archivedAt !== null };
+  };
+  // A main address wins over a listed one, should the two ever disagree.
+  return new Map([
+    ...identities.map((row) => [row.value, owner(row.contact)] as const),
+    ...contacts.map((row) => [normalizeEmail(row.emailAddress), owner(row)] as const),
+  ]);
 }
 
-/**
- * Scans authorized identity sources and reconciles the identity ledger.
- * Safe to call from any People page/API load (throttled by identitySyncDue).
- * Sources: inbox message participants, own calendar event participants,
- * meeting invitations on own meeting records.
- */
-export async function syncContactIdentities(userId: string, ownerEmail: string): Promise<{ identities: number }> {
-  const owner = normalizeEmail(ownerEmail);
-  const sightings: IdentitySighting[] = [];
-
-  // 1. Inbox — message participants on the user's conversations.
-  const inboxParticipants = await prisma.messageParticipant.findMany({
-    where: { message: { conversation: { userId } } },
-    select: {
-      role: true,
-      name: true,
-      emailAddress: true,
-      message: { select: { sentAt: true } },
-    },
-    orderBy: { message: { sentAt: "desc" } },
-    take: 2500,
+export async function ownerOfPhone(userId: string, phone: string): Promise<IdentityOwner | null> {
+  const value = normalizePhone(phone);
+  if (!value) return null;
+  const row = await prisma.contactIdentity.findUnique({
+    where: { userId_kind_value: { userId, kind: "phone", value } },
+    select: { contact: { select: { id: true, name: true, archivedAt: true } } },
   });
-  for (const p of inboxParticipants) {
-    const email = normalizeEmail(p.emailAddress);
-    if (!email.includes("@") || email === owner) continue;
-    sightings.push({ email, name: p.name, sentAt: p.message.sentAt, source: "inbox" });
-  }
+  return row ? { id: row.contact.id, name: row.contact.name, archived: row.contact.archivedAt !== null } : null;
+}
 
-  // 2. Calendar — participants on the user's own (non-deleted) events.
-  const eventParticipants = await prisma.eventParticipant.findMany({
-    where: { event: { ownerUserId: userId, deletedAt: null } },
-    select: { name: true, emailAddress: true, event: { select: { startUtc: true, title: true } } },
-    take: 2500,
-  });
-  for (const p of eventParticipants) {
-    const email = normalizeEmail(p.emailAddress);
-    if (!email.includes("@") || email === owner) continue;
-    sightings.push({ email, name: p.name, sentAt: p.event.startUtc, source: "calendar", sourceRef: p.event.title });
-  }
+const SYNC_EVERY_MS = 60_000;
+const lastSync = new Map<string, number>();
 
-  // 3. Meetings — invitations on the user's own meeting records.
-  const invitations = await prisma.meetingInvitation.findMany({
-    where: { meetingRecord: { userId } },
-    select: { email: true, invitedAt: true, meetingRecord: { select: { title: true } } },
-    take: 1500,
-  });
-  for (const inv of invitations) {
-    const email = normalizeEmail(inv.email);
-    if (!email.includes("@") || email === owner) continue;
-    sightings.push({ email, name: "", sentAt: inv.invitedAt, source: "meetings", sourceRef: inv.meetingRecord.title });
-  }
-
-  // Latest sighting per email wins for name/lastSeen.
-  const byEmail = new Map<string, IdentitySighting>();
-  for (const s of sightings) {
-    const existing = byEmail.get(s.email);
-    if (!existing || s.sentAt > existing.sentAt) byEmail.set(s.email, s);
-  }
-
-  let identities = 0;
-  for (const [email, sighting] of byEmail) {
-    const contact = await prisma.contact.findUnique({
-      where: { userId_emailAddress: { userId, emailAddress: email } },
-      select: { id: true },
-    });
-    if (!contact) continue; // canonical contact creation stays with the existing resolvers
-    const result = await prisma.contactIdentity.upsert({
-      where: { userId_kind_value: { userId, kind: "email", value: email } },
-      create: {
-        userId,
-        contactId: contact.id,
-        kind: "email",
-        value: email,
-        label: "work",
-        source: sighting.source,
-        sourceRef: sighting.sourceRef ?? "",
-        lastSeenAt: sighting.sentAt,
-      },
-      update: {
-        lastSeenAt: sighting.sentAt,
-        source: sighting.source,
-      },
-    });
-    if (result) identities += 1;
-  }
-
-  // Mirror the primary email as an identity row too (isPrimary marker) so the
-  // ledger is complete without a special case in every reader.
-  const contacts = await prisma.contact.findMany({
-    where: { userId, archivedAt: null, mergedIntoId: null },
-    select: { id: true, emailAddress: true },
-  });
-  for (const contact of contacts) {
-    const primary = normalizeEmail(contact.emailAddress);
-    await prisma.contactIdentity.upsert({
-      where: { userId_kind_value: { userId, kind: "email", value: primary } },
-      create: {
-        userId,
-        contactId: contact.id,
-        kind: "email",
-        value: primary,
-        label: "work",
-        source: "manual",
-        isPrimary: true,
-      },
-      update: { isPrimary: true, contactId: contact.id },
-    });
-  }
-
-  lastSyncByUser.set(userId, Date.now());
-  return { identities };
+/** True once a minute per user, so page loads don't repeat the work. */
+export function claimIdentitySync(userId: string, now = Date.now()): boolean {
+  if (now - (lastSync.get(userId) ?? 0) < SYNC_EVERY_MS) return false;
+  lastSync.set(userId, now);
+  return true;
 }
 
 /**
- * All email identities of one contact (primary first). Used by timeline,
- * commitments, briefings and conversation linking — every reader matches the
- * FULL identity set, never just Contact.emailAddress.
+ * Lists every main address as an identity and records when each address was
+ * last seen in mail or in a meeting that took place. Four set-based
+ * statements whatever the size; no address ever changes owner here.
  */
-export async function contactEmailSet(userId: string, contactId: string): Promise<string[]> {
-  const rows = await prisma.contactIdentity.findMany({
-    where: { userId, contactId, kind: "email" },
-    select: { value: true, isPrimary: true },
-    orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }],
-  });
-  if (rows.length) return rows.map((r) => r.value);
-  const contact = await prisma.contact.findUnique({
-    where: { id: contactId },
-    select: { emailAddress: true },
-  });
-  return contact ? [normalizeEmail(contact.emailAddress)] : [];
+export async function syncContactIdentities(userId: string): Promise<void> {
+  await prisma.$executeRaw`
+    INSERT INTO "ContactIdentity" ("id", "userId", "contactId", "kind", "value", "label", "source", "sourceRef", "isPrimary", "createdAt")
+    SELECT gen_random_uuid()::text, c."userId", c."id", 'email', lower(c."emailAddress"), 'work', c."source", '', true, now()
+    FROM "Contact" c WHERE c."userId" = ${userId} AND c."mergedIntoId" IS NULL
+    ON CONFLICT ("userId", "kind", "value") DO NOTHING`;
+  await prisma.$executeRaw`
+    UPDATE "ContactIdentity" i SET "lastSeenAt" = seen.at
+    FROM (
+      SELECT value, max(at) AS at FROM (
+        SELECT lower(p."emailAddress") AS value, m."sentAt" AS at
+        FROM "MessageParticipant" p JOIN "Message" m ON m."id" = p."messageId" JOIN "Conversation" c ON c."id" = m."conversationId"
+        WHERE c."userId" = ${userId}
+        UNION ALL
+        SELECT lower(p."emailAddress"), e."startUtc"
+        FROM "EventParticipant" p JOIN "CalendarEvent" e ON e."id" = p."eventId"
+        WHERE e."ownerUserId" = ${userId} AND e."deletedAt" IS NULL AND e."status" = 'confirmed' AND e."endUtc" <= (now() AT TIME ZONE 'UTC')
+      ) every_sighting GROUP BY value
+    ) seen
+    WHERE i."userId" = ${userId} AND i."kind" = 'email' AND i."value" = seen.value AND (i."lastSeenAt" IS NULL OR i."lastSeenAt" < seen.at)`;
+  await prisma.$executeRaw`
+    UPDATE "Contact" c SET "lastInteractionAt" = seen.at
+    FROM (SELECT "contactId", max("lastSeenAt") AS at FROM "ContactIdentity" WHERE "userId" = ${userId} AND "lastSeenAt" IS NOT NULL GROUP BY "contactId") seen
+    WHERE c."id" = seen."contactId" AND c."mergedIntoId" IS NULL AND (c."lastInteractionAt" IS NULL OR c."lastInteractionAt" < seen.at)`;
 }

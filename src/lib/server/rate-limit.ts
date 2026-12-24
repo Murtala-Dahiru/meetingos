@@ -1,10 +1,8 @@
 /**
  * Fixed-window rate limiting for auth and AI endpoints (Part 8).
  *
- * Honest scope: this is an in-process limiter — sufficient to blunt abuse of
- * a single server instance and to satisfy the automated tests. A distributed
- * deployment (multiple instances) needs a shared store (Redis) and should
- * replace this module behind the same interface.
+ * It counts in this process only: a cheap first barrier. Limits that must hold
+ * on every instance are counted in the database (shared-rate-limit.ts).
  */
 
 interface WindowState {
@@ -13,6 +11,15 @@ interface WindowState {
 }
 
 const buckets = new Map<string, WindowState>();
+const SWEEP_MS = 60_000;
+let sweptAt = 0;
+
+/** Finished windows are forgotten, or every address ever seen would stay in memory. */
+function sweep(now: number): void {
+  if (now - sweptAt < SWEEP_MS) return;
+  sweptAt = now;
+  for (const [key, state] of buckets) if (state.resetAt <= now) buckets.delete(key);
+}
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -22,6 +29,7 @@ export interface RateLimitResult {
 
 export function rateLimit(key: string, limit: number, windowMs: number): RateLimitResult {
   const now = Date.now();
+  sweep(now);
   const state = buckets.get(key);
 
   if (!state || state.resetAt <= now) {
@@ -41,9 +49,21 @@ export function resetRateLimits(): void {
   buckets.clear();
 }
 
-/** Best-effort client IP for rate-limit keys (proxy-aware). */
+/** Test helper — how many windows are remembered. */
+export const rememberedWindows = (): number => buckets.size;
+
+/**
+ * The caller's address, for rate limits and the audit log. Proxies append to
+ * x-forwarded-for, so only the entries at the end are written by ours; what
+ * comes before is whatever the caller sent. TRUSTED_PROXY_HOPS says how many
+ * proxies of our own stand in front of the app (1 unless set).
+ */
 export function clientIp(request: Request): string {
   const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) return forwarded.split(",")[0]!.trim();
+  if (forwarded) {
+    const hops = Math.max(1, Number.parseInt(process.env.TRUSTED_PROXY_HOPS ?? "1", 10) || 1);
+    const entries = forwarded.split(",").map((entry) => entry.trim());
+    return entries[Math.max(0, entries.length - hops)] || "unknown";
+  }
   return request.headers.get("x-real-ip") ?? "unknown";
 }

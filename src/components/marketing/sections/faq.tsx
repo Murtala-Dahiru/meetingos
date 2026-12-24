@@ -8,47 +8,37 @@ import { SectionHeading, SectionShell } from "@/components/marketing/section";
 
 const faqs = [
   {
-    question: "What exactly is MeetingOS?",
-    answer:
-      "MeetingOS is a professional communication and meeting operating system: one workspace for email and chat (Universal Inbox), scheduling, native video meetings, AI memory, and relationship context. The connecting idea is Conversation Continuity — everything you learn in one interaction is carried into the next.",
+    question: "Do my guests need an account?",
+    answer: "No. Anyone with a meeting link can join from a browser, if the host allows guests, and anyone with a booking link can choose a time. An account is only needed to host, or to use chat, the inbox and the calendar.",
   },
   {
-    question: "Which integrations are available today?",
-    answer:
-      "None yet — and we say so plainly. Gmail, Outlook, Google Calendar, Zoom, Google Meet, Microsoft Teams, and Slack are all planned and clearly labeled as such across the product. Native video meetings, scheduling, and AI memory are first-party features and don't depend on any integration.",
+    question: "Does it work without connecting anything?",
+    answer: "Yes. Chat, video meetings, scheduling, people and meeting records are part of MeetingOS. Mail and outside calendars are optional and show up once their provider has been set up for this installation.",
   },
   {
-    question: "Can I run video meetings without connecting anything?",
-    answer:
-      "Yes — video meetings are native to MeetingOS, not a wrapper around another tool. The meeting workspace in this preview shows the design: stage, chat, notes, and transcript in one contextual surface.",
+    question: "What does the AI do, and what does it see?",
+    answer: "AI writes summaries and answers from your own records and names its sources. It only runs when an AI provider is set up for this installation. The text needed for an answer is then sent to that provider. Everything else, search included, works without it.",
   },
   {
-    question: "Is my data used to train AI models?",
-    answer:
-      "No. Your conversations, meetings, and notes are never used to train our models. AI features run on your data to help you, not on your data to help us.",
+    question: "Which browsers are supported?",
+    answer: "MeetingOS is tested in Chrome. Other current browsers may work, but calls haven't been tested in them yet.",
   },
   {
-    question: "Are the prices on this page final?",
-    answer:
-      "No. Pricing is preliminary while plans are under review, and the page says so. Nothing is charged during the preview, and final plans will be published before accounts can be billed.",
-  },
-  {
-    question: "When can I start using it?",
-    answer:
-      "MeetingOS is being built in the open, phase by phase. This preview ships the full product foundation — website, onboarding, workspace shell, and every module's designed home. Accounts open as the backend services come online; the sign-up flow is ready for that day.",
+    question: "How finished is it?",
+    answer: "It is in early access. What this page shows works today, except where it says otherwise, and things will still change. Keep your own copy of anything you can't afford to lose.",
   },
 ];
 
 export function FaqSection() {
   return (
     <SectionShell id="faq">
+      <div className="grid gap-12 lg:grid-cols-12">
       <SectionHeading
-        eyebrow="FAQ"
-        title="Questions, answered honestly"
-        description="Including the ones other products prefer to hedge."
+        className="lg:col-span-4"
+        title="Questions, answered plainly."
       />
-      <div className="mx-auto mt-12 max-w-3xl">
-        <Accordion type="single" collapsible className="rounded-xl border bg-background px-6 shadow-xs">
+      <div className="lg:col-span-8">
+        <Accordion type="single" collapsible className="border-t">
           {faqs.map((faq, index) => (
             <AccordionItem key={faq.question} value={`faq-${index}`} className="last:border-b-0">
               <AccordionTrigger>{faq.question}</AccordionTrigger>
@@ -56,6 +46,7 @@ export function FaqSection() {
             </AccordionItem>
           ))}
         </Accordion>
+      </div>
       </div>
     </SectionShell>
   );

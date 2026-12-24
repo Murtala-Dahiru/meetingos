@@ -20,7 +20,8 @@ export function AcceptInvitationButton({ token, organizationName }: { token: str
     }).catch(() => null);
     const payload = (await response?.json().catch(() => null)) as { ok?: boolean; message?: string } | null;
     if (payload?.ok) {
-      router.replace(routes.app.home);
+      // New accounts go on with their setup; everybody else is sent to Home from there.
+      router.replace(`${routes.onboarding}?from=invitation`);
       router.refresh();
       return;
     }
@@ -30,7 +31,7 @@ export function AcceptInvitationButton({ token, organizationName }: { token: str
 
   return (
     <div className="space-y-4">
-      {failure ? <AuthNotice message={failure} /> : null}
+      {failure ? <AuthNotice tone="danger" message={failure} /> : null}
       <Button className="w-full" loading={busy} onClick={accept}>
         {busy ? "Joining…" : `Join ${organizationName}`}
       </Button>

@@ -1,5 +1,7 @@
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
 import type { InboxSnapshot } from "@/lib/inbox/contracts";
+import { hasCriteria, matchExcerpt, parseSearch, type SearchQuery } from "@/lib/inbox/search";
 import {
   PRIORITY_THRESHOLD,
   type AccountView,
@@ -15,13 +17,9 @@ import {
 } from "@/lib/inbox/model";
 
 /**
- * The inbox read layer. Every query starts from `userId` — authorization is
- * the WHERE clause, never an afterthought (Part 8).
- *
- * Scale note: lists and counts are computed over the user's conversations in
- * one pass (fine for realistic mailbox sizes in this environment). A large
- * deployment should denormalize priority scores and counts — the model keeps
- * that door open via PrioritySignal rows.
+ * The inbox read layer. Every query starts from `userId`: authorization is
+ * part of the WHERE clause, including for counts and search excerpts.
+ * Filtering, ordering and paging happen in the database.
  */
 
 export interface InboxListParams {
@@ -44,15 +42,18 @@ export interface InboxData {
   totalForView: number;
   page: number;
   hasMore: boolean;
+  /** Plain search words, for highlighting. */
+  searchTerms: string[];
   drafts: DraftView[];
   followUps: FollowUpView[];
 }
 
-const PAGE_SIZE = 40;
+export const PAGE_SIZE = 40;
+const MAX_PAGES = 25;
 
-/* ─── Mapping helpers ─────────────────────────────────────────────────────── */
+/* ─── Accounts and counts ─────────────────────────────────────────────────── */
 
-export async function accountToView(account: {
+type AccountRow = {
   id: string;
   provider: string;
   emailAddress: string;
@@ -61,16 +62,9 @@ export async function accountToView(account: {
   isDevelopment: boolean;
   lastSyncAt: Date | null;
   lastSyncError: string | null;
-}): Promise<AccountView> {
-  const [unreadCount, conversationCount] = await Promise.all([
-    prisma.conversation.count({
-      where: {
-        connectedAccountId: account.id,
-        inboxStates: { some: { isRead: false } },
-      },
-    }),
-    prisma.conversation.count({ where: { connectedAccountId: account.id } }),
-  ]);
+};
+
+function mapAccount(account: AccountRow, counts: { unread: number; total: number }): AccountView {
   return {
     id: account.id,
     provider: account.provider as ProviderId,
@@ -80,274 +74,363 @@ export async function accountToView(account: {
     isDevelopment: account.isDevelopment,
     lastSyncAt: account.lastSyncAt?.toISOString() ?? null,
     lastSyncError: account.lastSyncError,
-    unreadCount,
-    conversationCount,
+    isImporting: account.lastSyncAt === null && account.status !== "needs-reconnect" && account.status !== "error",
+    unreadCount: counts.unread,
+    conversationCount: counts.total,
   };
 }
 
-interface RowBundle {
-  conversation: {
-    id: string;
-    subject: string;
-    snippet: string;
-    senderName: string;
-    senderEmail: string;
-    provider: string;
-    connectedAccountId: string;
-    folder: string;
-    hasAttachments: boolean;
-    lastMessageAt: Date;
-    messageCount: number;
+export async function accountToView(account: AccountRow & { userId: string }): Promise<AccountView> {
+  const row = (await countByAccount(account.userId, new Date())).find((item) => item.accountId === account.id);
+  return mapAccount(account, { unread: row?.unread ?? 0, total: row?.total ?? 0 });
+}
+
+interface CountRow {
+  accountId: string;
+  total: number;
+  all: number;
+  priority: number;
+  unread: number;
+  starred: number;
+  sent: number;
+  snoozed: number;
+  archived: number;
+}
+
+/** All view counts in one pass, per account. Must match `viewWhere`. */
+function countByAccount(userId: string, now: Date): Promise<CountRow[]> {
+  return prisma.$queryRaw<CountRow[]>`
+    SELECT x."accountId",
+      COUNT(*)::int AS "total",
+      COUNT(*) FILTER (WHERE x.active AND x.folder = 'inbox')::int AS "all",
+      COUNT(*) FILTER (WHERE x.active AND x.important)::int AS "priority",
+      COUNT(*) FILTER (WHERE x.active AND NOT x."isRead")::int AS "unread",
+      COUNT(*) FILTER (WHERE x."isStarred")::int AS "starred",
+      COUNT(*) FILTER (WHERE x.sent)::int AS "sent",
+      COUNT(*) FILTER (WHERE x.snoozed)::int AS "snoozed",
+      COUNT(*) FILTER (WHERE x."archivedAt" IS NOT NULL)::int AS "archived"
+    FROM (
+      SELECT c."connectedAccountId" AS "accountId", c.folder, s."isRead", s."isStarred", s."archivedAt",
+        COALESCE(s."snoozedUntil" > ${now}, FALSE) AS snoozed,
+        (s."archivedAt" IS NULL AND COALESCE(s."snoozedUntil" > ${now}, FALSE) = FALSE) AS active,
+        (COALESCE(s."priorityOverride", '') = 'boost'
+          OR (COALESCE(s."priorityOverride", '') <> 'mute' AND c."priorityScore" >= ${PRIORITY_THRESHOLD})) AS important,
+        EXISTS (SELECT 1 FROM "Message" m WHERE m."conversationId" = c.id AND m."isFromOwner") AS sent
+      FROM "Conversation" c
+      JOIN "InboxState" s ON s."conversationId" = c.id AND s."userId" = c."userId"
+      WHERE c."userId" = ${userId}
+    ) x
+    GROUP BY x."accountId"`;
+}
+
+/* ─── Conversation list ───────────────────────────────────────────────────── */
+
+/** Conversations of one view. Must match `countByAccount`. */
+function viewWhere(userId: string, view: InboxViewId, now: Date): Prisma.ConversationWhereInput {
+  const active: Prisma.InboxStateWhereInput = {
+    userId,
+    archivedAt: null,
+    OR: [{ snoozedUntil: null }, { snoozedUntil: { lte: now } }],
   };
-  isRead: boolean;
-  isStarred: boolean;
-  archivedAt: Date | null;
-  snoozedUntil: Date | null;
-  priorityOverride: string | null;
-  signals: { kind: string; weight: number; detail: string }[];
-  openFollowUps: number;
-  suggestedFollowUps: number;
-  hasAiSummary: boolean;
-  matchContext?: string;
+  switch (view) {
+    case "priority":
+      return {
+        AND: [
+          { inboxStates: { some: active } },
+          {
+            OR: [
+              { inboxStates: { some: { userId, priorityOverride: "boost" } } },
+              {
+                priorityScore: { gte: PRIORITY_THRESHOLD },
+                inboxStates: { some: { userId, OR: [{ priorityOverride: null }, { priorityOverride: { not: "mute" } }] } },
+              },
+            ],
+          },
+        ],
+      };
+    case "unread":
+      return { inboxStates: { some: { ...active, isRead: false } } };
+    case "starred":
+      return { inboxStates: { some: { userId, isStarred: true } } };
+    case "sent":
+      return { messages: { some: { isFromOwner: true } } };
+    case "snoozed":
+      return { inboxStates: { some: { userId, snoozedUntil: { gt: now } } } };
+    case "archived":
+      return { inboxStates: { some: { userId, archivedAt: { not: null } } } };
+    default:
+      return { folder: "inbox", inboxStates: { some: active } };
+  }
 }
 
-function priorityScore(bundle: Omit<RowBundle, "matchContext">): number {
-  if (bundle.priorityOverride === "mute") return 0;
-  const base = bundle.signals.reduce((total, signal) => total + signal.weight, 0);
-  return bundle.priorityOverride === "boost" ? base + 100 : base;
+/** LIKE wildcards in user input are literal characters. */
+const contains = (value: string) => ({
+  contains: value.replace(/[\\%_]/g, "\\$&"),
+  mode: "insensitive" as const,
+});
+
+const person = (value: string): Prisma.MessageParticipantWhereInput => ({
+  OR: [{ emailAddress: contains(value) }, { name: contains(value) }],
+});
+
+function searchWhere(userId: string, query: SearchQuery): Prisma.ConversationWhereInput[] {
+  const dayAfter = (date: Date) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1);
+  return [
+    ...query.terms.map((term): Prisma.ConversationWhereInput => ({
+      OR: [
+        { subject: contains(term) },
+        { messages: { some: { bodyPlain: contains(term) } } },
+        { messages: { some: { participants: { some: person(term) } } } },
+        { messages: { some: { attachments: { some: { filename: contains(term), isInline: false } } } } },
+      ],
+    })),
+    ...query.from.map((value): Prisma.ConversationWhereInput => ({
+      messages: { some: { participants: { some: { role: "from", ...person(value) } } } },
+    })),
+    ...query.to.map((value): Prisma.ConversationWhereInput => ({
+      messages: { some: { participants: { some: { role: { in: ["to", "cc", "bcc"] }, ...person(value) } } } },
+    })),
+    ...query.subject.map((value): Prisma.ConversationWhereInput => ({ subject: contains(value) })),
+    ...(query.hasAttachment ? [{ hasAttachments: true }] : []),
+    ...(query.hasFollowUp ? [{ followUps: { some: { userId, status: { in: ["open", "snoozed"] } } } }] : []),
+    ...(query.isRead !== null ? [{ inboxStates: { some: { userId, isRead: query.isRead } } }] : []),
+    ...(query.isStarred ? [{ inboxStates: { some: { userId, isStarred: true } } }] : []),
+    // A conversation is in range when any of its messages is.
+    ...(query.after || query.before
+      ? [
+          {
+            messages: {
+              some: {
+                sentAt: {
+                  ...(query.after ? { gte: query.after } : {}),
+                  ...(query.before ? { lt: dayAfter(query.before) } : {}),
+                },
+              },
+            },
+          },
+        ]
+      : []),
+  ];
 }
 
-function toListItem(bundle: RowBundle): ConversationListItem {
-  const score = priorityScore(bundle);
-  const reasons: PriorityReasonView[] = bundle.signals.map((signal) => ({
-    kind: signal.kind as PriorityReasonView["kind"],
-    detail: signal.detail,
-  }));
+const listSelect = (userId: string) =>
+  ({
+    id: true,
+    subject: true,
+    snippet: true,
+    senderName: true,
+    senderEmail: true,
+    provider: true,
+    connectedAccountId: true,
+    folder: true,
+    hasAttachments: true,
+    lastMessageAt: true,
+    messageCount: true,
+    priorityScore: true,
+    sourceVersion: true,
+    inboxStates: { where: { userId } },
+    prioritySignals: { select: { kind: true, detail: true }, orderBy: { weight: "desc" } },
+    followUps: { where: { userId, status: { in: ["open", "snoozed"] } }, select: { origin: true } },
+    aiSummaries: { where: { engine: "llm", kind: "short" }, select: { sourceVersion: true } },
+  }) satisfies Prisma.ConversationSelect;
+
+type ListRow = Prisma.ConversationGetPayload<{ select: ReturnType<typeof listSelect> }>;
+
+const isImportant = (score: number, override: string | null) =>
+  override === "boost" || (override !== "mute" && score >= PRIORITY_THRESHOLD);
+
+function toListItem(row: ListRow, now: Date, match: ConversationListItem["match"]): ConversationListItem {
+  const state = row.inboxStates[0];
+  const override = (state?.priorityOverride as "boost" | "mute" | null) ?? null;
+  const suggested = row.followUps.filter((item) => item.origin === "ai-suggested").length;
   return {
-    id: bundle.conversation.id,
-    subject: bundle.conversation.subject,
-    snippet: bundle.conversation.snippet,
-    senderName: bundle.conversation.senderName,
-    senderEmail: bundle.conversation.senderEmail,
-    provider: bundle.conversation.provider as ProviderId,
-    accountId: bundle.conversation.connectedAccountId,
-    folder: bundle.conversation.folder as "inbox" | "sent",
-    isRead: bundle.isRead,
-    isStarred: bundle.isStarred,
-    isArchived: Boolean(bundle.archivedAt),
-    hasAttachments: bundle.conversation.hasAttachments,
-    priorityScore: score,
-    priorityReasons: reasons,
-    isPriority: score >= PRIORITY_THRESHOLD,
-    priorityOverride: (bundle.priorityOverride as "boost" | "mute" | null) ?? null,
-    lastMessageAt: bundle.conversation.lastMessageAt.toISOString(),
-    messageCount: bundle.conversation.messageCount,
-    openFollowUps: bundle.openFollowUps,
-    suggestedFollowUps: bundle.suggestedFollowUps,
+    id: row.id,
+    subject: row.subject,
+    snippet: row.snippet,
+    senderName: row.senderName,
+    senderEmail: row.senderEmail,
+    provider: row.provider as ProviderId,
+    accountId: row.connectedAccountId,
+    folder: row.folder as "inbox" | "sent",
+    isRead: state?.isRead ?? false,
+    isStarred: state?.isStarred ?? false,
+    isArchived: Boolean(state?.archivedAt),
+    hasAttachments: row.hasAttachments,
+    priorityScore: row.priorityScore,
+    priorityReasons: row.prioritySignals.map((signal) => ({
+      kind: signal.kind as PriorityReasonView["kind"],
+      detail: signal.detail,
+    })),
+    isPriority: isImportant(row.priorityScore, override),
+    priorityOverride: override,
+    lastMessageAt: row.lastMessageAt.toISOString(),
+    messageCount: row.messageCount,
+    snoozedUntil: state?.snoozedUntil && state.snoozedUntil > now ? state.snoozedUntil.toISOString() : null,
+    openFollowUps: row.followUps.length - suggested,
+    suggestedFollowUps: suggested,
+    hasSummary: row.aiSummaries.some((summary) => summary.sourceVersion === row.sourceVersion),
+    match,
   };
 }
 
-/* ─── Main inbox read ─────────────────────────────────────────────────────── */
+/** Explains matches that the visible row doesn't show. */
+async function findMatches(rows: ListRow[], terms: string[]): Promise<Map<string, ConversationListItem["match"]>> {
+  const result = new Map<string, ConversationListItem["match"]>();
+  const hidden = rows.filter(
+    (row) => !terms.every((term) => `${row.subject}\n${row.senderName}\n${row.senderEmail}`.toLowerCase().includes(term.toLowerCase())),
+  );
+  if (terms.length === 0 || hidden.length === 0) return result;
+  const messages = await prisma.message.findMany({
+    where: {
+      conversationId: { in: hidden.map((row) => row.id) },
+      OR: terms.flatMap((term): Prisma.MessageWhereInput[] => [
+        { bodyPlain: contains(term) },
+        { attachments: { some: { filename: contains(term), isInline: false } } },
+        { participants: { some: person(term) } },
+      ]),
+    },
+    orderBy: { sentAt: "desc" },
+    distinct: ["conversationId"],
+    select: {
+      conversationId: true,
+      bodyPlain: true,
+      attachments: { where: { isInline: false }, select: { filename: true } },
+      participants: { select: { name: true, emailAddress: true } },
+    },
+  });
+  for (const message of messages) {
+    const body = matchExcerpt(message.bodyPlain, terms);
+    const file = message.attachments.find((item) => matchExcerpt(item.filename, terms));
+    const who = message.participants.find((item) => matchExcerpt(`${item.name} ${item.emailAddress}`, terms));
+    result.set(
+      message.conversationId,
+      body
+        ? { source: "message", text: body }
+        : file
+          ? { source: "attachment", text: file.filename }
+          : who
+            ? { source: "person", text: `${who.name} <${who.emailAddress}>` }
+            : null,
+    );
+  }
+  return result;
+}
+
+const DRAFT_STATES: Record<"drafts" | "scheduled", string[]> = {
+  drafts: ["draft", "failed", "unconfirmed", "sending"],
+  scheduled: ["scheduled"],
+};
 
 export async function getInboxData(userId: string, params: InboxListParams): Promise<InboxData> {
   const now = new Date();
-  const page = Math.max(1, params.page ?? 1);
+  const page = Math.min(MAX_PAGES, Math.max(1, params.page ?? 1));
+  const query = parseSearch(params.q ?? "");
+  const searching = hasCriteria(query);
+  const showsList = !["drafts", "scheduled", "follow-ups"].includes(params.view);
 
-  const [accounts, conversations, drafts, followUpRecords] = await Promise.all([
+  const where: Prisma.ConversationWhereInput = {
+    userId,
+    AND: [
+      // Searching from the inbox covers all mail, archived and snoozed included.
+      ...(searching && params.view === "all" ? [] : [viewWhere(userId, params.view, now)]),
+      ...searchWhere(userId, {
+        ...query,
+        hasAttachment: query.hasAttachment || Boolean(params.hasAttachment),
+        isRead: params.unreadOnly ? false : query.isRead,
+        isStarred: query.isStarred || Boolean(params.starredOnly),
+        after: params.from ?? query.after,
+        before: params.to ?? query.before,
+      }),
+      ...(params.accountId ? [{ connectedAccountId: params.accountId }] : []),
+      ...(params.contactEmail
+        ? [{ messages: { some: { participants: { some: { emailAddress: params.contactEmail.toLowerCase() } } } } }]
+        : []),
+    ],
+  };
+
+  const [accounts, countRows, rows, total, drafts, followUps] = await Promise.all([
     prisma.connectedAccount.findMany({
       where: { userId, status: { not: "disconnected" } },
       orderBy: { createdAt: "asc" },
     }),
-    prisma.conversation.findMany({
-      where: { userId },
-      include: {
-        inboxStates: { where: { userId } },
-        prioritySignals: true,
-      },
-      orderBy: { lastMessageAt: "desc" },
-    }),
+    countByAccount(userId, now),
+    showsList
+      ? prisma.conversation.findMany({
+          where,
+          select: listSelect(userId),
+          orderBy: [{ lastMessageAt: "desc" }, { id: "asc" }],
+          // Pages accumulate: "Load more" extends the list instead of replacing it.
+          take: page * PAGE_SIZE,
+        })
+      : [],
+    showsList ? prisma.conversation.count({ where }) : 0,
     prisma.draft.findMany({
-      where: { userId, state: { in: ["draft", "scheduled"] } },
+      where: { userId, state: { in: [...DRAFT_STATES.drafts, ...DRAFT_STATES.scheduled] } },
       orderBy: { updatedAt: "desc" },
+      take: 200,
     }),
     prisma.followUp.findMany({
-      where: { userId, status: { in: ["open", "snoozed"] } },
-      orderBy: [{ dueAt: "asc" }],
+      where: {
+        userId,
+        OR: [
+          { status: { in: ["open", "snoozed"] } },
+          { status: "done", completedAt: { gte: new Date(now.getTime() - 14 * 86_400_000) } },
+        ],
+      },
+      orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }],
+      take: 300,
       include: { conversation: { select: { subject: true } } },
     }),
   ]);
 
-  // Follow-up and AI-summary presence per conversation.
-  const openByConversation = new Map<string, number>();
-  const suggestedByConversation = new Map<string, number>();
-  for (const record of followUpRecords) {
-    if (!record.conversationId) continue;
-    if (record.origin === "ai-suggested") {
-      suggestedByConversation.set(record.conversationId, (suggestedByConversation.get(record.conversationId) ?? 0) + 1);
-    } else {
-      openByConversation.set(record.conversationId, (openByConversation.get(record.conversationId) ?? 0) + 1);
-    }
-  }
-  const summarizedConversationIds = new Set(
-    (await prisma.aISummary.findMany({
-      where: { conversation: { userId }, kind: "short" },
-      select: { conversationId: true },
-    })).map((summary) => summary.conversationId),
-  );
-
-  // Message-body search: match first, then filter the conversation bundles.
-  const q = params.q?.trim() ?? "";
-  const bodyMatchConversationIds: Set<string> = new Set();
-  const bodyMatchContext = new Map<string, string>();
-  if (q.length >= 2) {
-    const matches = await prisma.message.findMany({
-      where: {
-        conversation: { userId },
-        OR: [{ bodyPlain: { contains: q, mode: "insensitive" } }],
-      },
-      select: { conversationId: true, bodyPlain: true, sentAt: true },
-      orderBy: { sentAt: "desc" },
-      take: 200,
-    });
-    for (const match of matches) {
-      if (!bodyMatchContext.has(match.conversationId)) {
-        bodyMatchContext.set(match.conversationId, extractContext(match.bodyPlain, q));
-      }
-      bodyMatchConversationIds.add(match.conversationId);
-    }
-  }
-
-  const bundles: RowBundle[] = conversations.map((conversation) => {
-    const state = conversation.inboxStates[0];
-    const bundle: RowBundle = {
-      conversation,
-      isRead: state?.isRead ?? false,
-      isStarred: state?.isStarred ?? false,
-      archivedAt: state?.archivedAt ?? null,
-      snoozedUntil: state?.snoozedUntil ?? null,
-      priorityOverride: state?.priorityOverride ?? null,
-      signals: conversation.prioritySignals.map((signal) => ({
-        kind: signal.kind,
-        weight: signal.weight,
-        detail: signal.detail,
-      })),
-      openFollowUps: openByConversation.get(conversation.id) ?? 0,
-      suggestedFollowUps: suggestedByConversation.get(conversation.id) ?? 0,
-      hasAiSummary: summarizedConversationIds.has(conversation.id),
-    };
-    return bundle;
-  });
-
-  /* View counts (pre-filter). */
-  const draftCount = drafts.filter((draft) => draft.state === "draft").length;
-  const scheduledCount = drafts.filter((draft) => draft.state === "scheduled").length;
-  const counts: Record<InboxViewId, number> = {
-    all: bundles.filter((b) => !b.archivedAt && !activeSnooze(b, now)).length,
-    priority: bundles.filter(
-      (b) => !b.archivedAt && priorityScore(b) >= PRIORITY_THRESHOLD,
-    ).length,
-    unread: bundles.filter((b) => !b.archivedAt && !b.isRead).length,
-    starred: bundles.filter((b) => !b.archivedAt && b.isStarred).length,
-    drafts: draftCount,
-    sent: bundles.filter((b) => b.conversation.folder === "sent" && !b.archivedAt).length,
-    scheduled: scheduledCount,
-    snoozed: bundles.filter((b) => activeSnooze(b, now)).length,
-    archived: bundles.filter((b) => b.archivedAt).length,
-    "follow-ups": followUpRecords.length,
-  };
-
-  /* View filter. */
-  let viewBundles = bundles.filter((bundle) => {
-    switch (params.view) {
-      case "all":
-        return !bundle.archivedAt && !activeSnooze(bundle, now);
-      case "priority":
-        return !bundle.archivedAt && priorityScore(bundle) >= PRIORITY_THRESHOLD;
-      case "unread":
-        return !bundle.archivedAt && !bundle.isRead;
-      case "starred":
-        return !bundle.archivedAt && bundle.isStarred;
-      case "sent":
-        return bundle.conversation.folder === "sent" && !bundle.archivedAt;
-      case "snoozed":
-        return activeSnooze(bundle, now);
-      case "archived":
-        return Boolean(bundle.archivedAt);
-      default:
-        return true;
-    }
-  });
-
-  /* Search + filters (Part 5). */
-  if (params.accountId) {
-    viewBundles = viewBundles.filter((bundle) => bundle.conversation.connectedAccountId === params.accountId);
-  }
-  if (params.hasAttachment) {
-    viewBundles = viewBundles.filter((bundle) => bundle.conversation.hasAttachments);
-  }
-  if (params.unreadOnly) {
-    viewBundles = viewBundles.filter((bundle) => !bundle.isRead);
-  }
-  if (params.starredOnly) {
-    viewBundles = viewBundles.filter((bundle) => bundle.isStarred);
-  }
-  if (params.contactEmail) {
-    const email = params.contactEmail.toLowerCase();
-    viewBundles = viewBundles.filter((bundle) => bundle.conversation.senderEmail.toLowerCase() === email);
-  }
-  if (params.from) {
-    viewBundles = viewBundles.filter((bundle) => bundle.conversation.lastMessageAt >= params.from!);
-  }
-  if (params.to) {
-    viewBundles = viewBundles.filter((bundle) => bundle.conversation.lastMessageAt <= params.to!);
-  }
-  if (q.length >= 2) {
-    const lower = q.toLowerCase();
-    viewBundles = viewBundles.filter((bundle) => {
-      const direct =
-        bundle.conversation.subject.toLowerCase().includes(lower) ||
-        bundle.conversation.snippet.toLowerCase().includes(lower) ||
-        bundle.conversation.senderName.toLowerCase().includes(lower) ||
-        bundle.conversation.senderEmail.toLowerCase().includes(lower);
-      const body = bodyMatchConversationIds.has(bundle.conversation.id);
-      if (body) {
-        bundle.matchContext = bodyMatchContext.get(bundle.conversation.id);
-      } else if (direct) {
-        bundle.matchContext = bundle.conversation.snippet;
-      }
-      return direct || body;
-    });
-  }
-
-  const totalForView = viewBundles.length;
-  const paged = viewBundles.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const matches = searching ? await findMatches(rows, query.terms) : new Map<string, ConversationListItem["match"]>();
+  // Counts follow the selected account, like the list does.
+  const counted = params.accountId ? countRows.filter((row) => row.accountId === params.accountId) : countRows;
+  const sum = (key: Exclude<keyof CountRow, "accountId">) => counted.reduce((value, row) => value + row[key], 0);
+  const inDrafts = (view: "drafts" | "scheduled") =>
+    drafts.filter(
+      (draft) =>
+        DRAFT_STATES[view].includes(draft.state) &&
+        (!params.accountId || draft.connectedAccountId === params.accountId),
+    );
+  const words = query.terms.map((term) => term.toLowerCase());
+  const matchesWords = (text: string) => words.every((word) => text.toLowerCase().includes(word));
 
   return {
-    accounts: await Promise.all(accounts.map((account) => accountToView(account))),
-    counts,
-    list: paged.map((bundle) => toListItem(bundle)),
-    totalForView,
+    accounts: accounts.map((account) => {
+      const row = countRows.find((item) => item.accountId === account.id);
+      return mapAccount(account, { unread: row?.unread ?? 0, total: row?.total ?? 0 });
+    }),
+    counts: {
+      all: sum("all"),
+      priority: sum("priority"),
+      unread: sum("unread"),
+      starred: sum("starred"),
+      sent: sum("sent"),
+      snoozed: sum("snoozed"),
+      archived: sum("archived"),
+      drafts: inDrafts("drafts").length,
+      scheduled: inDrafts("scheduled").length,
+      "follow-ups": followUps.filter((item) => item.status !== "done").length,
+    },
+    list: rows.map((row) => toListItem(row, now, matches.get(row.id) ?? null)),
+    totalForView: total,
     page,
-    hasMore: page * PAGE_SIZE < totalForView,
-    drafts: drafts
-      .filter((draft) => (params.view === "scheduled" ? draft.state === "scheduled" : draft.state === "draft"))
+    hasMore: rows.length < total && page < MAX_PAGES,
+    searchTerms: query.terms,
+    drafts: inDrafts(params.view === "scheduled" ? "scheduled" : "drafts")
+      .filter((draft) => matchesWords(`${draft.subject} ${draft.bodyPlain} ${draft.toAddresses}`))
       .map((draft) => draftToView(draft)),
-    followUps: followUpRecords.map((record) => followUpToView(record)),
+    followUps: followUps
+      .filter((item) => matchesWords(`${item.title} ${item.detail ?? ""} ${item.conversation?.subject ?? ""}`))
+      .map((record) => followUpToView(record)),
   };
 }
 
-function activeSnooze(bundle: { snoozedUntil: Date | null }, now: Date): boolean {
-  return Boolean(bundle.snoozedUntil && bundle.snoozedUntil > now);
-}
-
-function extractContext(body: string, query: string, radius = 60): string {
-  const index = body.toLowerCase().indexOf(query.toLowerCase());
-  if (index === -1) return body.replace(/\s+/g, " ").trim().slice(0, radius * 2);
-  const start = Math.max(0, index - radius);
-  const end = Math.min(body.length, index + query.length + radius);
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < body.length ? "…" : "";
-  return `${prefix}${body.slice(start, end).replace(/\s+/g, " ").trim()}${suffix}`;
+/** One draft for a deep link (`/inbox?draft=…`). */
+export async function getDraft(userId: string, draftId: string): Promise<DraftView | null> {
+  const draft = await prisma.draft.findFirst({ where: { id: draftId, userId, state: { not: "sent" } } });
+  return draft ? draftToView(draft) : null;
 }
 
 export function draftToView(draft: {
@@ -360,6 +443,9 @@ export function draftToView(draft: {
   state: string;
   composeKind: string;
   conversationId: string | null;
+  replyToMessageId: string | null;
+  connectedAccountId: string;
+  errorMessage: string | null;
   updatedAt: Date;
   scheduledAt: Date | null;
 }): DraftView {
@@ -373,6 +459,9 @@ export function draftToView(draft: {
     state: draft.state as DraftView["state"],
     composeKind: draft.composeKind as DraftView["composeKind"],
     conversationId: draft.conversationId,
+    replyToMessageId: draft.replyToMessageId,
+    accountId: draft.connectedAccountId,
+    errorMessage: draft.errorMessage,
     updatedAt: draft.updatedAt.toISOString(),
     scheduledAt: draft.scheduledAt?.toISOString() ?? null,
   };
@@ -395,6 +484,8 @@ export function followUpToView(record: {
   dueAt: Date | null;
   status: string;
   conversationId: string | null;
+  completionNotes: string | null;
+  completedAt: Date | null;
   conversation?: { subject: string } | null;
 }): FollowUpView {
   return {
@@ -406,6 +497,8 @@ export function followUpToView(record: {
     status: record.status as FollowUpView["status"],
     conversationId: record.conversationId,
     conversationSubject: record.conversation?.subject ?? null,
+    completionNotes: record.completionNotes,
+    completedAt: record.completedAt?.toISOString() ?? null,
   };
 }
 
@@ -425,41 +518,39 @@ export async function getConversationDetail(
       },
       prioritySignals: true,
       inboxStates: { where: { userId } },
+      aiSummaries: { where: { engine: "llm" }, select: { kind: true, sourceVersion: true } },
     },
   });
   if (!conversation) return null;
 
-  const [followUpRecords, relatedContacts, relatedConversations] = await Promise.all([
+  const others = [
+    ...new Set(
+      conversation.messages.flatMap((message) => message.participants.map((participant) => participant.emailAddress)),
+    ),
+  ].filter((email) => email && email !== conversation.account.emailAddress.toLowerCase());
+
+  const [followUpRecords, relatedContacts, relatedConversations, linkedMeetings] = await Promise.all([
     prisma.followUp.findMany({
       where: { userId, conversationId, status: { in: ["open", "snoozed"] } },
       orderBy: { dueAt: "asc" },
     }),
     prisma.contact.findMany({
-      where: {
-        userId,
-        emailAddress: {
-          in: [
-            ...new Set(
-              conversation.messages.flatMap((message) =>
-                message.participants
-                  .filter((participant) => participant.role !== "bcc")
-                  .map((participant) => participant.emailAddress),
-              ),
-            ),
-          ],
-        },
-      },
+      where: { userId, emailAddress: { in: others } },
+      orderBy: [{ isStarred: "desc" }, { lastInteractionAt: { sort: "desc", nulls: "last" } }],
       take: 6,
     }),
+    // Same person by exact address, whichever side started the thread.
     prisma.conversation.findMany({
-      where: {
-        userId,
-        id: { not: conversation.id },
-        senderEmail: conversation.senderEmail,
-      },
+      where: { userId, id: { not: conversation.id }, senderEmail: conversation.senderEmail },
       orderBy: { lastMessageAt: "desc" },
-      take: 3,
+      take: 4,
       select: { id: true, subject: true, lastMessageAt: true, snippet: true },
+    }),
+    prisma.calendarEvent.findMany({
+      where: { ownerUserId: userId, conversationId, deletedAt: null, status: { not: "cancelled" } },
+      orderBy: { startUtc: "asc" },
+      take: 5,
+      select: { id: true, title: true, startUtc: true, status: true },
     }),
   ]);
 
@@ -504,7 +595,7 @@ export async function getConversationDetail(
     isStarred: state?.isStarred ?? false,
     isArchived: Boolean(state?.archivedAt),
     snoozedUntil: state?.snoozedUntil?.toISOString() ?? null,
-    priorityScore: conversation.prioritySignals.reduce((total, signal) => total + signal.weight, 0),
+    priorityScore: conversation.priorityScore,
     priorityReasons: conversation.prioritySignals.map((signal) => ({
       kind: signal.kind as PriorityReasonView["kind"],
       detail: signal.detail,
@@ -527,6 +618,16 @@ export async function getConversationDetail(
       snippet: related.snippet,
       lastMessageAt: related.lastMessageAt.toISOString(),
     })),
+    linkedMeetings: linkedMeetings.map((meeting) => ({
+      id: meeting.id,
+      title: meeting.title,
+      startUtc: meeting.startUtc.toISOString(),
+      status: meeting.status,
+    })),
+    readySummaries: conversation.aiSummaries
+      .filter((summary) => summary.sourceVersion === conversation.sourceVersion)
+      .map((summary) => summary.kind as ConversationDetail["readySummaries"][number]),
+    accountStatus: conversation.account.status as AccountView["status"],
     sourceVersion: conversation.sourceVersion,
     lastSyncAt: conversation.account.lastSyncAt?.toISOString() ?? null,
   };
@@ -539,114 +640,102 @@ export async function getConversationDetail(
  * follow-ups, and sync freshness — scoped to the user, of course.
  */
 export async function getInboxSnapshotForHome(userId: string): Promise<InboxSnapshot> {
-  const [conversations, followUps, accounts] = await Promise.all([
-    prisma.conversation.findMany({
-      where: { userId },
-      select: { id: true, inboxStates: { where: { userId }, select: { isRead: true, archivedAt: true } }, prioritySignals: { select: { weight: true } } },
-    }),
-    prisma.followUp.findMany({
+  const [counts, followUps, accounts] = await Promise.all([
+    countByAccount(userId, new Date()),
+    prisma.followUp.groupBy({
+      by: ["origin"],
       where: { userId, status: { in: ["open", "snoozed"] } },
-      select: { origin: true },
+      _count: true,
     }),
     prisma.connectedAccount.findMany({
       where: { userId, status: { not: "disconnected" } },
       select: { lastSyncAt: true },
     }),
   ]);
-
-  let unreadCount = 0;
-  let priorityCount = 0;
-  for (const conversation of conversations) {
-    const state = conversation.inboxStates[0];
-    if (state?.archivedAt) continue;
-    if (!state?.isRead) unreadCount += 1;
-    if (conversation.prioritySignals.reduce((total, signal) => total + signal.weight, 0) >= PRIORITY_THRESHOLD) {
-      priorityCount += 1;
-    }
-  }
-
-  const lastSyncAt = accounts
-    .map((account) => account.lastSyncAt)
-    .filter((value): value is Date => Boolean(value))
-    .sort((a, b) => b.getTime() - a.getTime())[0];
-
+  const total = followUps.reduce((sum, row) => sum + row._count, 0);
+  const suggested = followUps.find((row) => row.origin === "ai-suggested")?._count ?? 0;
+  const lastSync = Math.max(0, ...accounts.map((account) => account.lastSyncAt?.getTime() ?? 0));
   return {
-    unreadCount,
-    priorityCount,
-    openFollowUps: followUps.filter((item) => item.origin !== "ai-suggested").length,
-    suggestedFollowUps: followUps.filter((item) => item.origin === "ai-suggested").length,
-    lastSyncAt: lastSyncAt?.toISOString() ?? null,
+    unreadCount: counts.reduce((sum, row) => sum + row.unread, 0),
+    priorityCount: counts.reduce((sum, row) => sum + row.priority, 0),
+    openFollowUps: total - suggested,
+    suggestedFollowUps: suggested,
+    lastSyncAt: lastSync ? new Date(lastSync).toISOString() : null,
     accountsConnected: accounts.length,
   };
 }
 
-/* ─── Briefing inputs (Part 4.5) ──────────────────────────────────────────── */
+/* ─── Briefing inputs ─────────────────────────────────────────────────────── */
 
-export interface BriefingInput {
-  unread: { subject: string; senderName: string; isPriority: boolean; reasons: string[] }[];
-  needingResponse: { subject: string; senderName: string; reason: string }[];
-  dueFollowUps: { title: string; dueAt: string | null; origin: string }[];
-  accounts: { emailAddress: string; lastSyncAt: string | null; isStale: boolean }[];
-  generatedAt: string;
-  totalUnread: number;
+export interface BriefingItem {
+  conversationId: string;
+  subject: string;
+  senderName: string;
+  reason: string | null;
 }
 
+export interface BriefingInput {
+  unread: number;
+  priority: BriefingItem[];
+  needingResponse: BriefingItem[];
+  dueFollowUps: { id: string; title: string; dueAt: string; isOverdue: boolean; conversationId: string | null }[];
+  accounts: { emailAddress: string; lastSyncAt: string | null; isStale: boolean }[];
+}
+
+const RESPONSE_SIGNALS = ["direct-question", "unanswered-request", "awaiting-reply"];
+
+/** What needs attention now. Muted, archived and snoozed threads stay out. */
 export async function getBriefingInput(userId: string): Promise<BriefingInput> {
   const now = new Date();
-  const conversations = await prisma.conversation.findMany({
-    where: { userId },
-    include: { inboxStates: { where: { userId } }, prioritySignals: true },
-    orderBy: { lastMessageAt: "desc" },
-    take: 60,
+  const [counts, important, accounts, followUps] = await Promise.all([
+    countByAccount(userId, now),
+    prisma.conversation.findMany({
+      where: { userId, ...viewWhere(userId, "priority", now) },
+      select: listSelect(userId),
+      orderBy: [{ priorityScore: "desc" }, { lastMessageAt: "desc" }],
+      take: 12,
+    }),
+    prisma.connectedAccount.findMany({
+      where: { userId, status: { not: "disconnected" } },
+      select: { emailAddress: true, lastSyncAt: true, status: true },
+    }),
+    // Suggestions are not commitments, so only confirmed and own items count.
+    prisma.followUp.findMany({
+      where: {
+        userId,
+        origin: { not: "ai-suggested" },
+        status: { in: ["open", "snoozed"] },
+        dueAt: { lte: new Date(now.getTime() + 36 * 3_600_000) },
+      },
+      orderBy: { dueAt: "asc" },
+      take: 6,
+    }),
+  ]);
+  const item = (row: ListRow, kinds?: string[]): BriefingItem => ({
+    conversationId: row.id,
+    subject: row.subject,
+    senderName: row.senderName,
+    reason: (kinds ? row.prioritySignals.find((signal) => kinds.includes(signal.kind)) : row.prioritySignals[0])?.detail ?? null,
   });
-  const accounts = await prisma.connectedAccount.findMany({ where: { userId } });
-  const followUpRecords = await prisma.followUp.findMany({
-    where: { userId, status: { in: ["open", "snoozed"] }, dueAt: { not: null } },
-    orderBy: { dueAt: "asc" },
-    take: 8,
-  });
-
-  const unread = conversations
-    .filter((conversation) => !(conversation.inboxStates[0]?.isRead ?? false))
-    .slice(0, 8)
-    .map((conversation) => ({
-      subject: conversation.subject,
-      senderName: conversation.senderName,
-      isPriority: conversation.prioritySignals.reduce((total, signal) => total + signal.weight, 0) >= PRIORITY_THRESHOLD,
-      reasons: conversation.prioritySignals.map((signal) => signal.detail),
-    }));
-
-  const needingResponse = conversations
-    .filter((conversation) =>
-      conversation.prioritySignals.some(
-        (signal) =>
-          signal.kind === "direct-question" ||
-          signal.kind === "unanswered-request" ||
-          signal.kind === "awaiting-reply",
-      ),
-    )
-    .slice(0, 6)
-    .map((conversation) => {
-      const signal = conversation.prioritySignals.find(
-        (item) => item.kind === "direct-question" || item.kind === "unanswered-request" || item.kind === "awaiting-reply",
-      )!;
-      return { subject: conversation.subject, senderName: conversation.senderName, reason: signal.detail };
-    });
-
+  const waiting = important.filter((row) => row.prioritySignals.some((signal) => RESPONSE_SIGNALS.includes(signal.kind)));
   return {
-    unread,
-    needingResponse,
-    dueFollowUps: followUpRecords.map((record) => ({
+    unread: counts.reduce((sum, row) => sum + row.unread, 0),
+    needingResponse: waiting.slice(0, 5).map((row) => item(row, RESPONSE_SIGNALS)),
+    priority: important.filter((row) => !waiting.includes(row)).slice(0, 4).map((row) => item(row)),
+    dueFollowUps: followUps.map((record) => ({
+      id: record.id,
       title: record.title,
-      dueAt: record.dueAt?.toISOString() ?? null,
-      origin: record.origin,
+      dueAt: record.dueAt!.toISOString(),
+      isOverdue: record.dueAt! < now,
+      conversationId: record.conversationId,
     })),
     accounts: accounts.map((account) => ({
       emailAddress: account.emailAddress,
       lastSyncAt: account.lastSyncAt?.toISOString() ?? null,
-      isStale: !account.lastSyncAt || now.getTime() - account.lastSyncAt.getTime() > 30 * 60_000,
+      isStale:
+        ["error", "needs-reconnect"].includes(account.status) ||
+        !account.lastSyncAt ||
+        now.getTime() - account.lastSyncAt.getTime() > 30 * 60_000,
     })),
-    generatedAt: now.toISOString(),
-    totalUnread: unread.length,
   };
 }

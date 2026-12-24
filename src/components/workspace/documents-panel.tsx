@@ -11,15 +11,19 @@
 import * as React from "react";
 import {
   ExternalLink,
+  Download,
   Eye,
   FileText,
   FileType2,
   Image as ImageIcon,
   Link2,
+  Lock,
   MessageSquarePlus,
   Paperclip,
   Pin,
+  Presentation,
   Trash2,
+  Unlock,
   Upload,
 } from "lucide-react";
 import {
@@ -34,9 +38,11 @@ import type { DocumentDTO } from "@/lib/workspace/protocol";
 
 const PREVIEWABLE = ["application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp", "text/plain", "text/markdown", "text/csv"];
 
-function fileIcon(mime: string) {
-  if (mime.startsWith("image/")) return ImageIcon;
-  return FileText;
+const canPreview = (doc: DocumentDTO) => doc.kind === "upload" && PREVIEWABLE.some((type) => doc.mimeType.startsWith(type));
+
+function FileIcon({ mime }: { mime: string }) {
+  const Icon = mime.startsWith("image/") ? ImageIcon : FileText;
+  return <Icon className="mt-0.5 size-4 shrink-0 text-brand-600" aria-hidden="true" />;
 }
 
 function formatSize(bytes: number | null): string {
@@ -47,7 +53,7 @@ function formatSize(bytes: number | null): string {
 }
 
 export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) => void }) {
-  const { state } = useWorkspace();
+  const { state, refresh } = useWorkspace();
   const { documents, permissions } = state;
   const [uploading, setUploading] = React.useState(false);
   const [linkOpen, setLinkOpen] = React.useState(false);
@@ -69,9 +75,11 @@ export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) 
       const data = (await response.json().catch(() => null)) as { ok: boolean; message?: string } | null;
       if (!data?.ok) {
         setError(data?.message ?? "The upload failed.");
+      } else {
+        await refresh();
       }
     } catch {
-      setError("The upload failed — check your connection.");
+      setError("The upload failed. Check your connection.");
     } finally {
       setUploading(false);
     }
@@ -110,10 +118,10 @@ export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) 
       />
 
       {uploading ? (
-        <p className="border-b bg-slate-50 px-3 py-1.5 text-[11px] text-muted-foreground">Uploading…</p>
+        <p className="border-b bg-surface px-3 py-1.5 text-[11px] text-muted-foreground">Uploading…</p>
       ) : null}
       {error ? (
-        <p role="alert" className="border-b bg-rose-50 px-3 py-1.5 text-[11px] text-rose-700">
+        <p role="alert" className="border-b bg-danger-50 px-3 py-1.5 text-[11px] text-danger-700">
           {error}
         </p>
       ) : null}
@@ -122,7 +130,7 @@ export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) 
       <div className="min-h-0 flex-1 overflow-y-auto">
         {documents.length === 0 ? (
           <EmptyHint icon={<Paperclip className="size-7" aria-hidden="true" />}>
-            No documents yet. Upload files or attach links — the agenda, decisions and actions can reference them.
+            No documents yet. Upload a file or add a link; only people in this meeting can open them.
           </EmptyHint>
         ) : (
           <ul className="divide-y">
@@ -131,7 +139,7 @@ export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) 
                 key={doc.id}
                 doc={doc}
                 canManage={permissions.canManageDocumentAccess}
-                canRemove={doc.uploaderName === permissions.actorName || permissions.canManageDocumentAccess}
+                canRemove={doc.uploadedById === permissions.actorId || permissions.canManageDocumentAccess}
                 onPreview={() => setPreview(doc)}
                 onStage={onStage}
               />
@@ -159,11 +167,10 @@ function DocumentRow({
   onStage?: (document: DocumentDTO) => void;
 }) {
   const { mutate } = useWorkspace();
-  const Icon = fileIcon(doc.mimeType);
 
   return (
     <li className="flex items-start gap-2 px-3 py-2.5">
-      <Icon className="mt-0.5 size-4 shrink-0 text-brand-600" aria-hidden="true" />
+      <FileIcon mime={doc.mimeType} />
       <div className="min-w-0 flex-1">
         {doc.kind === "link" && doc.url ? (
           <a
@@ -182,20 +189,20 @@ function DocumentRow({
         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
           <span>{doc.uploaderName || "Unknown"}</span>
           {doc.fileSizeBytes ? <span>· {formatSize(doc.fileSizeBytes)}</span> : null}
-          {doc.annotationCount > 0 ? <span>· {doc.annotationCount} annotations</span> : null}
+          {doc.annotationCount > 0 ? <span>· {doc.annotationCount} comment{doc.annotationCount > 1 ? "s" : ""}</span> : null}
           {doc.accessLevel === "hosts" ? <Chip tone="violet">hosts only</Chip> : null}
           {doc.pinned ? <Pin className="size-3 text-brand-600" aria-hidden="true" /> : null}
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-0.5">
-        {doc.kind === "upload" && PREVIEWABLE.includes(doc.mimeType) ? (
+        {canPreview(doc) ? (
           <IconButton label="Preview" onClick={onPreview}>
             <Eye className="size-3.5" aria-hidden="true" />
           </IconButton>
         ) : null}
-        {onStage && doc.kind === "upload" ? (
-          <IconButton label="Present on stage" tone="brand" onClick={() => onStage(doc)}>
-            <ExternalLink className="size-3.5" aria-hidden="true" />
+        {onStage && canPreview(doc) && doc.accessLevel === "participants" ? (
+          <IconButton label="Present to everyone" tone="brand" onClick={() => onStage(doc)}>
+            <Presentation className="size-3.5" aria-hidden="true" />
           </IconButton>
         ) : null}
         <a
@@ -203,14 +210,15 @@ function DocumentRow({
           download={doc.kind === "upload" ? doc.name : undefined}
           target={doc.kind === "link" ? "_blank" : undefined}
           rel={doc.kind === "link" ? "noopener noreferrer" : undefined}
-          className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-          title="Download"
+          className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground hover:bg-surface-strong hover:text-foreground"
+          title={doc.kind === "link" ? "Open link" : "Download"}
+          aria-label={`${doc.kind === "link" ? "Open" : "Download"} ${doc.name}`}
         >
-          <Paperclip className="size-3.5" aria-hidden="true" />
+          {doc.kind === "link" ? <ExternalLink className="size-3.5" aria-hidden="true" /> : <Download className="size-3.5" aria-hidden="true" />}
         </a>
         {canManage ? (
           <IconButton
-            label={doc.accessLevel === "hosts" ? "Make available to all participants" : "Restrict to hosts"}
+            label={doc.accessLevel === "hosts" ? "Show to everyone in the meeting" : "Show to hosts only"}
             onClick={() =>
               void mutate({
                 type: "document.update",
@@ -219,7 +227,7 @@ function DocumentRow({
               })
             }
           >
-            <Chip tone={doc.accessLevel === "hosts" ? "violet" : "neutral"}>{doc.accessLevel === "hosts" ? "hosts" : "all"}</Chip>
+            {doc.accessLevel === "hosts" ? <Lock className="size-3.5" aria-hidden="true" /> : <Unlock className="size-3.5" aria-hidden="true" />}
           </IconButton>
         ) : null}
         {canRemove ? (
@@ -243,18 +251,18 @@ function AddLinkForm({ onDone }: { onDone: () => void }) {
     if (!trimmedUrl) return;
     let normalized = trimmedUrl;
     if (!/^https?:\/\//i.test(normalized)) normalized = `https://${normalized}`;
-    await mutate({
+    const outcome = await mutate({
       type: "document.add",
       kind: "link",
       name: name.trim() || trimmedUrl.replace(/^https?:\/\//, "").slice(0, 80),
       url: normalized,
       agendaItemId: agendaItemId || null,
     });
-    onDone();
+    if (outcome.ok) onDone();
   }
 
   return (
-    <div className="space-y-2 border-b bg-slate-50/60 px-3 py-3">
+    <div className="space-y-2 border-b bg-surface/60 px-3 py-3">
       <MiniInput autoFocus value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://link-to-the-material…" />
       <div className="grid grid-cols-2 gap-2">
         <MiniInput value={name} onChange={(event) => setName(event.target.value)} placeholder="Label (optional)" />
@@ -273,14 +281,14 @@ function AddLinkForm({ onDone }: { onDone: () => void }) {
         </select>
       </div>
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onDone} className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted">
+        <button type="button" onClick={onDone} className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-surface-strong">
           Cancel
         </button>
         <button
           type="button"
           onClick={() => void add()}
           disabled={!url.trim()}
-          className="rounded-md bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-500 disabled:opacity-50"
+          className="rounded-md bg-ink px-3 py-1.5 text-xs font-semibold text-ink-foreground hover:bg-ink-hover disabled:opacity-50"
         >
           Attach link
         </button>
@@ -290,49 +298,53 @@ function AddLinkForm({ onDone }: { onDone: () => void }) {
 }
 
 function DocumentPreview({ doc, onClose }: { doc: DocumentDTO; onClose: () => void }) {
-  const { mutate } = useWorkspace();
+  const { state, mutate } = useWorkspace();
+  const canComment = state.permissions.canAddDocuments;
   const [page, setPage] = React.useState(1);
   const [annotation, setAnnotation] = React.useState("");
   const [annotations, setAnnotations] = React.useState<
     { id: string; page: number; kind: string; authorName: string; text: string }[]
   >([]);
-  const meetingId = useWorkspace().state.meeting.id;
-
-  const loadAnnotations = React.useCallback(async () => {
-    try {
-      const response = await fetch(`/api/meetings/${meetingId}/workspace/documents/${doc.id}/annotations`, { cache: "no-store" });
-      if (!response.ok) return;
-      const data = (await response.json()) as { ok: boolean; annotations: typeof annotations };
-      if (data.ok) setAnnotations(data.annotations);
-    } catch {
-      // ignore
-    }
-  }, [meetingId, doc.id]);
+  const meetingId = state.meeting.id;
+  // Someone else's comment changes the count; then the list is read again.
+  const count = state.documents.find((item) => item.id === doc.id)?.annotationCount;
 
   React.useEffect(() => {
-    void loadAnnotations();
-  }, [loadAnnotations]);
+    let active = true;
+    void fetch(`/api/meetings/${meetingId}/workspace/documents/${doc.id}/annotations`, { cache: "no-store" })
+      .then((response) => response.json())
+      .then((data: { ok: boolean; annotations: typeof annotations }) => active && data.ok && setAnnotations(data.annotations))
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [count, doc.id, meetingId]);
+
+  React.useEffect(() => {
+    const close = (event: KeyboardEvent) => event.key === "Escape" && onClose();
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [onClose]);
 
   async function annotate() {
     const trimmed = annotation.trim();
     if (!trimmed) return;
-    setAnnotation("");
-    await mutate({
+    const outcome = await mutate({
       type: "document.annotate",
       docId: doc.id,
       page,
       kind: "comment",
       dataJson: JSON.stringify({ text: trimmed }),
     });
-    void loadAnnotations();
+    if (outcome.ok) setAnnotation("");
   }
 
   const isImage = doc.mimeType.startsWith("image/");
   const isText = doc.mimeType.startsWith("text/");
-  const isPdf = doc.mimeType === "application/pdf";
+  const isPdf = doc.mimeType.startsWith("application/pdf");
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4" role="dialog" aria-label={`Preview ${doc.name}`}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 sm:p-4" role="dialog" aria-modal="true" aria-label={`Preview ${doc.name}`}>
       <div className="flex max-h-full w-full max-w-4xl flex-col overflow-hidden rounded-xl bg-background shadow-2xl">
         <div className="flex h-11 shrink-0 items-center gap-2 border-b px-3">
           <FileText className="size-4 text-brand-600" aria-hidden="true" />
@@ -340,16 +352,16 @@ function DocumentPreview({ doc, onClose }: { doc: DocumentDTO; onClose: () => vo
           <a
             href={`${doc.url}${doc.url.includes("?") ? "&" : "?"}download=1`}
             download={doc.name}
-            className="rounded-md border px-2 py-1 text-xs font-medium hover:bg-muted"
+            className="rounded-md border px-2 py-1 text-xs font-medium hover:bg-surface-strong"
           >
             Download
           </a>
-          <button type="button" onClick={onClose} className="rounded-md border px-2 py-1 text-xs font-medium hover:bg-muted">
+          <button type="button" onClick={onClose} className="rounded-md border px-2 py-1 text-xs font-medium hover:bg-surface-strong">
             Close
           </button>
         </div>
-        <div className="flex min-h-0 flex-1">
-          <div className="min-w-0 flex-1 overflow-auto bg-slate-100 p-3">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto md:flex-row md:overflow-hidden">
+          <div className="min-w-0 flex-1 overflow-auto bg-surface-strong p-3">
             {isImage ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={doc.url} alt={doc.name} className="mx-auto max-h-full rounded-lg shadow" />
@@ -367,9 +379,9 @@ function DocumentPreview({ doc, onClose }: { doc: DocumentDTO; onClose: () => vo
               </div>
             )}
           </div>
-          <aside className="flex w-64 shrink-0 flex-col border-l">
+          <aside aria-label="Comments" className="flex shrink-0 flex-col border-t md:w-64 md:border-l md:border-t-0">
             <div className="border-b px-3 py-2">
-              <label className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground" htmlFor="annotation-page">
+              <label className="text-[11px] font-semibold text-muted-foreground" htmlFor="annotation-page">
                 Page
               </label>
               <input
@@ -381,7 +393,7 @@ function DocumentPreview({ doc, onClose }: { doc: DocumentDTO; onClose: () => vo
                 className="mt-1 w-full rounded-md border px-2 py-1 text-sm outline-none"
               />
             </div>
-            <div className="flex items-center gap-1.5 border-b px-3 py-2">
+            <div className={canComment ? "flex items-center gap-1.5 border-b px-3 py-2" : "hidden"}>
               <MiniInput
                 value={annotation}
                 onChange={(event) => setAnnotation(event.target.value)}
@@ -390,19 +402,19 @@ function DocumentPreview({ doc, onClose }: { doc: DocumentDTO; onClose: () => vo
                 }}
                 placeholder={`Comment on page ${page}…`}
               />
-              <IconButton label="Add annotation" tone="brand" onClick={() => void annotate()}>
+              <IconButton label="Add comment" tone="brand" onClick={() => void annotate()}>
                 <MessageSquarePlus className="size-4" aria-hidden="true" />
               </IconButton>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto p-2">
               {annotations.length === 0 ? (
                 <p className="px-1 py-2 text-[11px] text-muted-foreground">
-                  Annotations are stored beside the document — the original file is never modified.
+                  No comments yet. They are kept next to the file, which stays as it is.
                 </p>
               ) : (
                 <ul className="space-y-1.5">
                   {annotations.map((entry) => (
-                    <li key={entry.id} className="rounded-md bg-muted/60 px-2 py-1.5 text-xs">
+                    <li key={entry.id} className="rounded-md bg-surface px-2 py-1.5 text-xs">
                       <p className="leading-snug">{entry.text}</p>
                       <p className="mt-0.5 text-[10px] text-muted-foreground">
                         {entry.authorName} · page {entry.page}

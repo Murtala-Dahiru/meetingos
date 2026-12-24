@@ -1,21 +1,26 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
-import { updateOrganization } from "@/lib/server/people/organizations";
+import { readBody, refuse, reply, signedIn } from "@/lib/server/people/http";
 import { organizationUpdateSchema } from "@/lib/server/people/model";
+import { deleteOrganization, getOrganizationActivity, updateOrganization } from "@/lib/server/people/organizations";
 
-/** Update one contact organization (ownership-scoped). */
-export async function PATCH(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-write:${user.id}`, 40, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-  const { id } = await params;
-  const parsed = organizationUpdateSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid update." }, { status: 400 });
-  }
-  const result = await updateOrganization(user.id, id, parsed.data);
-  if (!result.ok) return NextResponse.json(result, { status: result.code === "not-found" ? 404 : 400 });
-  return NextResponse.json({ ok: true });
+type Params = { params: Promise<{ id: string }> };
+
+/** Meetings, conversations and commitments with people who work there. */
+export async function GET(_request: Request, { params }: Params) {
+  const { user, denied } = await signedIn("people-sections", 180);
+  if (denied) return denied;
+  const data = await getOrganizationActivity(user, (await params).id);
+  return data ? NextResponse.json({ ok: true, data }) : refuse(404, "Organization not found.", "not-found");
+}
+
+export async function PATCH(request: Request, { params }: Params) {
+  const { user, denied } = await signedIn("people-write", 40);
+  if (denied) return denied;
+  const body = await readBody(request, organizationUpdateSchema);
+  return body.denied ?? reply(await updateOrganization(user.id, (await params).id, body.data));
+}
+
+export async function DELETE(_request: Request, { params }: Params) {
+  const { user, denied } = await signedIn("people-write", 40);
+  return denied ?? reply(await deleteOrganization(user.id, (await params).id));
 }

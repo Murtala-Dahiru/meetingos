@@ -13,6 +13,16 @@ import { cn } from "@/lib/utils";
  * app shell, available from every module. The context (module, meeting) is
  * derived from the pathname and authorized again server-side per request.
  */
+/** Window event that opens the Copilot sheet (dispatched by the topbar). */
+export const COPILOT_OPEN_EVENT = "meetingos:open-copilot";
+
+/** The Copilot sheet is offered on the five work modules (Intelligence has its own full page). */
+export function copilotAvailable(pathname: string) {
+  return ["/home", "/inbox", "/calendar", "/meetings", "/people"].some(
+    (prefix) => pathname === prefix || pathname.startsWith(prefix + "/"),
+  );
+}
+
 export function CopilotPanel() {
   const [open, setOpen] = React.useState(false);
   const pathname = usePathname();
@@ -31,33 +41,41 @@ export function CopilotPanel() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  // Escape closes the sheet (keyboard parity with other dialogs).
+  React.useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+
+  // The topbar "Ask" button opens the panel through a window event.
+  React.useEffect(() => {
+    const onOpen = () => setOpen(true);
+    window.addEventListener(COPILOT_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(COPILOT_OPEN_EVENT, onOpen);
+  }, []);
+
   // Don't mount the launcher on the Intelligence module itself (it has the
   // full-page chat) or on marketing/auth surfaces. Derived from the pathname
   // only — no server/client branches (hydration must match).
-  const hidden = pathname.startsWith("/memory") || !pathname.startsWith("/home") && !pathname.startsWith("/inbox") && !pathname.startsWith("/calendar") && !pathname.startsWith("/meetings") && !pathname.startsWith("/people");
+  const hidden = !copilotAvailable(pathname);
 
   if (hidden) return null;
 
   return (
     <>
-      {!open && (
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-label="Open the MeetingOS Copilot"
-          title="Copilot (⌘.)"
-          className="fixed bottom-5 right-5 z-40 flex size-12 items-center justify-center rounded-full border border-brand-200 bg-brand-600 text-white shadow-lg shadow-brand-600/25 transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 focus-visible:ring-offset-2"
-        >
-          <Sparkles className="size-5" aria-hidden="true" />
-        </button>
-      )}
 
       <div
         className={cn(
-          "fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l bg-background shadow-2xl transition-transform duration-200 ease-emphasized",
-          open ? "translate-x-0" : "pointer-events-none translate-x-full",
+          "fixed inset-y-0 right-0 z-50 flex w-full max-w-md flex-col border-l bg-elevated transition-[transform,visibility] duration-200 ease-emphasized",
+          // Off screen it must be gone, not just moved: its shadow and its controls too.
+          open ? "translate-x-0 shadow-xl" : "pointer-events-none invisible translate-x-full",
         )}
         role="dialog"
+        aria-modal={open || undefined}
         aria-label="MeetingOS Copilot"
         aria-hidden={!open}
       >
@@ -82,7 +100,7 @@ export function CopilotPanel() {
         <button
           type="button"
           aria-label="Close Copilot"
-          className="fixed inset-0 z-40 bg-foreground/20 backdrop-blur-[1px]"
+          className="fixed inset-0 z-40 bg-inverse/40 backdrop-blur-[2px]"
           onClick={() => setOpen(false)}
         />
       )}

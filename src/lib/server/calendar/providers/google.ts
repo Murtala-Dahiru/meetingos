@@ -1,242 +1,305 @@
-/**
- * Google Calendar adapter — complete OAuth 2.0 + Calendar v3 REST
- * implementation (calendar list, events with incremental syncToken, create,
- * update, delete, token refresh, Retry-After handling). BLOCKED on
- * credentials: requires GOOGLE_CALENDAR_CLIENT_ID and
- * GOOGLE_CALENDAR_CLIENT_SECRET (redirect origin must be registered).
- * Until they exist, `configured()` reports false and the connect flow
- * surfaces this exact blocker — nothing pretends to be connected.
- */
+import { createHash } from "node:crypto";
+import { dayKeyInZone, dayKeyMinuteToUtc, allDayRange, isTimeZone } from "@/lib/calendar/tz";
+import { ProviderError } from "@/lib/server/inbox/providers/errors";
+import { providerFetch, providerJson } from "@/lib/server/inbox/providers/http";
+import { parseRrule, toRrule } from "@/lib/server/calendar/ics";
+import type { AdapterContext, CalendarAdapter, ExternalEvent, ExternalEventDraft, WrittenEvent } from "./types";
 
-import type { AdapterContext, CalendarAdapter, ExternalEvent } from "./types";
-import { ProviderNotConfiguredError } from "./types";
-
-const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
-const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const API = "https://www.googleapis.com/calendar/v3";
+const eventsUrl = (calendarId: string, path = "") => `${API}/calendars/${encodeURIComponent(calendarId)}/events${path}`;
+const eventUrl = (calendarId: string, id: string) => eventsUrl(calendarId, `/${encodeURIComponent(id)}`);
 
-export const GOOGLE_CALENDAR_SCOPES = [
-  "https://www.googleapis.com/auth/calendar.events",
-  "https://www.googleapis.com/auth/calendar.readonly",
-  "https://www.googleapis.com/auth/userinfo.email",
-];
-
-function credentials() {
-  const clientId = process.env.GOOGLE_CALENDAR_CLIENT_ID;
-  const clientSecret = process.env.GOOGLE_CALENDAR_CLIENT_SECRET;
-  return clientId && clientSecret ? { clientId, clientSecret } : null;
+interface GoogleTime {
+  dateTime?: string;
+  date?: string;
+  timeZone?: string;
+}
+interface GoogleEvent {
+  id: string;
+  etag?: string;
+  status?: string;
+  summary?: string;
+  description?: string;
+  location?: string;
+  hangoutLink?: string;
+  start?: GoogleTime;
+  end?: GoogleTime;
+  transparency?: string;
+  visibility?: string;
+  recurrence?: string[];
+  recurringEventId?: string;
+  originalStartTime?: GoogleTime;
+  organizer?: { email?: string; displayName?: string };
+  attendees?: { email?: string; displayName?: string; responseStatus?: string; optional?: boolean; organizer?: boolean; resource?: boolean }[];
+}
+interface EventPage {
+  items?: GoogleEvent[];
+  nextPageToken?: string;
+  nextSyncToken?: string;
+  timeZone?: string;
 }
 
-export function googleRedirectOrigin(requestUrl: string): string {
-  return new URL(requestUrl).origin;
+const RSVP = { accepted: "accepted", declined: "declined", tentative: "tentative", needsAction: "pending" } as const;
+
+function instant(time: GoogleTime, zone: string): Date {
+  return time.dateTime ? new Date(time.dateTime) : dayKeyMinuteToUtc(time.date!, 0, zone);
 }
 
-async function fetchJson<T>(url: string, init: RequestInit, attempts = 3): Promise<T> {
-  let lastError = new Error("Google API request failed");
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      const response = await fetch(url, init);
-      if (response.status === 429 || response.status >= 500) {
-        const retryAfter = Number(response.headers.get("retry-after") ?? "1");
-        await new Promise((resolve) => setTimeout(resolve, Math.min(retryAfter, 8) * 1000));
-        continue;
-      }
-      const text = await response.text();
-      const body = text ? JSON.parse(text) : {};
-      if (!response.ok) {
-        throw new Error((body as { error?: { message?: string } }).error?.message ?? `Google API ${response.status}`);
-      }
-      return body as T;
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (error instanceof ProviderNotConfiguredError) throw error;
-      // Non-network errors (API error messages) fail immediately.
-      if (String(lastError.message).startsWith("Google API")) throw lastError;
-    }
+/** Google descriptions may contain simple HTML; the app stores plain text. */
+function plain(value: string): string {
+  if (!/<[a-z/]/i.test(value)) return value;
+  return value
+    .replace(/<br\s*\/?>|<\/(p|div|li)>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&")
+    .trim();
+}
+
+export function fromGoogle(item: GoogleEvent, calendarZone: string): ExternalEvent | null {
+  if (!item.start || !item.end || item.status === "cancelled") return null;
+  const isAllDay = Boolean(item.start.date);
+  const named = item.start.timeZone;
+  const zone = !isAllDay && named && isTimeZone(named) ? named : calendarZone;
+  const participants: ExternalEvent["participants"] = [];
+  for (const attendee of item.attendees ?? []) {
+    if (!attendee.email || attendee.resource) continue;
+    participants.push({
+      emailAddress: attendee.email.toLowerCase(),
+      name: attendee.displayName || attendee.email,
+      role: attendee.organizer ? "organizer" : attendee.optional ? "optional" : "required",
+      rsvp: RSVP[attendee.responseStatus as keyof typeof RSVP] ?? "unknown",
+    });
   }
-  throw lastError;
-}
-
-/** Refreshes the access token when possible; returns a bearer token. */
-async function accessToken(ctx: AdapterContext): Promise<string> {
-  if (!ctx.refreshToken) throw new Error("Reconnect Google Calendar — no refresh token.");
-  const creds = credentials();
-  if (!creds) throw new ProviderNotConfiguredError("Google Calendar credentials are not configured.");
-  const token = await fetchJson<{ access_token: string }>(TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: creds.clientId,
-      client_secret: creds.clientSecret,
-      refresh_token: ctx.refreshToken,
-      grant_type: "refresh_token",
-    }),
-  });
-  return token.access_token;
-}
-
-function parseInstant(value: { dateTime?: string; date?: string; timeZone?: string }): {
-  utc: Date;
-  allDay: boolean;
-  timeZone: string;
-} {
-  if (value.dateTime) {
-    return { utc: new Date(value.dateTime), allDay: false, timeZone: value.timeZone ?? "UTC" };
+  const organizer = item.organizer?.email?.toLowerCase();
+  if (participants.length > 0 && organizer && !participants.some((person) => person.role === "organizer")) {
+    participants.push({ emailAddress: organizer, name: item.organizer?.displayName || organizer, role: "organizer", rsvp: "accepted" });
   }
-  return { utc: new Date(`${value.date}T00:00:00Z`), allDay: true, timeZone: "UTC" };
+  const rules = item.recurrence ?? [];
+  return {
+    providerEventId: item.id,
+    etag: item.etag ?? null,
+    title: item.summary?.trim() || "(No title)",
+    description: plain(item.description ?? ""),
+    location: item.location ?? "",
+    videoUrl: item.hangoutLink ?? null,
+    startUtc: instant(item.start, zone),
+    endUtc: instant(item.end, zone),
+    isAllDay,
+    timeZone: zone,
+    status: item.status === "tentative" ? "tentative" : "confirmed",
+    showAsBusy: item.transparency !== "transparent",
+    isPrivate: item.visibility === "private" || item.visibility === "confidential",
+    participants,
+    seriesId: item.recurringEventId ?? null,
+    originalStartUtc: item.originalStartTime ? instant(item.originalStartTime, zone) : null,
+    recurrence: rules.length === 0 ? null : rules.length === 1 ? (parseRrule(rules[0]!, zone) ?? undefined) : undefined,
+  };
+}
+
+function toGoogle(draft: ExternalEventDraft) {
+  const days = draft.isAllDay ? allDayRange(draft.startUtc, draft.endUtc, draft.timeZone) : null;
+  return {
+    summary: draft.title,
+    description: draft.description,
+    location: draft.location,
+    start: days ? { date: days.startKey, dateTime: null } : { dateTime: draft.startUtc.toISOString(), timeZone: draft.timeZone, date: null },
+    end: days ? { date: days.endKey, dateTime: null } : { dateTime: draft.endUtc.toISOString(), timeZone: draft.timeZone, date: null },
+    status: draft.status,
+    transparency: draft.showAsBusy ? "opaque" : "transparent",
+    visibility: draft.isPrivate ? "private" : "default",
+    attendees: draft.participants.map((person) => ({
+      email: person.emailAddress,
+      displayName: person.name,
+      optional: person.optional,
+      // Google replaces the whole list: without this, every answer is lost.
+      responseStatus: person.rsvp === "pending" || person.rsvp === "unknown" ? "needsAction" : person.rsvp,
+    })),
+    ...(draft.recurrence === undefined
+      ? {}
+      : { recurrence: draft.recurrence ? [`RRULE:${toRrule(draft.recurrence, draft)}`] : [] }),
+  };
+}
+
+const written = (event: GoogleEvent): WrittenEvent => ({
+  providerEventId: event.id,
+  etag: event.etag ?? null,
+  videoUrl: event.hangoutLink ?? null,
+});
+
+const query = (values: Record<string, string | undefined>) =>
+  new URLSearchParams(Object.entries(values).filter((entry): entry is [string, string] => entry[1] !== undefined)).toString();
+
+async function pages(ctx: AdapterContext, url: string, params: Record<string, string>) {
+  const items: GoogleEvent[] = [];
+  let [pageToken, syncToken, zone]: (string | undefined)[] = [];
+  do {
+    const page: EventPage = await providerJson<EventPage>(ctx, `${url}?${query({ ...params, pageToken })}`);
+    items.push(...(page.items ?? []));
+    zone = page.timeZone ?? zone;
+    pageToken = page.nextPageToken;
+    syncToken = page.nextSyncToken;
+  } while (pageToken);
+  return { items, syncToken: syncToken ?? null, zone: zone && isTimeZone(zone) ? zone : "UTC" };
 }
 
 export const googleCalendarAdapter: CalendarAdapter = {
   id: "google",
-
-  configured() {
-    return credentials() !== null;
-  },
-  configurationHelp() {
-    return "Requires GOOGLE_CALENDAR_CLIENT_ID and GOOGLE_CALENDAR_CLIENT_SECRET (Calendar v3 API, redirect URI /api/calendar/oauth/google/callback).";
-  },
-  oauthStartUrl(state) {
-    const creds = credentials();
-    if (!creds) return null;
-    const params = new URLSearchParams({
-      client_id: creds.clientId,
-      redirect_uri: `${process.env.APP_URL ?? ""}/api/calendar/oauth/google/callback`,
-      response_type: "code",
-      scope: GOOGLE_CALENDAR_SCOPES.join(" "),
-      access_type: "offline",
-      prompt: "consent",
-      state,
-    });
-    return `${AUTH_URL}?${params.toString()}`;
-  },
+  invites: "on-request",
 
   async listCalendars(ctx) {
-    const token = await accessToken(ctx);
-    const data = await fetchJson<{ items: { id: string; summary: string; primary?: boolean; accessRole?: string }[] }>(
-      `${API}/users/me/calendarList?minAccessRole=writer`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-    return (data.items ?? []).map((item) => ({
-      externalCalendarId: item.id,
-      displayName: item.summary,
-      isPrimary: Boolean(item.primary),
-      isWritable: true,
-    }));
+    interface Entry {
+      id: string;
+      summary?: string;
+      summaryOverride?: string;
+      primary?: boolean;
+      accessRole?: string;
+      timeZone?: string;
+      deleted?: boolean;
+    }
+    const entries: Entry[] = [];
+    let pageToken: string | undefined;
+    do {
+      const page = await providerJson<{ items?: Entry[]; nextPageToken?: string }>(
+        ctx,
+        `${API}/users/me/calendarList?${query({ maxResults: "250", minAccessRole: "reader", pageToken })}`,
+      );
+      entries.push(...(page.items ?? []));
+      pageToken = page.nextPageToken;
+    } while (pageToken);
+    return entries
+      .filter((entry) => !entry.deleted)
+      .map((entry) => ({
+        externalCalendarId: entry.id,
+        displayName: entry.summaryOverride || entry.summary || entry.id,
+        isPrimary: Boolean(entry.primary),
+        isWritable: entry.accessRole === "owner" || entry.accessRole === "writer",
+        timeZone: entry.timeZone ?? null,
+      }));
   },
 
-  async listEvents(ctx, calendarExternalId, rangeStart, rangeEnd, cursor) {
-    const token = await accessToken(ctx);
-    const params = new URLSearchParams({
-      singleEvents: "true", // provider expands series — concrete rows, idempotent
-      orderBy: "startTime",
-      timeMin: rangeStart.toISOString(),
-      timeMax: rangeEnd.toISOString(),
-      maxResults: "250",
+  async pull(ctx, calendarId, cursor, window) {
+    // A sync token can't be combined with a time range: the range is fixed by
+    // the full pull that produced the token.
+    const { items, syncToken, zone } = await pages(ctx, eventsUrl(calendarId), {
+      singleEvents: "true",
+      maxResults: "500",
+      ...(cursor
+        ? { syncToken: cursor }
+        : { timeMin: window.start.toISOString(), timeMax: window.end.toISOString(), showDeleted: "false" }),
     });
-    if (cursor) params.set("syncToken", cursor);
-    const data = await fetchJson<{
-      items?: {
-        id: string;
-        status: string;
-        summary?: string;
-        description?: string;
-        location?: string;
-        start: { dateTime?: string; date?: string; timeZone?: string };
-        end: { dateTime?: string; date?: string; timeZone?: string };
-        transparency?: string;
-        attendees?: { email: string; displayName?: string; responseStatus?: string; organizer?: boolean }[];
-        updated: string;
-      }[];
-      nextSyncToken?: string;
-      nextPageToken?: string;
-    }>(
-      `${API}/calendars/${encodeURIComponent(calendarExternalId)}/events?${params.toString()}`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
-
-    const events: ExternalEvent[] = (data.items ?? [])
-      .filter((item) => item.start)
-      .map((item) => {
-        const start = parseInstant(item.start);
-        const end = parseInstant(item.end);
-        return {
-          providerEventId: item.id,
-          calendarExternalId,
-          title: item.summary ?? "(untitled)",
-          description: item.description ?? "",
-          location: item.location ?? "",
-          startUtc: start.utc,
-          endUtc: end.utc,
-          isAllDay: start.allDay,
-          timeZone: start.timeZone,
-          status: item.status === "cancelled" ? "cancelled" : "confirmed",
-          showAsBusy: item.transparency !== "transparent",
-          participants: (item.attendees ?? [])
-            .filter((attendee) => !attendee.organizer)
-            .map((attendee) => ({
-              emailAddress: attendee.email,
-              name: attendee.displayName ?? attendee.email,
-              rsvp:
-                attendee.responseStatus === "accepted"
-                  ? ("accepted" as const)
-                  : attendee.responseStatus === "declined"
-                    ? ("declined" as const)
-                    : attendee.responseStatus === "tentative"
-                      ? ("tentative" as const)
-                      : attendee.responseStatus === "needsAction"
-                        ? ("pending" as const)
-                        : ("unknown" as const),
-            })),
-          updatedAt: new Date(item.updated),
-        };
-      });
-
-    return { events, nextCursor: data.nextSyncToken ?? null };
+    return {
+      changed: items.flatMap((item) => fromGoogle(item, zone) ?? []),
+      // Deleted items often carry nothing but an id.
+      deletedIds: items.filter((item) => item.status === "cancelled").map((item) => item.id),
+      nextCursor: syncToken,
+      full: !cursor,
+    };
   },
 
-  async createEvent(ctx, calendarExternalId, draft) {
-    const token = await accessToken(ctx);
-    const data = await fetchJson<{ id: string }>(
-      `${API}/calendars/${encodeURIComponent(calendarExternalId)}/events`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          summary: draft.title,
-          description: draft.description,
-          location: draft.location,
-          start: { dateTime: draft.startUtc.toISOString(), timeZone: draft.timeZone },
-          end: { dateTime: draft.endUtc.toISOString(), timeZone: draft.timeZone },
-          attendees: draft.participants.map((participant) => ({ email: participant.emailAddress })),
+  async getEvent(ctx, calendarId, eventId) {
+    try {
+      const item = await providerJson<GoogleEvent>(ctx, eventUrl(calendarId, eventId));
+      return fromGoogle(item, item.start?.timeZone ?? "UTC");
+    } catch (error) {
+      if (error instanceof ProviderError && (error.code === "not-found" || error.code === "cursor-expired")) return null;
+      throw error;
+    }
+  },
+
+  async listInstances(ctx, calendarId, seriesId, window) {
+    const { items, zone } = await pages(ctx, `${eventUrl(calendarId, seriesId)}/instances`, {
+      timeMin: window.start.toISOString(),
+      timeMax: window.end.toISOString(),
+      maxResults: "500",
+    });
+    return items.flatMap((item) => fromGoogle(item, zone) ?? []);
+  },
+
+  async createEvent(ctx, calendarId, draft, key) {
+    // The id is derived from our own, so a repeated create meets itself.
+    const id = createHash("sha256").update(key).digest("hex").slice(0, 40);
+    const params = query({ sendUpdates: draft.notify ? "all" : "none", conferenceDataVersion: draft.createVideo ? "1" : undefined });
+    try {
+      return written(
+        await providerJson<GoogleEvent>(ctx, `${eventsUrl(calendarId)}?${params}`, {
+          method: "POST",
+          json: {
+            ...toGoogle(draft),
+            id,
+            ...(draft.createVideo
+              ? { conferenceData: { createRequest: { requestId: id, conferenceSolutionKey: { type: "hangoutsMeet" } } } }
+              : {}),
+          },
         }),
-      },
-    );
-    return { providerEventId: data.id };
+      );
+    } catch (error) {
+      if (!(error instanceof ProviderError && error.code === "conflict")) throw error;
+      const existing = await providerJson<GoogleEvent>(ctx, eventUrl(calendarId, id));
+      if (existing.status === "cancelled") throw error;
+      return written(existing);
+    }
   },
 
-  async updateEvent(ctx, calendarExternalId, providerEventId, draft) {
-    const token = await accessToken(ctx);
-    await fetchJson(
-      `${API}/calendars/${encodeURIComponent(calendarExternalId)}/events/${encodeURIComponent(providerEventId)}`,
-      {
+  async updateEvent(ctx, calendarId, eventId, draft, etag) {
+    const params = query({ sendUpdates: draft.notify ? "all" : "none", conferenceDataVersion: draft.createVideo ? "1" : undefined });
+    const body = toGoogle(draft);
+    return written(
+      await providerJson<GoogleEvent>(ctx, `${eventUrl(calendarId, eventId)}?${params}`, {
         method: "PATCH",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          summary: draft.title,
-          description: draft.description,
-          location: draft.location,
-          start: { dateTime: draft.startUtc.toISOString(), timeZone: draft.timeZone },
-          end: { dateTime: draft.endUtc.toISOString(), timeZone: draft.timeZone },
-        }),
-      },
+        headers: etag ? { "If-Match": etag } : undefined,
+        json: {
+          ...body,
+          ...(draft.createVideo
+            ? {
+                conferenceData: {
+                  createRequest: {
+                    requestId: createHash("sha256").update(eventId).digest("hex").slice(0, 40),
+                    conferenceSolutionKey: { type: "hangoutsMeet" },
+                  },
+                },
+              }
+            : {}),
+        },
+      }),
     );
   },
 
-  async deleteEvent(ctx, calendarExternalId, providerEventId) {
-    const token = await accessToken(ctx);
-    await fetchJson(
-      `${API}/calendars/${encodeURIComponent(calendarExternalId)}/events/${encodeURIComponent(providerEventId)}`,
-      { method: "DELETE", headers: { Authorization: `Bearer ${token}` } },
-    );
+  async deleteEvent(ctx, calendarId, eventId, { notify }) {
+    try {
+      await providerFetch(ctx, `${eventUrl(calendarId, eventId)}?${query({ sendUpdates: notify ? "all" : "none" })}`, {
+        method: "DELETE",
+      });
+    } catch (error) {
+      // 404 and 410: already gone, which is what was asked for.
+      if (!(error instanceof ProviderError && (error.code === "not-found" || error.code === "cursor-expired"))) throw error;
+    }
+  },
+
+  async findInstance(_ctx, _calendarId, seriesId, original) {
+    const suffix = original.isAllDay
+      ? dayKeyInZone(original.startUtc, original.timeZone).replace(/-/g, "")
+      : original.startUtc.toISOString().replace(/[-:]|\.\d{3}/g, "");
+    return `${seriesId}_${suffix}`;
+  },
+
+  async watch(ctx, calendarId, channel) {
+    const result = await providerJson<{ resourceId: string; expiration?: string }>(ctx, eventsUrl(calendarId, "/watch"), {
+      method: "POST",
+      json: { id: channel.id, type: "web_hook", address: channel.url, token: channel.secret },
+    });
+    return {
+      watchId: channel.id,
+      resourceId: result.resourceId,
+      expiresAt: new Date(Number(result.expiration ?? Date.now() + 86_400_000)),
+    };
+  },
+
+  async unwatch(ctx, watch) {
+    await providerFetch(ctx, `${API}/channels/stop`, { method: "POST", json: { id: watch.watchId, resourceId: watch.resourceId } });
   },
 };

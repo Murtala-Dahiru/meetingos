@@ -1,423 +1,480 @@
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { prisma } from "@/lib/server/db";
-import { sanitizeEmailHtml, htmlToPlainText } from "@/lib/server/sanitize";
-import type {
-  AdapterAccountContext,
-  AdapterThread,
-  EmailProviderAdapter,
-} from "@/lib/inbox/providers/types";
-import { devAdapter } from "@/lib/inbox/providers/dev/adapter";
-import type { ProviderId } from "@/lib/inbox/model";
-import { recomputePriority } from "@/lib/server/inbox/priority";
-import { upsertFollowUpSuggestions } from "@/lib/server/inbox/followups";
-import { upsertContactsFromSightings, type ParticipantSighting } from "@/lib/server/inbox/contacts";
+import { notifyPeople } from "@/lib/server/settings/notices";
+import { randomUUID } from "node:crypto";
+import type { AdapterAccountContext, EmailProviderAdapter } from "@/lib/inbox/providers/types";
+import { PRIORITY_THRESHOLD } from "@/lib/inbox/model";
 import { writeAudit } from "@/lib/server/audit";
+import { prisma } from "@/lib/server/db";
+import { upsertContactsFromSightings } from "@/lib/server/inbox/contacts";
+import { syncFollowUpSuggestions } from "@/lib/server/inbox/followups";
+import { ingestThreads } from "@/lib/server/inbox/ingest";
+import { recomputePriority } from "@/lib/server/inbox/priority";
+import { getAdapter } from "@/lib/server/inbox/providers";
+import { describeProviderError, ProviderError } from "@/lib/server/inbox/providers/errors";
+import { mapLimited } from "@/lib/server/inbox/providers/http";
+import { accountContext } from "@/lib/server/inbox/providers/tokens";
 
 /**
- * Synchronization engine (Part 3.3).
+ * Synchronization engine.
  *
- * Guarantees:
- * - Idempotent: upserts are keyed on (connectedAccountId, external*Id), so
- *   re-delivered changes never duplicate rows. Re-running a completed sync
- *   with the same cursor is a no-op.
- * - Durable: every run is recorded as a SyncJob with counts and outcome.
- * - Resumable: cursors (SyncCursor) survive restarts; pagination is bounded.
- * - Provider deletions: threads the adapter reports removed are deleted
- *   locally, matching provider truth.
- * - Retries: retryable adapter failures back off exponentially (3 attempts).
- *
- * The engine never trusts adapter HTML: bodies are sanitized at ingest.
+ * - One run per account: a run holds a lease that expires if its process dies.
+ * - Resumable: when a run reaches its time limit it stores the page position
+ *   and the next run continues there. The incremental position is saved only
+ *   after the last page, so an interrupted run never skips mail.
+ * - Repeatable: threads are written by provider id; repeats change nothing.
+ * - Self-correcting: a daily full pass finds changes that notifications or the
+ *   incremental log missed, and checks threads the provider no longer lists.
  */
 
-const ATTACHMENT_DIR = path.join(process.cwd(), ".data", "attachments");
-const MAX_PAGES_PER_RUN = 50;
-const BACKOFF_BASE_MS = 400;
+export { getAdapter };
 
-export function getAdapter(provider: ProviderId): EmailProviderAdapter {
-  if (provider === "dev") return devAdapter;
-  // Gmail and Outlook adapters are credential-gated (see providers/registry).
-  // They can only be constructed with configured OAuth credentials; the
-  // connect flow refuses them earlier. Reaching this throw is a bug.
-  throw new Error(`No adapter available for provider "${provider}" — connect is blocked without credentials.`);
-}
-
-function accountContext(account: {
-  userId: string;
+export interface SyncAccount {
   id: string;
+  userId: string;
+  provider: string;
   externalAccountId: string;
   emailAddress: string;
   displayName: string;
-}): AdapterAccountContext {
-  return {
-    userId: account.userId,
-    connectedAccountId: account.id,
-    externalAccountId: account.externalAccountId,
-    emailAddress: account.emailAddress,
-    displayName: account.displayName,
-  };
 }
 
-async function safeFilename(filename: string): Promise<string> {
-  const base = path.basename(filename).replace(/[^\w.\- ]+/g, "_").trim();
-  return base || "attachment";
-}
-
-async function storeAttachment(messageId: string, filename: string, contentBase64: string): Promise<{ storageKey: string; sizeBytes: number }> {
-  const dir = path.join(ATTACHMENT_DIR, messageId);
-  await fs.mkdir(dir, { recursive: true });
-  const safe = await safeFilename(filename);
-  const storageKey = path.join(dir, safe);
-  const buffer = Buffer.from(contentBase64, "base64");
-  await fs.writeFile(storageKey, buffer);
-  return { storageKey, sizeBytes: buffer.byteLength };
-}
-
-/**
- * Upserts one provider thread and its messages. Returns the conversation id
- * and whether anything actually changed (version comparison).
- */
-async function upsertThread(
-  account: { id: string; userId: string; provider: string },
-  ownerEmail: string,
-  thread: AdapterThread,
-): Promise<{ conversationId: string; changed: boolean }> {
-  const existing = await prisma.conversation.findUnique({
-    where: { connectedAccountId_externalThreadId: { connectedAccountId: account.id, externalThreadId: thread.externalId } },
-  });
-
-  // Threads whose version is unchanged still need their InboxState ensured
-  // (first sight), but no message work.
-  const unchanged = existing?.sourceVersion === thread.version;
-
-  const lastMessage = thread.messages[thread.messages.length - 1]!;
-  const lastSentAt = new Date(thread.messages.reduce((latest, message) => (message.sentAt > latest ? message.sentAt : latest), thread.messages[0]!.sentAt));
-  const firstSentAt = new Date(thread.messages.reduce((earliest, message) => (message.sentAt < earliest ? message.sentAt : earliest), thread.messages[0]!.sentAt));
-  const hasAttachments = thread.messages.some((message) => (message.attachments?.length ?? 0) > 0);
-
-  const conversation = await prisma.conversation.upsert({
-    where: { connectedAccountId_externalThreadId: { connectedAccountId: account.id, externalThreadId: thread.externalId } },
-    create: {
-      userId: account.userId,
-      connectedAccountId: account.id,
-      provider: account.provider,
-      externalThreadId: thread.externalId,
-      subject: thread.subject,
-      senderName: thread.counterparty.name,
-      senderEmail: thread.counterparty.email,
-      snippet: lastMessage.snippet,
-      messageCount: thread.messages.length,
-      hasAttachments,
-      lastMessageAt: lastSentAt,
-      firstMessageAt: firstSentAt,
-      folder: thread.folder,
-      sourceVersion: thread.version,
-    },
-    update: unchanged
-      ? {}
-      : {
-          subject: thread.subject,
-          senderName: thread.counterparty.name,
-          senderEmail: thread.counterparty.email,
-          snippet: lastMessage.snippet,
-          messageCount: thread.messages.length,
-          hasAttachments,
-          lastMessageAt: lastSentAt,
-          folder: thread.folder,
-          sourceVersion: thread.version,
-        },
-  });
-
-  // Ensure a triage state row exists (default: unread, inbox).
-  await prisma.inboxState.upsert({
-    where: { userId_conversationId: { userId: account.userId, conversationId: conversation.id } },
-    create: { userId: account.userId, conversationId: conversation.id, isRead: false },
-    update: {},
-  });
-
-  if (unchanged && existing) {
-    return { conversationId: conversation.id, changed: false };
-  }
-
-  const sightings: ParticipantSighting[] = [];
-
-  for (const message of thread.messages) {
-    const bodyHtmlSanitized = message.bodyHtml ? sanitizeEmailHtml(message.bodyHtml) : null;
-    const bodyPlain = message.bodyPlain || (message.bodyHtml ? htmlToPlainText(message.bodyHtml) : "");
-
-    const record = await prisma.message.upsert({
-      where: { connectedAccountId_externalMessageId: { connectedAccountId: account.id, externalMessageId: message.externalId } },
-      create: {
-        conversationId: conversation.id,
-        connectedAccountId: account.id,
-        externalMessageId: message.externalId,
-        headerMessageId: message.headerMessageId ?? null,
-        inReplyToHeader: message.inReplyToHeader ?? null,
-        sentAt: new Date(message.sentAt),
-        isFromOwner: message.from.email.toLowerCase() === ownerEmail.toLowerCase(),
-        bodySource: bodyHtmlSanitized ? "html" : "text",
-        bodyPlain,
-        bodyHtmlSanitized,
-        snippet: message.snippet || bodyPlain.slice(0, 180),
-        sizeBytes: bodyPlain.length + (bodyHtmlSanitized?.length ?? 0),
-      },
-      update: {
-        sentAt: new Date(message.sentAt),
-        bodySource: bodyHtmlSanitized ? "html" : "text",
-        bodyPlain,
-        bodyHtmlSanitized,
-        snippet: message.snippet || bodyPlain.slice(0, 180),
-      },
-    });
-
-    // Participants: rebuild (small, idempotent).
-    await prisma.messageParticipant.deleteMany({ where: { messageId: record.id } });
-    const rows = [
-      { role: "from", participant: message.from },
-      ...message.to.map((participant) => ({ role: "to" as const, participant })),
-      ...(message.cc ?? []).map((participant) => ({ role: "cc" as const, participant })),
-    ];
-    if (rows.length > 0) {
-      await prisma.messageParticipant.createMany({
-        data: rows.map(({ role, participant }) => ({
-          messageId: record.id,
-          role,
-          name: participant.name,
-          emailAddress: participant.email.toLowerCase(),
-        })),
-      });
-      for (const { role, participant } of rows) {
-        sightings.push({ email: participant.email, name: participant.name, role, sentAt: new Date(message.sentAt) });
-      }
-    }
-
-    // Attachments: rebuild + write files (content-addressed by message id).
-    await prisma.attachment.deleteMany({ where: { messageId: record.id } });
-    for (const attachment of message.attachments ?? []) {
-      const { storageKey, sizeBytes } = await storeAttachment(record.id, attachment.filename, attachment.contentBase64);
-      await prisma.attachment.create({
-        data: {
-          messageId: record.id,
-          filename: attachment.filename,
-          mimeType: attachment.mimeType,
-          sizeBytes,
-          storageKey,
-          isInline: attachment.isInline,
-          contentId: attachment.contentId ?? null,
-        },
-      });
-    }
-  }
-
-  return { conversationId: conversation.id, changed: true };
-}
+export type SyncKind = "initial" | "incremental" | "reconcile";
 
 export interface SyncOutcome {
-  jobId: string;
+  jobId: string | null;
   kind: string;
-  status: "succeeded" | "failed";
+  /** "skipped": another run holds the lease for this account. */
+  status: "succeeded" | "failed" | "skipped";
+  /** False when more pages remain for the next run. */
+  complete: boolean;
   fetched: number;
   upserted: number;
   removed: number;
   error: string | null;
 }
 
-/**
- * Runs a full synchronization for one account. Initial: cursor null, pull
- * everything. Incremental: pull changes since the stored cursor. Reconcile:
- * full re-pull (used after long gaps or provider webhook loss).
- */
-export async function runSync(
-  account: {
-    id: string;
-    userId: string;
-    provider: string;
-    externalAccountId: string;
-    emailAddress: string;
-    displayName: string;
-  },
-  kind: "initial" | "incremental" | "reconcile",
-): Promise<SyncOutcome> {
-  const adapter = getAdapter(account.provider as never);
-  const ctx = accountContext(account);
+const LEASE_MS = 2 * 60_000;
+const RUN_BUDGET_MS = 40_000;
+const POSITION = "threads";
+const PAGE = "page";
+const VERIFY_LIMIT = 100;
 
-  const job = await prisma.syncJob.create({
-    data: { connectedAccountId: account.id, kind, status: "running" },
+/* ─── Lease ───────────────────────────────────────────────────────────────── */
+
+async function acquireLease(accountId: string): Promise<string | null> {
+  const token = randomUUID();
+  const claimed = await prisma.connectedAccount.updateMany({
+    where: {
+      id: accountId,
+      status: { notIn: ["disconnected", "needs-reconnect"] },
+      OR: [{ syncLeaseUntil: null }, { syncLeaseUntil: { lt: new Date() } }],
+    },
+    data: { syncLeaseToken: token, syncLeaseUntil: new Date(Date.now() + LEASE_MS), status: "syncing" },
   });
+  return claimed.count === 1 ? token : null;
+}
 
-  let fetched = 0;
-  let upserted = 0;
-  let removed = 0;
-  const changedConversationIds: string[] = [];
+async function renewLease(accountId: string, token: string): Promise<void> {
+  const renewed = await prisma.connectedAccount.updateMany({
+    where: { id: accountId, syncLeaseToken: token },
+    data: { syncLeaseUntil: new Date(Date.now() + LEASE_MS) },
+  });
+  if (renewed.count !== 1) throw new Error("The sync lease was lost");
+}
 
-  try {
-    await prisma.connectedAccount.update({
-      where: { id: account.id },
-      data: { status: "syncing", lastSyncError: null },
-    });
+/* ─── Cursors ─────────────────────────────────────────────────────────────── */
 
-    const storedCursor =
-      kind === "initial" || kind === "reconcile"
-        ? null
-        : (await prisma.syncCursor.findUnique({
-            where: { connectedAccountId_key: { connectedAccountId: account.id, key: "threads" } },
-          }))?.value ?? null;
+async function readCursors(accountId: string) {
+  const rows = await prisma.syncCursor.findMany({ where: { connectedAccountId: accountId } });
+  return {
+    position: rows.find((row) => row.key === POSITION)?.value ?? null,
+    page: rows.find((row) => row.key === PAGE)?.value ?? null,
+  };
+}
 
-    let pageCursor: string | null = storedCursor;
-    let finalCursor = storedCursor ?? "0";
-    let pages = 0;
+async function writeCursor(accountId: string, key: string, value: string): Promise<void> {
+  await prisma.syncCursor.upsert({
+    where: { connectedAccountId_key: { connectedAccountId: accountId, key } },
+    create: { connectedAccountId: accountId, key, value },
+    update: { value },
+  });
+}
 
-    while (pages < MAX_PAGES_PER_RUN) {
-      pages += 1;
-      const batch = await withBackoff(() => adapter.listThreads(ctx, pageCursor));
-      fetched += batch.threads.length;
+/* ─── Derived data ────────────────────────────────────────────────────────── */
 
-      for (const thread of batch.threads) {
-        const result = await upsertThread(account, account.emailAddress, thread);
-        if (result.changed) {
-          upserted += 1;
-          changedConversationIds.push(result.conversationId);
-        }
-      }
-
-      for (const removedId of batch.removedExternalIds) {
-        await prisma.conversation.deleteMany({
-          where: { connectedAccountId: account.id, externalThreadId: removedId },
-        });
-        removed += 1;
-      }
-
-      finalCursor = batch.syncedCursor;
-      if (!batch.hasMore || batch.nextCursor === null) break;
-      pageCursor = batch.nextCursor;
-    }
-
-    await prisma.syncCursor.upsert({
-      where: { connectedAccountId_key: { connectedAccountId: account.id, key: "threads" } },
-      create: { connectedAccountId: account.id, key: "threads", value: finalCursor },
-      update: { value: finalCursor },
-    });
-
-    await prisma.connectedAccount.update({
-      where: { id: account.id },
-      data: { status: "connected", lastSyncAt: new Date(), lastSyncError: null },
-    });
-
-    await prisma.syncJob.update({
-      where: { id: job.id },
-      data: { status: "succeeded", fetched, upserted, removed, finishedAt: new Date() },
-    });
-
-    await writeAudit({
-      userId: account.userId,
-      action: "inbox.sync",
-      targetType: "connectedAccount",
-      targetId: account.id,
-      metadata: { kind, fetched, upserted, removed },
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown synchronization error";
-    await prisma.connectedAccount.update({
-      where: { id: account.id },
-      data: { status: "error", lastSyncError: message.slice(0, 300) },
-    }).catch(() => undefined);
-    await prisma.syncJob.update({
-      where: { id: job.id },
-      data: { status: "failed", error: message.slice(0, 500), fetched, upserted, removed, finishedAt: new Date() },
-    }).catch(() => undefined);
-    await writeAudit({
-      userId: account.userId,
-      action: "inbox.sync",
-      targetType: "connectedAccount",
-      targetId: account.id,
-      outcome: "error",
-      metadata: { kind, message: message.slice(0, 200) },
-    });
-    return { jobId: job.id, kind, status: "failed", fetched, upserted, removed, error: message };
-  }
-
-  // Derived layers run after the job closes — slow intelligence never blocks
-  // the sync record, and failures here are logged, not fatal.
-  try {
-    if (changedConversationIds.length > 0) {
-      await recomputePriority(changedConversationIds);
-      const conversations = await prisma.conversation.findMany({
-        where: { id: { in: changedConversationIds } },
-        include: { messages: { orderBy: { sentAt: "asc" }, include: { participants: true } } },
-      });
-      for (const conversation of conversations) {
-        await upsertFollowUpSuggestions(account.userId, {
-          conversationId: conversation.id,
-          subject: conversation.subject,
-          messages: conversation.messages.map((message) => ({
+/** Priority, follow-up suggestions and contacts for changed conversations. */
+async function refreshDerived(account: SyncAccount, changedIds: string[], receivedIds: string[], notify: boolean) {
+  if (changedIds.length === 0) return;
+  const conversations = await prisma.conversation.findMany({
+    where: { id: { in: changedIds }, userId: account.userId },
+    select: {
+      id: true,
+      subject: true,
+      messages: {
+        orderBy: { sentAt: "asc" },
+        select: {
+          sentAt: true,
+          isFromOwner: true,
+          bodyPlain: true,
+          participants: { select: { role: true, name: true, emailAddress: true } },
+        },
+      },
+    },
+  });
+  await Promise.all([
+    recomputePriority(changedIds),
+    syncFollowUpSuggestions(
+      account.userId,
+      conversations.map((conversation) => ({
+        conversationId: conversation.id,
+        subject: conversation.subject,
+        messages: conversation.messages.map((message) => ({
+          sentAt: message.sentAt,
+          isFromOwner: message.isFromOwner,
+          fromName: message.participants.find((item) => item.role === "from")?.name ?? "Sender",
+          bodyPlain: message.bodyPlain,
+        })),
+      })),
+    ),
+    upsertContactsFromSightings(
+      account.userId,
+      account.emailAddress,
+      conversations.flatMap((conversation) =>
+        conversation.messages.flatMap((message) =>
+          message.participants.map((item) => ({
+            email: item.emailAddress,
+            name: item.name,
+            role: item.role,
             sentAt: message.sentAt,
-            isFromOwner: message.isFromOwner,
-            fromName:
-              message.participants.find((participant) => participant.role === "from")?.name ?? "Sender",
-            bodyPlain: message.bodyPlain,
           })),
-        });
-        const sightings: ParticipantSighting[] = [];
-        for (const message of conversation.messages) {
-          for (const participant of message.participants) {
-            sightings.push({
-              email: participant.emailAddress,
-              name: participant.name,
-              role: participant.role,
-              sentAt: message.sentAt,
-            });
-          }
-        }
-        await upsertContactsFromSightings(account.userId, account.emailAddress, sightings);
-      }
-    }
+        ),
+      ),
+    ),
+  ]);
+
+  if (!notify || receivedIds.length === 0) return;
+  const important = await prisma.conversation.findMany({
+    where: {
+      id: { in: receivedIds },
+      priorityScore: { gte: PRIORITY_THRESHOLD },
+      inboxStates: { some: { userId: account.userId, isRead: false } },
+    },
+    select: { id: true, subject: true, senderName: true },
+    take: 5,
+  });
+  if (important.length > 0) {
+    await notifyPeople("mail", important.map((conversation) => ({
+      userId: account.userId,
+      kind: "inbox",
+      title: `${conversation.senderName}: ${conversation.subject || "(no subject)"}`.slice(0, 160),
+      href: `/inbox?view=priority&c=${conversation.id}`,
+    })));
+  }
+}
+
+/** Derived data can be rebuilt at any time, so a failure must not fail sync. */
+async function refreshDerivedSafely(...args: Parameters<typeof refreshDerived>): Promise<void> {
+  try {
+    await refreshDerived(...args);
   } catch (error) {
-    console.error("[sync] derived layers failed", error instanceof Error ? error.message : error);
+    console.error("[inbox-sync] derived data failed", error instanceof Error ? error.name : "unknown");
   }
-
-  return { jobId: job.id, kind, status: "succeeded", fetched, upserted, removed, error: null };
 }
 
-/** Retryable adapter calls with exponential backoff (Part 3.3). */
-async function withBackoff<T>(operation: () => Promise<T>): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      return await operation();
-    } catch (error) {
-      lastError = error;
-      const retryable = (error as { retryable?: boolean }).retryable !== false;
-      if (!retryable) throw error;
-      if (attempt < 2) {
-        await new Promise((resolve) => setTimeout(resolve, BACKOFF_BASE_MS * 2 ** attempt));
+/* ─── Runs ────────────────────────────────────────────────────────────────── */
+
+async function removeThreads(account: SyncAccount, externalIds: string[]): Promise<number> {
+  if (externalIds.length === 0) return 0;
+  const removed = await prisma.conversation.deleteMany({
+    where: { connectedAccountId: account.id, externalThreadId: { in: externalIds } },
+  });
+  return removed.count;
+}
+
+/** Threads that lost a message (moved or deleted) and must be read again. */
+async function threadsOfMessages(account: SyncAccount, messageIds: string[]): Promise<string[]> {
+  if (messageIds.length === 0) return [];
+  const rows = await prisma.conversation.findMany({
+    where: { connectedAccountId: account.id, messages: { some: { externalMessageId: { in: messageIds } } } },
+    select: { externalThreadId: true },
+  });
+  return rows.map((row) => row.externalThreadId);
+}
+
+async function refetch(
+  account: SyncAccount,
+  adapter: EmailProviderAdapter,
+  context: AdapterAccountContext,
+  externalIds: string[],
+) {
+  const results = await mapLimited(externalIds, 3, async (id) => ({ id, thread: await adapter.getThread(context, id) }));
+  const ingested = await ingestThreads(account, results.flatMap((item) => (item.thread ? [item.thread] : [])));
+  const removed = await removeThreads(account, results.filter((item) => !item.thread).map((item) => item.id));
+  return { ingested, removed };
+}
+
+export async function runSync(account: SyncAccount, kind: SyncKind): Promise<SyncOutcome> {
+  const outcome: SyncOutcome = {
+    jobId: null,
+    kind,
+    status: "succeeded",
+    complete: false,
+    fetched: 0,
+    upserted: 0,
+    removed: 0,
+    error: null,
+  };
+  const lease = await acquireLease(account.id);
+  if (!lease) return { ...outcome, status: "skipped" };
+
+  const adapter = getAdapter(account.provider);
+  const context = accountContext(account);
+  const started = Date.now();
+  const seen = new Set<string>();
+  const changed = new Set<string>();
+  const received = new Set<string>();
+  const release = { syncLeaseToken: null, syncLeaseUntil: null };
+
+  const job = await prisma.syncJob.create({ data: { connectedAccountId: account.id, kind, status: "running" } });
+  outcome.jobId = job.id;
+
+  try {
+    const cursors = await readCursors(account.id);
+    // A stored page is tagged with the pass it belongs to: F(ull) or I(ncremental).
+    const resumable = cursors.page !== null && (kind === "incremental" || cursors.page.startsWith("F"));
+    let cursor = resumable ? cursors.page!.slice(1) : kind === "incremental" ? cursors.position : null;
+    let full = resumable ? cursors.page!.startsWith("F") : cursor === null;
+    let restarted = false;
+
+    for (;;) {
+      let batch;
+      try {
+        batch = await adapter.listThreads(context, cursor);
+      } catch (error) {
+        if (error instanceof ProviderError && error.code === "cursor-expired" && !restarted) {
+          await prisma.syncCursor.deleteMany({ where: { connectedAccountId: account.id } });
+          cursor = null;
+          full = true;
+          restarted = true;
+          continue;
+        }
+        throw error;
       }
+
+      const ingested = await ingestThreads(account, batch.threads);
+      batch.threads.forEach((thread) => seen.add(thread.externalId));
+      outcome.fetched += batch.threads.length;
+      outcome.removed += await removeThreads(account, batch.removedExternalIds);
+      ingested.changedIds.forEach((id) => changed.add(id));
+      ingested.receivedIds.forEach((id) => received.add(id));
+
+      const moved = (await threadsOfMessages(account, batch.removedMessageExternalIds ?? [])).filter((id) => !seen.has(id));
+      if (moved.length > 0) {
+        const refreshed = await refetch(account, adapter, context, moved);
+        outcome.removed += refreshed.removed;
+        refreshed.ingested.changedIds.forEach((id) => changed.add(id));
+      }
+
+      if (!batch.hasMore || batch.nextCursor === null) {
+        await prisma.$transaction([
+          prisma.syncCursor.upsert({
+            where: { connectedAccountId_key: { connectedAccountId: account.id, key: POSITION } },
+            create: { connectedAccountId: account.id, key: POSITION, value: batch.syncedCursor },
+            update: { value: batch.syncedCursor },
+          }),
+          prisma.syncCursor.deleteMany({ where: { connectedAccountId: account.id, key: PAGE } }),
+        ]);
+        outcome.complete = true;
+        break;
+      }
+      cursor = batch.nextCursor;
+      await writeCursor(account.id, PAGE, `${full ? "F" : "I"}${cursor}`);
+      if (Date.now() - started > RUN_BUDGET_MS) break;
+      await renewLease(account.id, lease);
     }
+
+    // A full pass lists what exists. Ask about the rest instead of assuming
+    // deletion: a thread may simply be older than the sync window.
+    if (outcome.complete && full && kind === "reconcile") {
+      await renewLease(account.id, lease);
+      const unseen = await prisma.conversation.findMany({
+        where: { connectedAccountId: account.id, externalThreadId: { notIn: [...seen] } },
+        orderBy: { lastMessageAt: "desc" },
+        take: VERIFY_LIMIT,
+        select: { externalThreadId: true },
+      });
+      const verified = await refetch(account, adapter, context, unseen.map((row) => row.externalThreadId));
+      outcome.removed += verified.removed;
+      verified.ingested.changedIds.forEach((id) => changed.add(id));
+    }
+
+    outcome.upserted = changed.size;
+    await refreshDerivedSafely(account, [...changed], [...received], !full);
+    await prisma.$transaction([
+      prisma.connectedAccount.updateMany({
+        where: { id: account.id, syncLeaseToken: lease },
+        data: {
+          ...release,
+          status: "connected",
+          lastSyncError: null,
+          syncFailures: 0,
+          // More pages waiting: due again immediately. lastSyncAt means "complete".
+          nextSyncAt: null,
+          ...(outcome.complete ? { lastSyncAt: new Date() } : {}),
+        },
+      }),
+      prisma.syncJob.update({
+        where: { id: job.id },
+        data: {
+          // "partial": the time limit was reached and the next run continues.
+          status: outcome.complete ? "succeeded" : "partial",
+          fetched: outcome.fetched,
+          upserted: outcome.upserted,
+          removed: outcome.removed,
+          finishedAt: new Date(),
+        },
+      }),
+    ]);
+  } catch (error) {
+    outcome.status = "failed";
+    outcome.upserted = changed.size;
+    outcome.error = describeProviderError(error);
+    // Pages stored before the failure are kept, so their derived data is due.
+    await refreshDerivedSafely(account, [...changed], [], false);
+    await recordFailure(account, lease, job.id, error, outcome);
   }
-  throw lastError;
+
+  if (outcome.status === "failed" || outcome.upserted > 0 || outcome.removed > 0) {
+    await writeAudit({
+      userId: account.userId,
+      action: "inbox.sync",
+      targetType: "connectedAccount",
+      targetId: account.id,
+      outcome: outcome.status === "failed" ? "error" : "success",
+      metadata: { kind, fetched: outcome.fetched, upserted: outcome.upserted, removed: outcome.removed },
+    });
+  }
+  return outcome;
 }
 
-/** Freshness window for activity-triggered incremental syncs. */
-const STALE_AFTER_MS = 5 * 60_000;
-/** After a day without syncs, do a full reconciliation pass instead. */
+async function recordFailure(
+  account: SyncAccount,
+  lease: string,
+  jobId: string,
+  error: unknown,
+  outcome: SyncOutcome,
+): Promise<void> {
+  const provider = error instanceof ProviderError ? error : null;
+  if (!provider) console.error("[inbox-sync] run failed", error instanceof Error ? error.name : "unknown");
+  try {
+    const current = await prisma.connectedAccount.findUnique({
+      where: { id: account.id },
+      select: { syncFailures: true },
+    });
+    if (!current) return; // disconnected during the run
+    const failures = current.syncFailures + 1;
+    const wait = Math.max(provider?.retryAfterMs ?? 0, Math.min(60, 2 ** Math.min(failures, 6)) * 60_000);
+    await prisma.$transaction([
+      prisma.connectedAccount.updateMany({
+        where: { id: account.id, syncLeaseToken: lease },
+        data: {
+          syncLeaseToken: null,
+          syncLeaseUntil: null,
+          status: provider?.code === "auth" || provider?.code === "forbidden" ? "needs-reconnect" : "error",
+          lastSyncError: outcome.error,
+          syncFailures: failures,
+          nextSyncAt: new Date(Date.now() + wait),
+        },
+      }),
+      prisma.syncJob.updateMany({
+        where: { id: jobId },
+        data: {
+          status: "failed",
+          error: provider?.code ?? "internal",
+          fetched: outcome.fetched,
+          upserted: outcome.upserted,
+          removed: outcome.removed,
+          finishedAt: new Date(),
+        },
+      }),
+    ]);
+  } catch (writeError) {
+    console.error("[inbox-sync] could not record failure", writeError instanceof Error ? writeError.name : "unknown");
+  }
+}
+
+/** Reads one thread again, e.g. right after sending a reply. */
+export async function refreshThread(account: SyncAccount, threadExternalId: string): Promise<string | null> {
+  const { ingested } = await refetch(account, getAdapter(account.provider), accountContext(account), [threadExternalId]);
+  await refreshDerivedSafely(account, ingested.changedIds, [], false);
+  const conversation = await prisma.conversation.findUnique({
+    where: {
+      connectedAccountId_externalThreadId: { connectedAccountId: account.id, externalThreadId: threadExternalId },
+    },
+    select: { id: true },
+  });
+  return conversation?.id ?? null;
+}
+
+/* ─── Scheduling ──────────────────────────────────────────────────────────── */
+
+const STALE_AFTER_MS = 2 * 60_000;
 const RECONCILE_AFTER_MS = 24 * 60 * 60_000;
 
 /**
- * Activity-triggered reconciliation: called when the inbox renders. Cheap
- * (per-account staleness check) and bounded to one incremental run.
+ * Syncs every account that is due: for one user (the open Inbox) or for all
+ * users (the scheduler). Accounts in backoff or awaiting a reconnect are
+ * left alone.
  */
-export async function maybeSyncStaleAccounts(userId: string): Promise<void> {
+export async function syncDueAccounts(
+  options: { userId?: string; limit?: number; budgetMs?: number } = {},
+): Promise<{ ran: number; changed: number; failed: number; pending: boolean }> {
+  const now = new Date();
   const accounts = await prisma.connectedAccount.findMany({
-    where: { userId, status: { in: ["connected", "error"] } },
+    where: {
+      ...(options.userId ? { userId: options.userId } : {}),
+      status: { in: ["connected", "error", "syncing"] },
+      AND: [
+        { OR: [{ nextSyncAt: null }, { nextSyncAt: { lte: now } }] },
+        { OR: [{ syncLeaseUntil: null }, { syncLeaseUntil: { lt: now } }] },
+        {
+          OR: [
+            { lastSyncAt: null },
+            { lastSyncAt: { lt: new Date(now.getTime() - STALE_AFTER_MS) } },
+            { syncCursors: { some: { key: PAGE } } },
+          ],
+        },
+      ],
+    },
+    orderBy: [{ lastSyncAt: { sort: "asc", nulls: "first" } }],
+    take: options.limit ?? 10,
+    include: {
+      syncJobs: {
+        where: { kind: { in: ["initial", "reconcile"] }, status: "succeeded" },
+        orderBy: { startedAt: "desc" },
+        take: 1,
+        select: { startedAt: true },
+      },
+    },
   });
-  for (const account of accounts) {
-    const lastSync = account.lastSyncAt?.getTime() ?? 0;
-    const age = Date.now() - lastSync;
-    if (lastSync === 0) {
-      await runSync(account, "initial");
-    } else if (age > RECONCILE_AFTER_MS) {
-      await runSync(account, "reconcile");
-    } else if (age > STALE_AFTER_MS) {
-      await runSync(account, "incremental");
+
+  const summary = { ran: 0, changed: 0, failed: 0, pending: false };
+  const deadline = Date.now() + (options.budgetMs ?? 50_000);
+  await mapLimited(accounts, 3, async (account) => {
+    if (Date.now() > deadline) {
+      summary.pending = true;
+      return;
     }
-  }
+    const lastFull = account.syncJobs[0]?.startedAt.getTime() ?? 0;
+    const kind: SyncKind = !account.lastSyncAt
+      ? "initial"
+      : Date.now() - lastFull > RECONCILE_AFTER_MS
+        ? "reconcile"
+        : "incremental";
+    const outcome = await runSync(account, kind);
+    if (outcome.status === "skipped") return;
+    summary.ran += 1;
+    summary.changed += outcome.upserted + outcome.removed;
+    if (outcome.status === "failed") summary.failed += 1;
+    else if (!outcome.complete) summary.pending = true;
+  });
+  return summary;
 }

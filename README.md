@@ -1,100 +1,59 @@
 # MeetingOS
 
-**The professional communication and meeting operating system.**
+One workspace for teams whose work happens in conversations: mail, chat, calendar and booking, video meetings, the people you work with, and what was decided.
 
-MeetingOS unifies professional communication, meetings, scheduling, AI intelligence, and
-relationship context into one seamless workspace. The connecting idea is **Conversation
-Continuity**: everything you learn in one interaction is carried into the next.
+**Status: early access, not ready for a public launch.** What works, what doesn't and what is still needed is in [the release certification](docs/RELEASE-CERTIFICATION.md).
 
-This repository contains **Phase 1 — the complete product foundation**:
+| Module | Route | What it is for |
+|---|---|---|
+| Home | `/home` | What needs you today |
+| Inbox | `/inbox` | Mail, follow-ups, snoozing |
+| Communicate | `/communicate` | Direct messages, channels, calls, files |
+| Calendar | `/calendar` | Events, availability, booking links |
+| Meetings | `/meetings` | Rooms, guests, agenda, notes, whiteboard, decisions, actions |
+| Intelligence | `/memory` | Questions answered from your own records |
+| People | `/people` | One profile for each person, with history and follow-ups |
+| Settings | `/settings` | Your account and your organization |
 
-- The public marketing website (`/`)
-- The authentication experience (`/sign-in`, `/sign-up`, `/forgot-password`,
-  `/reset-password`, `/verify-email`)
-- A six-step guided onboarding flow (`/onboarding`)
-- The authenticated application shell (persistent sidebar, ⌘K command palette,
-  notifications, quick create, workspace switcher, mobile navigation)
-- Designed route foundations for all eight product modules
-- A reusable, token-driven design system (~30 production-quality components)
+Guests join a meeting (`/meet/…`) or book a time (`/book/…`) without an account.
 
-Module business logic (live data, video engine, integrations, AI) intentionally ships in
-later phases — every screen states honestly what exists today and what is coming.
+## Run it
 
-## Stack
-
-| Layer      | Choice                                              |
-| ---------- | --------------------------------------------------- |
-| Framework  | [Next.js 16](https://nextjs.org) (App Router, Turbopack) |
-| Language   | TypeScript (strict, `noUncheckedIndexedAccess`)     |
-| UI         | React 19, Tailwind CSS 4 (CSS-first tokens), Radix UI primitives |
-| Icons      | lucide-react                                        |
-| Command UI | cmdk                                                |
-| Styling    | class-variance-authority + tailwind-merge           |
-| Font       | Inter (`next/font/google`)                          |
-
-## Getting started
+Needs Node 22 or newer (24 is what it is tested with) and a [Supabase](https://supabase.com) project for development only.
 
 ```bash
-npm install
-npm run dev        # http://localhost:3000
+npm ci
+cp .env.example .env      # fill in the Supabase part, DATABASE_URL, DIRECT_URL, APP_ENCRYPTION_KEY
+npx prisma migrate deploy
+npm run dev               # http://localhost:3000
 ```
 
-Quality gates:
+Everything else in `.env.example` is optional. A service without credentials is shown as not set up, never imitated. For video, run a local LiveKit server and set `LIVEKIT_*`.
+
+`DEMO_MODE_ENABLED=true` adds a shared sample account to the sign-in page. Never use it in production.
+
+## Check it
 
 ```bash
-npm run typecheck  # tsc --noEmit (strict)
-npm run lint       # ESLint 9 flat config (next/core-web-vitals + typescript)
-npm run build      # production build (also type-checks)
-npm start          # serve the production build
+npm run typecheck
+npm run lint
+npm run test:pure         # no database needed
+npm test                  # needs TEST_DATABASE_URL, a throwaway Postgres
+npm run check:secrets
+npm run check:audit
 ```
 
-## Project structure
+## Documents
 
-```
-src/
-├── app/                     # App Router routes (see docs/ARCHITECTURE.md)
-│   ├── (marketing)/         # Public website — landing page
-│   ├── (auth)/              # Split-screen auth screens
-│   ├── onboarding/          # Six-step wizard
-│   └── (app)/               # Authenticated shell + all module routes
-├── components/
-│   ├── ui/                  # Design system primitives (button, dialog, …)
-│   ├── marketing/           # Landing sections and product previews
-│   ├── auth/                # Auth forms and shared auth chrome
-│   ├── onboarding/          # Wizard + step components
-│   ├── app/                 # App shell (sidebar, topbar, command menu, …)
-│   ├── modules/             # Per-module page views
-│   ├── settings/            # Settings views
-│   └── shared/              # Logo and other cross-surface pieces
-└── lib/                     # Routes, config, validation, preferences, auth boundary
-docs/
-├── ARCHITECTURE.md          # Route map, component inventory, design tokens
-└── PHASE-1-REPORT.md        # Delivery report: verification results, limitations
-scripts/                     # QA helper scripts (screenshots, functional checks)
-```
-
-## The eight modules
-
-| Module                        | Route                    |
-| ----------------------------- | ------------------------ |
-| Home & Today                  | `/home`                  |
-| Universal Inbox               | `/inbox`                 |
-| Calendar & Scheduling         | `/calendar`              |
-| Meetings & Video              | `/meetings`              |
-| Meeting Workspace (contextual)| `/meetings/[id]`         |
-| AI Intelligence & Memory      | `/memory`                |
-| People & Relationships        | `/people`                |
-| Organization & Settings       | `/settings/*`            |
-
-## Honest-by-design notes
-
-- **No fake data.** Module shells use designed empty states that explain what will arrive —
-  nothing on an app screen pretends to be live information.
-- **Auth boundary.** `src/lib/auth.ts` defines the `AuthGateway` interface with an explicit
-  not-configured implementation; the auth screens show a truthful preview notice instead of
-  faking sessions. Wire a real backend by swapping that export.
-- **Local persistence.** Onboarding drafts, workspace preferences, notification choices, and
-  the sidebar state persist to `localStorage` on this device — clearly labeled in the UI —
-  until backend services ship.
-- **Integrations are planned, not claimed.** Gmail, Outlook, Google Calendar, Zoom, Google
-  Meet, Microsoft Teams, and Slack are labeled "Planned" everywhere they appear.
+| | |
+|---|---|
+| [FEATURES.md](FEATURES.md) | Every feature, and whether it was proven |
+| [PROJECT_ARCHITECTURE.md](PROJECT_ARCHITECTURE.md) | How it is built |
+| [DATABASE.md](DATABASE.md) | Tables, access rules, migrations |
+| [SECURITY.md](SECURITY.md) | Protection, known gaps, reporting |
+| [EMAIL_AND_INTEGRATIONS.md](EMAIL_AND_INTEGRATIONS.md) | Outside services and how to set them up |
+| [DEPLOYMENT.md](DEPLOYMENT.md) | Hosting, settings, releasing, going back |
+| [OPERATIONS_AND_RECOVERY.md](OPERATIONS_AND_RECOVERY.md) | Monitoring, backups, incidents |
+| [TESTING.md](TESTING.md) | The checks and how to run them |
+| [RELEASE_NOTES.md](RELEASE_NOTES.md) | What changed |
+| [docs/](docs) | Design system, tenancy, scheduling, AI memory, certification |

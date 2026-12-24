@@ -4,6 +4,7 @@
  * Client-safe: types and constants only, no server imports. String columns in
  * the database are validated against these unions at every boundary.
  */
+import { daysAway, showTime } from "@/lib/display-clock";
 
 /* ─── Providers & accounts ────────────────────────────────────────────────── */
 
@@ -48,7 +49,7 @@ export const INBOX_VIEW_IDS: readonly InboxViewId[] = [
 ];
 
 export const VIEW_LABELS: Record<InboxViewId, string> = {
-  all: "All Inbox",
+  all: "Inbox",
   priority: "Priority",
   unread: "Unread",
   starred: "Starred",
@@ -64,7 +65,7 @@ export const VIEW_LABELS: Record<InboxViewId, string> = {
 
 export type ComposeKind = "to" | "reply" | "reply-all" | "forward";
 
-export type DraftState = "draft" | "scheduled" | "sending" | "sent" | "failed";
+export type DraftState = "draft" | "scheduled" | "sending" | "sent" | "failed" | "unconfirmed";
 
 /* ─── Intelligence ────────────────────────────────────────────────────────── */
 
@@ -163,8 +164,20 @@ export interface ConversationListItem {
   priorityOverride: "boost" | "mute" | null;
   lastMessageAt: string; // ISO
   messageCount: number;
+  snoozedUntil: string | null;
   openFollowUps: number;
   suggestedFollowUps: number;
+  /** An AI summary of the current version exists and opens without a new request. */
+  hasSummary: boolean;
+  /** Search only: where the match was found when subject and sender don't show it. */
+  match: { source: "message" | "attachment" | "person"; text: string } | null;
+}
+
+export interface LinkedMeetingView {
+  id: string;
+  title: string;
+  startUtc: string;
+  status: string;
 }
 
 export interface ConversationDetail {
@@ -187,6 +200,10 @@ export interface ConversationDetail {
   relatedContacts: ContactView[];
   /** Authorized previous interactions with the same counterparty. */
   relatedConversations: { id: string; subject: string; snippet: string; lastMessageAt: string }[];
+  linkedMeetings: LinkedMeetingView[];
+  /** AI results already stored for this version: shown without a new request. */
+  readySummaries: AiSummaryKind[];
+  accountStatus: AccountStatus;
   sourceVersion: string;
   lastSyncAt: string | null;
 }
@@ -200,6 +217,8 @@ export interface FollowUpView {
   status: FollowUpStatus;
   conversationId: string | null;
   conversationSubject: string | null;
+  completionNotes: string | null;
+  completedAt: string | null;
 }
 
 export interface ContactView {
@@ -221,6 +240,8 @@ export interface AccountView {
   isDevelopment: boolean;
   lastSyncAt: string | null;
   lastSyncError: string | null;
+  /** The first synchronization has not finished yet. */
+  isImporting: boolean;
   unreadCount: number;
   conversationCount: number;
 }
@@ -235,6 +256,10 @@ export interface DraftView {
   state: DraftState;
   composeKind: ComposeKind;
   conversationId: string | null;
+  replyToMessageId: string | null;
+  accountId: string;
+  /** Why the last send attempt failed or could not be confirmed. */
+  errorMessage: string | null;
   updatedAt: string;
   scheduledAt: string | null;
 }
@@ -260,16 +285,17 @@ export function isInboxViewId(value: string): value is InboxViewId {
 /** Compact relative time for list rows — same logic server and client. */
 export function formatRelativeTime(iso: string, now: Date = new Date()): string {
   const date = new Date(iso);
-  const diffMs = now.getTime() - date.getTime();
-  const minutes = Math.floor(diffMs / 60_000);
+  const minutes = Math.floor((now.getTime() - date.getTime()) / 60_000);
   if (minutes < 1) return "now";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24 && date.getDate() === now.getDate()) return `${hours}h`;
-  const days = Math.floor(hours / 24);
-  if (days === 1) return "yesterday";
-  if (days < 7) return `${days}d`;
-  return date.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  // Calendar-day difference (not 24h blocks): last night is "yesterday", not "0d".
+  const dayDiff = -daysAway(date, now.getTime());
+  if (dayDiff <= 0) {
+    if (minutes < 60) return `${minutes}m`;
+    return `${Math.floor(minutes / 60)}h`;
+  }
+  if (dayDiff === 1) return "yesterday";
+  if (dayDiff < 7) return showTime(date, { weekday: "short" });
+  return showTime(date, { month: "short", day: "numeric" });
 }
 
 export function formatBytes(bytes: number): string {

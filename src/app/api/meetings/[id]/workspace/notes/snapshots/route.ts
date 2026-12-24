@@ -1,37 +1,17 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/server/db";
-import {
-  resolveWorkspaceViewer,
-  resolveWorkspaceAccess,
-  WorkspaceAccessError,
-} from "@/lib/server/meetings/workspace-access";
+import { resolveWorkspaceAccess, resolveWorkspaceViewer, workspaceErrorResponse } from "@/lib/server/meetings/workspace-access";
+import { parseJson } from "@/lib/server/meetings/workspace-dto";
 
-/**
- * Note snapshot metadata — powers version history. Private docs serve only
- * their owner's snapshots; guests never see any.
- */
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
+/** GET — saved versions of the shared notes, or of the caller's own private ones. */
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const viewer = await resolveWorkspaceViewer();
-    const permissions = await resolveWorkspaceAccess(meetingRecordId, viewer);
-    const visibility =
-      new URL(_request.url).searchParams.get("visibility") === "private" ? "private" : "shared";
-    if (visibility === "private" && permissions.isGuest) {
-      return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
-    }
-    const doc = await prisma.meetingNoteDoc.findFirst({
-      where:
-        visibility === "shared"
-          ? { meetingRecordId, visibility: "shared" }
-          : { meetingRecordId, visibility: "private", ownerId: permissions.actorId },
-    });
-    if (!doc) return NextResponse.json({ ok: true, snapshots: [] });
+    const { id } = await params;
+    const permissions = await resolveWorkspaceAccess(id, await resolveWorkspaceViewer());
+    if (permissions.isGuest) return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
+    const isPrivate = new URL(request.url).searchParams.get("visibility") === "private";
     const snapshots = await prisma.meetingNoteSnapshot.findMany({
-      where: { docId: doc.id },
+      where: { doc: { meetingRecordId: id, ...(isPrivate ? { visibility: "private", ownerId: permissions.actorId } : { visibility: "shared" }) } },
       orderBy: { createdAt: "desc" },
       take: 30,
     });
@@ -42,14 +22,10 @@ export async function GET(
         label: snapshot.label,
         savedByName: snapshot.savedByName,
         createdAt: snapshot.createdAt.toISOString(),
-        blocks: (JSON.parse(snapshot.blocksJson) as unknown[]).length,
+        blocks: parseJson<unknown[]>(snapshot.blocksJson, []).length,
       })),
     });
   } catch (error) {
-    if (error instanceof WorkspaceAccessError) {
-      const status = error.code === "not-found" ? 404 : 403;
-      return NextResponse.json({ ok: false, code: error.code }, { status });
-    }
-    return NextResponse.json({ ok: false }, { status: 500 });
+    return workspaceErrorResponse(error);
   }
 }

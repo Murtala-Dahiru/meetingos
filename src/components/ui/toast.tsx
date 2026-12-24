@@ -13,6 +13,8 @@ export interface ToastOptions {
   variant?: ToastVariant;
   /** Auto-dismiss delay in ms. Default 5000. */
   duration?: number;
+  /** One short follow-up, such as Undo. Always offer it elsewhere too. */
+  action?: { label: string; onClick: () => void };
 }
 
 interface ToastRecord {
@@ -21,6 +23,7 @@ interface ToastRecord {
   description?: string;
   variant: ToastVariant;
   duration: number;
+  action?: ToastOptions["action"];
 }
 
 interface ToastContextValue {
@@ -50,6 +53,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
         description: options.description,
         variant: options.variant ?? "default",
         duration: options.duration ?? 5000,
+        action: options.action,
       },
     ]);
   }, []);
@@ -82,7 +86,7 @@ const variantIcons: Partial<Record<ToastVariant, React.ComponentType<{ className
 const variantIconClass: Record<ToastVariant, string> = {
   default: "",
   success: "text-success-600",
-  danger: "text-danger-600",
+  danger: "text-danger-700",
   info: "text-info-600",
 };
 
@@ -116,6 +120,15 @@ function ToastItem({
           </ToastPrimitive.Description>
         ) : null}
       </div>
+      {record.action ? (
+        <ToastPrimitive.Action
+          altText={record.action.label}
+          onClick={record.action.onClick}
+          className="-my-1 rounded-md px-2 py-1 text-sm font-medium text-brand-700 transition-colors hover:bg-surface-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
+        >
+          {record.action.label}
+        </ToastPrimitive.Action>
+      ) : null}
       <ToastPrimitive.Close
         className="rounded-md p-1 text-subtle-foreground transition-colors hover:bg-surface-strong hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
         aria-label="Dismiss notification"

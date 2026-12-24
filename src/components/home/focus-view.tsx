@@ -2,178 +2,100 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { Check, ExternalLink, Minimize2, Pause, Play, RotateCcw } from "lucide-react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { Check, ExternalLink, Pause, Play, RotateCcw, X } from "lucide-react";
+import { useHome } from "@/components/home/use-home";
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
-import type { PriorityItem } from "@/lib/server/home/priorities";
+import { SegmentedControl } from "@/components/ui/segmented";
+import type { Commitment } from "@/lib/home/model";
 
 /**
- * Focus view — one commitment, a timer, and nothing else. A mode of Home,
- * not a module: exiting returns to the standard layout. The timer is local
- * and unobtrusive (no streaks, no scores, no monitoring).
+ * One commitment, a timer, and nothing else. A mode of Home, not a module.
+ * The timer stays on this device: no streaks, no scores, nothing recorded.
  */
 
-const PRESETS = [15, 25, 45];
+const LENGTHS = ["15", "25", "45"] as const;
+const ROUND = 2 * Math.PI * 46;
 
-export function FocusView({
-  item,
-  timeZone,
-  onExit,
-  onComplete,
-  completing,
-}: {
-  item: PriorityItem;
-  timeZone: string;
-  onExit: () => void;
-  onComplete: () => void;
-  completing: boolean;
-}) {
-  const [presetMinutes, setPresetMinutes] = React.useState(25);
-  const [secondsLeft, setSecondsLeft] = React.useState(25 * 60);
-  const [running, setRunning] = React.useState(true);
-  const [finished, setFinished] = React.useState(false);
+export function FocusView({ item, busy, onExit, onComplete }: { item: Commitment; busy: boolean; onExit: () => void; onComplete: () => void }) {
+  const { clock } = useHome();
+  const [length, setLength] = React.useState<(typeof LENGTHS)[number]>("25");
+  // The end is a moment, so a sleeping tab doesn't stretch the session.
+  const [timer, setTimer] = React.useState<{ left: number; endsAt: number | null }>({ left: 25 * 60_000, endsAt: null });
+  const total = Number(length) * 60_000;
+  const start = (left: number) => setTimer({ left, endsAt: Date.now() + left });
 
   React.useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onExit();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [onExit]);
-
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the clock starts when the view is on screen
+    setTimer({ left: 25 * 60_000, endsAt: Date.now() + 25 * 60_000 });
+  }, []);
   React.useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => {
-      setSecondsLeft((current) => {
-        if (current <= 1) {
-          setRunning(false);
-          setFinished(true);
-          return 0;
-        }
-        return current - 1;
-      });
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [running]);
+    if (timer.endsAt === null) return;
+    const { endsAt } = timer;
+    const tick = window.setInterval(() => {
+      const left = endsAt - Date.now();
+      setTimer(left <= 0 ? { left: 0, endsAt: null } : { left, endsAt });
+    }, 500);
+    return () => window.clearInterval(tick);
+  }, [timer]);
 
-  const choosePreset = (minutes: number) => {
-    setPresetMinutes(minutes);
-    setSecondsLeft(minutes * 60);
-    setRunning(true);
-    setFinished(false);
-  };
-
-  const minutes = Math.floor(secondsLeft / 60);
-  const seconds = secondsLeft % 60;
-  const progress = 1 - secondsLeft / (presetMinutes * 60);
-
-  const dueLabel = item.dueAt
-    ? new Intl.DateTimeFormat("en-US", { timeZone, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(item.dueAt))
-    : "No due date";
-
+  const seconds = Math.ceil(timer.left / 1000);
+  const over = timer.left <= 0;
+  const running = timer.endsAt !== null;
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-background/95 backdrop-blur-sm" role="dialog" aria-modal="true" aria-label="Focus mode">
-      {/* Minimal chrome */}
-      <div className="flex items-center justify-between px-4 py-3 sm:px-6">
-        <p className="text-xs font-medium uppercase tracking-widest text-subtle-foreground">Focus</p>
-        <Button variant="ghost" size="sm" onClick={onExit}>
-          <Minimize2 className="size-3.5" aria-hidden="true" />
-          Exit focus
-          <kbd className="ml-1 rounded border bg-surface px-1.5 text-[10px]">Esc</kbd>
-        </Button>
-      </div>
-
-      <div className="flex flex-1 flex-col items-center justify-center gap-8 px-4 pb-16">
-        <div className="max-w-xl text-center">
-          <h2 className="text-balance text-2xl font-semibold tracking-tight text-foreground">{item.title}</h2>
-          <p className="mt-2 text-sm text-muted-foreground">
-            {item.sourceLabel} · due {dueLabel} · {item.ownerName}
-          </p>
-          <Link
-            href={item.href}
-            className="mt-3 inline-flex items-center gap-1 text-sm font-medium text-brand-700 underline-offset-4 hover:underline"
-          >
-            Open source
-            <ExternalLink className="size-3.5" aria-hidden="true" />
-          </Link>
-        </div>
-
-        {/* Timer */}
-        <div className="flex flex-col items-center gap-5">
-          <div className="relative flex size-56 items-center justify-center">
-            <svg viewBox="0 0 100 100" className="absolute inset-0 -rotate-90" aria-hidden="true">
-              <circle cx="50" cy="50" r="46" fill="none" strokeWidth="3" className="stroke-border" />
-              <circle
-                cx="50"
-                cy="50"
-                r="46"
-                fill="none"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeDasharray={`${2 * Math.PI * 46}`}
-                strokeDashoffset={`${2 * Math.PI * 46 * (1 - progress)}`}
-                className="stroke-brand-500 transition-[stroke-dashoffset] duration-1000 ease-linear"
-              />
-            </svg>
-            <div className="text-center">
-              <p className={cn("text-5xl font-light tabular-nums tracking-tight", finished ? "text-brand-600" : "text-foreground")}>
-                {String(minutes).padStart(2, "0")}:{String(seconds).padStart(2, "0")}
-              </p>
-              <p className="mt-1 text-xs text-subtle-foreground">{finished ? "Session complete" : running ? "Focusing" : "Paused"}</p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => (finished ? choosePreset(presetMinutes) : setRunning((r) => !r))}
-            >
-              {finished ? (
-                <>
-                  <RotateCcw className="size-3.5" aria-hidden="true" />
-                  Again
-                </>
-              ) : running ? (
-                <>
-                  <Pause className="size-3.5" aria-hidden="true" />
-                  Pause
-                </>
-              ) : (
-                <>
-                  <Play className="size-3.5" aria-hidden="true" />
-                  Resume
-                </>
-              )}
+    <DialogPrimitive.Root open onOpenChange={(next) => !next && onExit()}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Content aria-describedby={undefined} className="fixed inset-0 z-50 flex animate-fade-in flex-col overflow-y-auto bg-background outline-none">
+          <div className="flex items-center justify-between px-4 py-3 sm:px-6">
+            <p className="text-caption font-medium text-muted-foreground">Focus</p>
+            <Button variant="ghost" size="sm" className="max-sm:h-11" onClick={onExit}>
+              <X aria-hidden="true" /> Leave focus
             </Button>
-            <div className="flex rounded-lg border bg-surface p-0.5" role="group" aria-label="Session length">
-              {PRESETS.map((preset) => (
-                <button
-                  key={preset}
-                  type="button"
-                  onClick={() => choosePreset(preset)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                    presetMinutes === preset ? "bg-brand-600 text-white" : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {preset}m
-                </button>
-              ))}
-            </div>
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <Button variant="primary" onClick={onComplete} disabled={completing || !item.canComplete}>
-            <Check className="size-4" aria-hidden="true" />
-            {completing ? "Marking complete…" : "Mark complete"}
-          </Button>
-          {!item.canComplete ? (
-            <p className="text-xs text-subtle-foreground">This item needs a decision in its source module.</p>
-          ) : null}
-        </div>
-      </div>
-    </div>
+          <div className="flex flex-1 flex-col items-center justify-center gap-8 px-4 pb-16">
+            <div className="max-w-xl text-center">
+              <DialogPrimitive.Title className="text-balance text-title-2 font-semibold text-foreground">{item.title}</DialogPrimitive.Title>
+              <p className="mt-2 text-body text-muted-foreground">{[item.from, item.dueAt ? `due ${clock.when(item.dueAt)}` : null].filter(Boolean).join(", ")}</p>
+              <Link href={item.href} className="mt-3 inline-flex items-center gap-1 text-body font-medium text-brand-700 underline-offset-4 hover:underline">
+                Open it <ExternalLink className="size-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+            <div className="relative flex size-56 items-center justify-center">
+              <svg viewBox="0 0 100 100" className="absolute inset-0 -rotate-90" aria-hidden="true">
+                <circle cx="50" cy="50" r="46" fill="none" strokeWidth="3" className="stroke-border" />
+                <circle cx="50" cy="50" r="46" fill="none" strokeWidth="3" strokeLinecap="round" strokeDasharray={ROUND} strokeDashoffset={ROUND * Math.min(1, timer.left / total)} className="stroke-brand-600" />
+              </svg>
+              <div className="text-center">
+                <p role="timer" className="text-5xl font-light tabular-nums tracking-tight text-foreground">
+                  {String(Math.floor(seconds / 60)).padStart(2, "0")}:{String(seconds % 60).padStart(2, "0")}
+                </p>
+                <p className="mt-1 text-caption text-muted-foreground" aria-live="polite">
+                  {over ? "Time is up" : running ? "Focusing" : "Paused"}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button variant="outline" size="sm" className="max-sm:h-11" onClick={() => (over ? start(total) : running ? setTimer({ left: timer.left, endsAt: null }) : start(timer.left))}>
+                {over ? <RotateCcw aria-hidden="true" /> : running ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+                {over ? "Again" : running ? "Pause" : "Resume"}
+              </Button>
+              <SegmentedControl
+                size="sm"
+                aria-label="Minutes"
+                options={LENGTHS.map((value) => ({ value, label: `${value} min` }))}
+                value={length}
+                onValueChange={(value) => {
+                  setLength(value);
+                  start(Number(value) * 60_000);
+                }}
+              />
+            </div>
+            <Button variant="primary" className="max-sm:h-11" loading={busy} onClick={onComplete}>
+              {busy ? null : <Check aria-hidden="true" />} Mark done
+            </Button>
+          </div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
   );
 }

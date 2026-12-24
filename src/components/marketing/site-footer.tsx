@@ -1,29 +1,34 @@
 import Link from "next/link";
 import { Logo } from "@/components/shared/logo";
-import { Badge } from "@/components/ui/badge";
 import { routes } from "@/lib/routes";
 
-const productLinks = [
-  { label: "Capabilities", href: "#product" },
-  { label: "Universal Inbox", href: "#inbox" },
-  { label: "Video meetings", href: "#meetings" },
-  { label: "AI Memory", href: "#memory" },
-  { label: "Integrations", href: "#integrations" },
-  { label: "Pricing", href: "#pricing" },
-];
-
-const workspaceLinks = [
-  { label: "Explore the workspace", href: routes.app.home },
-  { label: "Onboarding tour", href: routes.onboarding },
-  { label: "Sign in", href: routes.signIn },
-  { label: "Create account", href: routes.signUp },
-];
-
-const aboutLinks = [
-  { label: "How MeetingOS works", href: "#how-it-works" },
-  { label: "Conversation Continuity", href: "#continuity" },
-  { label: "Security & privacy", href: "#security" },
-  { label: "FAQ", href: "#faq" },
+const groups = [
+  {
+    title: "Product",
+    links: [
+      { label: "Follow one meeting", href: "/#product" },
+      { label: "Features", href: "/#features" },
+      { label: "Solutions", href: "/#solutions" },
+      { label: "Questions", href: "/#faq" },
+    ],
+  },
+  {
+    title: "Account",
+    links: [
+      { label: "Get started", href: routes.signUp },
+      { label: "Sign in", href: routes.signIn },
+      { label: "Support", href: routes.support },
+    ],
+  },
+  {
+    title: "Trust",
+    links: [
+      { label: "Security", href: "/#security" },
+      { label: "Privacy notice", href: routes.privacy },
+      { label: "Terms of service", href: routes.terms },
+      { label: "Cookies", href: routes.cookies },
+    ],
+  },
 ];
 
 function FooterLink({ label, href }: { label: string; href: string }) {
@@ -44,43 +49,29 @@ function FooterLink({ label, href }: { label: string; href: string }) {
 export function SiteFooter() {
   return (
     <footer className="border-t bg-surface">
-      <div className="mx-auto w-full max-w-6xl px-6 py-14 lg:px-8">
+      <div className="mx-auto w-full max-w-[1200px] px-6 py-14 lg:px-8">
         <div className="grid gap-10 lg:grid-cols-[1.4fr_1fr_1fr_1fr]">
           <div className="max-w-xs">
             <Logo />
             <p className="mt-4 text-sm leading-relaxed text-muted-foreground">
-              The professional communication and meeting operating system. Every conversation,
-              meeting, and relationship — in one workspace.
+              One workspace for chat, meetings, scheduling and the people you work with.
             </p>
-            <div className="mt-5">
-              <Badge variant="warning">In active development</Badge>
-            </div>
           </div>
-          <nav aria-label="Product" className="grid content-start gap-3">
-            <p className="text-sm font-semibold text-foreground">Product</p>
-            {productLinks.map((link) => (
-              <FooterLink key={link.href} label={link.label} href={link.href} />
-            ))}
-          </nav>
-          <nav aria-label="Workspace" className="grid content-start gap-3">
-            <p className="text-sm font-semibold text-foreground">Workspace</p>
-            {workspaceLinks.map((link) => (
-              <FooterLink key={link.href} label={link.label} href={link.href} />
-            ))}
-          </nav>
-          <nav aria-label="Learn" className="grid content-start gap-3">
-            <p className="text-sm font-semibold text-foreground">Learn</p>
-            {aboutLinks.map((link) => (
-              <FooterLink key={link.href} label={link.label} href={link.href} />
-            ))}
-          </nav>
+          {groups.map((group) => (
+            <nav key={group.title} aria-label={group.title} className="grid content-start gap-3">
+              <p className="text-sm font-semibold text-foreground">{group.title}</p>
+              {group.links.map((link) => (
+                <FooterLink key={link.href} label={link.label} href={link.href} />
+              ))}
+            </nav>
+          ))}
         </div>
         <div className="mt-12 flex flex-col gap-3 border-t pt-6 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-xs text-subtle-foreground">
-            © {new Date().getFullYear()} MeetingOS. All rights reserved.
+            © {new Date().getFullYear()} MeetingOS
           </p>
           <p className="text-xs text-subtle-foreground">
-            Privacy policy and terms of service will be published at launch.
+            Early access
           </p>
         </div>
       </div>

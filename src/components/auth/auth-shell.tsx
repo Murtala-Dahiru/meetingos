@@ -15,7 +15,7 @@ export function AuthShell({
   footer?: React.ReactNode;
 }) {
   return (
-    <div className="w-full max-w-sm">
+    <div className="w-full max-w-[360px]">
       <Link
         href={routes.home}
         aria-label="MeetingOS home"
@@ -23,7 +23,7 @@ export function AuthShell({
       >
         <Logo />
       </Link>
-      <h1 className="text-display-sm font-semibold tracking-tight text-foreground">{title}</h1>
+      <h1 className="text-[26px] font-semibold leading-tight tracking-[-0.025em] text-foreground">{title}</h1>
       {description ? (
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{description}</p>
       ) : null}

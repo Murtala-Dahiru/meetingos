@@ -1,70 +1,33 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
-import { commitImport, parseCsv, planImport } from "@/lib/server/people/import-export";
+import { isAddressBook, markImported } from "@/lib/server/people/address-books";
+import { readBody, refuse, signedIn } from "@/lib/server/people/http";
+import { commitImport, guessMapping, IMPORT_FIELDS, IMPORT_SOURCES, MAX_ROWS, parsePeople, planImport } from "@/lib/server/people/import-export";
 
-/**
- * CSV import — two-phase: "plan" (parse + validate + duplicate-check, nothing
- * written) then "commit" (apply with the user-confirmed mode). Nothing is
- * ever silently overwritten.
- */
+export const maxDuration = 300;
 
-const planSchema = z.object({
-  action: z.literal("plan"),
-  csv: z.string().min(1).max(2_000_000),
-  mapping: z.object({
-    name: z.string().default(""),
-    email: z.string().default(""),
-    title: z.string().optional(),
-    organization: z.string().optional(),
-    phone: z.string().optional(),
-    location: z.string().optional(),
-  }),
+const schema = z.object({
+  /** "read" returns the columns, "plan" what would happen, "commit" does it. */
+  action: z.enum(["read", "plan", "commit"]),
+  csv: z.string().min(1, "The file is empty.").max(2_000_000, "The file is larger than 2 MB."),
+  mapping: z.partialRecord(z.enum(IMPORT_FIELDS), z.number().int().min(0).max(200)).default({}),
+  mode: z.enum(["new-only", "fill", "replace"]).default("fill"),
+  source: z.enum(IMPORT_SOURCES).default("import"),
 });
-
-const commitSchema = z.object({
-  action: z.literal("commit"),
-  csv: z.string().min(1).max(2_000_000),
-  mapping: planSchema.shape.mapping,
-  mode: z.enum(["new-only", "new-and-update"]),
-});
-
-const schema = z.union([planSchema, commitSchema]);
 
 export async function POST(request: Request) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-import:${user.id}`, 12, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-
-  const parsed = schema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return NextResponse.json({ ok: false, message: "Invalid import request." }, { status: 400 });
-
-  const parsedCsv = parseCsv(parsed.data.csv, 500);
-  if (!parsedCsv.rows.length) {
-    return NextResponse.json({ ok: false, message: "No data rows found in the file." }, { status: 400 });
-  }
-  if (!parsed.data.mapping.email) {
-    return NextResponse.json({ ok: false, message: "Map at least the email column first." }, { status: 400 });
-  }
-
-  if (parsed.data.action === "plan") {
-    const rows = await planImport(user.id, parsed.data.mapping, parsedCsv.rows);
-    return NextResponse.json({
-      ok: true,
-      headers: parsedCsv.headers,
-      rows,
-      summary: {
-        total: rows.length,
-        new: rows.filter((r) => r.status === "valid-new").length,
-        updates: rows.filter((r) => r.status === "valid-update").length,
-        invalid: rows.filter((r) => r.status === "invalid").length,
-        inFileDuplicates: rows.filter((r) => r.status === "duplicate-in-file").length,
-      },
-    });
-  }
-
-  const result = await commitImport(user.id, parsed.data.mapping, parsedCsv.rows, parsed.data.mode);
+  const { user, denied } = await signedIn("people-import", 20);
+  if (denied) return denied;
+  const body = await readBody(request, schema);
+  if (body.denied) return body.denied;
+  const { action, csv, mapping, mode, source } = body.data;
+  const [headers, ...rows] = parsePeople(csv);
+  if (!headers || rows.length === 0) return refuse(400, "The file needs a header line and at least one person.", "invalid");
+  if (rows.length > MAX_ROWS) return refuse(400, `The file has ${rows.length} people. Import at most ${MAX_ROWS} at a time.`, "invalid");
+  if (action === "read") return NextResponse.json({ ok: true, headers, sample: rows.slice(0, 3), total: rows.length, mapping: guessMapping(headers) });
+  if (mapping.email === undefined) return refuse(400, "Choose the column with the email address.", "invalid");
+  if (action === "plan") return NextResponse.json({ ok: true, rows: (await planImport(user.id, user.email, rows, mapping)).map((item) => item.row) });
+  const result = await commitImport(user.id, user.email, rows, mapping, mode, source);
+  if (isAddressBook(source)) await markImported(user.id, source);
   return NextResponse.json({ ok: true, result });
 }

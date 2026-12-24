@@ -12,6 +12,7 @@
 import * as React from "react";
 import {
   BarChart3,
+  Check,
   Circle,
   CircleHelp,
   FileText,
@@ -26,10 +27,10 @@ import {
   Plus,
   Presentation,
   SquareParking,
-  ThumbsUp,
   Timer,
   User,
   Vote,
+  X,
 } from "lucide-react";
 import {
   Chip,
@@ -37,8 +38,10 @@ import {
   IconButton,
   MiniInput,
   PanelHeader,
+  useNow,
 } from "@/components/workspace/panel-primitives";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
+import { showTime } from "@/lib/display-clock";
 import type { PollDTO, ParkingItemDTO, QuestionDTO } from "@/lib/workspace/protocol";
 
 // ---------------------------------------------------------------------------
@@ -70,7 +73,7 @@ export function PollsPanel() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {polls.length === 0 ? (
           <EmptyHint icon={<Vote className="size-7" aria-hidden="true" />}>
-            No polls yet. A poll result never becomes a decision by itself — it informs one.
+            No polls yet. A poll helps the room decide; it doesn&apos;t make the decision.
           </EmptyHint>
         ) : (
           <div className="divide-y">
@@ -92,9 +95,10 @@ export function PollsPanel() {
 
 function PollRow({ poll }: { poll: PollDTO }) {
   const { state, mutate } = useWorkspace();
+  const now = useNow();
   const canVote = state.permissions.canVote && poll.status === "open";
   const maxCount = Math.max(1, ...poll.results.map((result) => result.count));
-  const deadlinePassed = poll.deadlineAt !== null && new Date(poll.deadlineAt).getTime() < Date.now();
+  const deadlinePassed = poll.deadlineAt !== null && new Date(poll.deadlineAt).getTime() < now;
 
   return (
     <div className="px-3 py-2.5">
@@ -110,7 +114,7 @@ function PollRow({ poll }: { poll: PollDTO }) {
             by {poll.createdByName}
             {poll.anonymous ? " · anonymous" : ""}
             {poll.deadlineAt && poll.status === "open"
-              ? ` · closes ${deadlinePassed ? "any moment" : new Date(poll.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`
+              ? ` · closes ${deadlinePassed ? "any moment" : showTime(poll.deadlineAt, { hour: "2-digit", minute: "2-digit" })}`
               : ""}
             {poll.totalVotes > 0 ? ` · ${poll.totalVotes} vote${poll.totalVotes > 1 ? "s" : ""}` : ""}
           </p>
@@ -129,21 +133,21 @@ function PollRow({ poll }: { poll: PollDTO }) {
                         className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                           mine
                             ? "border-brand-600 bg-brand-600 text-white"
-                            : "border-slate-200 text-foreground hover:border-brand-400 hover:text-brand-700"
+                            : "border-border text-foreground hover:border-brand-400 hover:text-brand-700"
                         }`}
                       >
                         {option?.label ?? result.optionId}
                       </button>
                     ) : (
                       <span
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${mine ? "bg-brand-600 text-white" : "bg-muted text-foreground"}`}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${mine ? "bg-brand-600 text-white" : "bg-surface-strong text-foreground"}`}
                       >
                         {option?.label ?? result.optionId}
                       </span>
                     )}
-                    <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-muted">
+                    <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-strong">
                       <div
-                        className={`h-full rounded-full ${mine ? "bg-brand-500" : "bg-slate-400"}`}
+                        className={`h-full rounded-full ${mine ? "bg-brand-500" : "bg-subtle-foreground"}`}
                         style={{ width: `${(result.count / maxCount) * 100}%` }}
                       />
                     </div>
@@ -160,7 +164,7 @@ function PollRow({ poll }: { poll: PollDTO }) {
             <button
               type="button"
               onClick={() => void mutate({ type: "poll.close", pollId: poll.id })}
-              className="mt-2 rounded-md border px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-muted"
+              className="mt-2 rounded-md border px-2 py-1 text-[11px] font-medium text-muted-foreground hover:bg-surface-strong"
             >
               Close poll
             </button>
@@ -181,7 +185,7 @@ function CreatePollForm({ onDone }: { onDone: () => void }) {
   async function create() {
     const trimmed = question.trim();
     if (!trimmed) return;
-    await mutate({
+    const outcome = await mutate({
       type: "poll.create",
       question: trimmed,
       kind,
@@ -196,11 +200,11 @@ function CreatePollForm({ onDone }: { onDone: () => void }) {
           : [],
       anonymous,
     });
-    onDone();
+    if (outcome.ok) onDone();
   }
 
   return (
-    <div className="space-y-2 border-b bg-slate-50/60 px-3 py-3">
+    <div className="space-y-2 border-b bg-surface/60 px-3 py-3">
       <MiniInput
         autoFocus
         value={question}
@@ -215,7 +219,7 @@ function CreatePollForm({ onDone }: { onDone: () => void }) {
         </label>
         <label className="flex items-center gap-1.5">
           <input type="radio" checked={kind === "multiple"} onChange={() => setKind("multiple")} className="accent-brand-600" />
-          Multiple choice
+          Own options
         </label>
         <label className="ml-auto flex items-center gap-1.5 text-muted-foreground">
           <input type="checkbox" checked={anonymous} onChange={(event) => setAnonymous(event.target.checked)} className="accent-brand-600" />
@@ -232,14 +236,14 @@ function CreatePollForm({ onDone }: { onDone: () => void }) {
         />
       ) : null}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onDone} className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-muted">
+        <button type="button" onClick={onDone} className="rounded-md px-2.5 py-1.5 text-xs font-medium text-muted-foreground hover:bg-surface-strong">
           Cancel
         </button>
         <button
           type="button"
           onClick={() => void create()}
           disabled={!question.trim()}
-          className="rounded-md bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-500 disabled:opacity-50"
+          className="rounded-md bg-ink px-3 py-1.5 text-xs font-semibold text-ink-foreground hover:bg-ink-hover disabled:opacity-50"
         >
           Open poll
         </button>
@@ -262,8 +266,8 @@ export function QuestionsPanel() {
   async function ask() {
     const trimmed = text.trim();
     if (!trimmed) return;
-    setText("");
-    await mutate({ type: "question.ask", text: trimmed, agendaItemId: null });
+    const outcome = await mutate({ type: "question.ask", text: trimmed, agendaItemId: state.workspace.activeAgendaItemId });
+    if (outcome.ok) setText("");
   }
 
   return (
@@ -281,7 +285,7 @@ export function QuestionsPanel() {
             onKeyDown={(event) => {
               if (event.key === "Enter") void ask();
             }}
-            placeholder="Ask a question — it joins the queue…"
+            placeholder="Ask a question"
             maxLength={500}
           />
           <IconButton label="Submit question" tone="brand" onClick={() => void ask()}>
@@ -292,7 +296,7 @@ export function QuestionsPanel() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {questions.length === 0 ? (
           <EmptyHint icon={<HelpCircle className="size-7" aria-hidden="true" />}>
-            No questions yet. Anonymous queue anxiety-free: ask here instead of interrupting.
+            No questions yet. Ask here without interrupting; everyone sees the question with your name.
           </EmptyHint>
         ) : (
           <ul className="divide-y">
@@ -308,7 +312,7 @@ export function QuestionsPanel() {
 
 function QuestionRow({ question }: { question: QuestionDTO }) {
   const { state, mutate } = useWorkspace();
-  const mine = question.authorName === state.permissions.actorName;
+  const mine = question.authorId === state.permissions.actorId;
   const canManage = mine || state.permissions.isFacilitator;
 
   return (
@@ -318,7 +322,7 @@ function QuestionRow({ question }: { question: QuestionDTO }) {
           {question.text}
         </p>
         <p className="mt-0.5 text-[11px] text-muted-foreground">
-          {question.authorName} · {new Date(question.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+          {question.authorName} · {showTime(question.createdAt, { hour: "2-digit", minute: "2-digit" })}
         </p>
       </div>
       <Chip tone={question.status === "open" ? "sky" : question.status === "answered" ? "green" : "neutral"}>
@@ -327,14 +331,14 @@ function QuestionRow({ question }: { question: QuestionDTO }) {
       {canManage && question.status === "open" ? (
         <div className="flex shrink-0 gap-1">
           <IconButton label="Mark answered" onClick={() => void mutate({ type: "question.update", questionId: question.id, status: "answered" })}>
-            <ThumbsUp className="size-3.5" aria-hidden="true" />
+            <Check className="size-3.5" aria-hidden="true" />
           </IconButton>
           <IconButton
             label="Dismiss"
             tone="danger"
             onClick={() => void mutate({ type: "question.update", questionId: question.id, status: "dismissed" })}
           >
-            <Lock className="size-3.5" aria-hidden="true" />
+            <X className="size-3.5" aria-hidden="true" />
           </IconButton>
         </div>
       ) : null}
@@ -356,8 +360,8 @@ export function ParkingPanel() {
   async function add() {
     const trimmed = text.trim();
     if (!trimmed) return;
-    setText("");
-    await mutate({ type: "parking.add", text: trimmed });
+    const outcome = await mutate({ type: "parking.add", text: trimmed });
+    if (outcome.ok) setText("");
   }
 
   return (
@@ -375,7 +379,7 @@ export function ParkingPanel() {
             onKeyDown={(event) => {
               if (event.key === "Enter") void add();
             }}
-            placeholder="Off-topic but important — park it here…"
+            placeholder="Park a topic for later"
             maxLength={500}
           />
           <IconButton label="Park topic" tone="brand" onClick={() => void add()}>
@@ -386,7 +390,7 @@ export function ParkingPanel() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {parking.length === 0 ? (
           <EmptyHint icon={<SquareParking className="size-7" aria-hidden="true" />}>
-            Nothing parked. Important tangents get parked here — never silently discarded — and can become agenda items, actions or threads later.
+            Nothing parked. Topics for another time go here and can become agenda items or actions.
           </EmptyHint>
         ) : (
           <ul className="divide-y">
@@ -402,9 +406,23 @@ export function ParkingPanel() {
 
 function ParkingRow({ item }: { item: ParkingItemDTO }) {
   const { state, mutate } = useWorkspace();
-  const mine = item.raisedByName === state.permissions.actorName;
-  const canManage = mine || state.permissions.canEditAgenda;
+  const { permissions } = state;
+  const canManage = item.raisedById === permissions.actorId || permissions.isFacilitator;
   const parked = item.status === "parked";
+  const [busy, setBusy] = React.useState(false);
+
+  /** Makes the agenda item or action first, then marks the topic as moved. */
+  async function convert(kind: "agenda" | "action") {
+    setBusy(true);
+    const title = item.text.slice(0, 200);
+    const made =
+      kind === "agenda" ? await mutate({ type: "agenda.add", title }) : await mutate({ type: "action.create", title, description: item.text });
+    if (made.ok) {
+      const created = (made.result.item ?? made.result.action) as { id: string };
+      await mutate({ type: "parking.update", itemId: item.id, status: kind, convertedKind: kind, convertedId: created.id });
+    }
+    setBusy(false);
+  }
 
   return (
     <li className="px-3 py-2">
@@ -413,45 +431,27 @@ function ParkingRow({ item }: { item: ParkingItemDTO }) {
         <span>{item.raisedByName}</span>
         {!parked ? (
           <Chip tone="green">
-            → {item.convertedKind ?? item.status}
+            {{ agenda: "on the agenda", action: "now an action" }[item.status as string] ?? item.status}
           </Chip>
         ) : null}
         {parked && canManage ? (
           <span className="ml-auto flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() =>
-                void mutate({
-                  type: "parking.update",
-                  itemId: item.id,
-                  status: "agenda",
-                  convertedKind: "agenda",
-                })
-              }
-              className="rounded-md border px-1.5 py-0.5 text-[10px] font-medium hover:bg-muted"
-            >
-              → agenda
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void mutate({
-                  type: "parking.update",
-                  itemId: item.id,
-                  status: "action",
-                  convertedKind: "action",
-                })
-              }
-              className="rounded-md border px-1.5 py-0.5 text-[10px] font-medium hover:bg-muted"
-            >
-              → action
-            </button>
+            {permissions.canEditAgenda ? (
+              <button type="button" disabled={busy} onClick={() => void convert("agenda")} className="rounded-md border px-1.5 py-0.5 text-[11px] font-medium hover:bg-surface-strong disabled:opacity-50">
+                Add to agenda
+              </button>
+            ) : null}
+            {permissions.canCreateActions ? (
+              <button type="button" disabled={busy} onClick={() => void convert("action")} className="rounded-md border px-1.5 py-0.5 text-[11px] font-medium hover:bg-surface-strong disabled:opacity-50">
+                Make an action
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => void mutate({ type: "parking.update", itemId: item.id, status: "dismissed" })}
-              className="rounded-md border px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted"
+              className="rounded-md border px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-surface-strong"
             >
-              dismiss
+              Dismiss
             </button>
           </span>
         ) : null}
@@ -489,7 +489,7 @@ export function TimelinePanel() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         {timeline.length === 0 ? (
           <EmptyHint icon={<BarChart3 className="size-7" aria-hidden="true" />}>
-            The meeting's story so far will appear here — decisions, actions, polls, documents, joins.
+            Nothing has happened yet. Decisions, actions, documents and other changes are listed here.
           </EmptyHint>
         ) : (
           <ol className="relative space-y-0 px-3 py-2">
@@ -500,7 +500,7 @@ export function TimelinePanel() {
                   {index < timeline.length - 1 ? (
                     <span className="absolute left-[11px] top-6 h-full w-px bg-border" aria-hidden="true" />
                   ) : null}
-                  <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-muted">
+                  <span className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full bg-surface-strong">
                     <Icon className="size-3.5 text-muted-foreground" />
                   </span>
                   <div className="min-w-0 pt-0.5">
@@ -508,7 +508,7 @@ export function TimelinePanel() {
                       <span className="font-semibold">{event.actorName || "MeetingOS"}</span> {event.text}
                     </p>
                     <p className="text-[10px] text-muted-foreground">
-                      {new Date(event.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      {showTime(event.createdAt, { hour: "2-digit", minute: "2-digit" })}
                     </p>
                   </div>
                 </li>

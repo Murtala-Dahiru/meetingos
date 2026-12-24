@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createInvitation, listInvitations } from "@/lib/server/orgs/service";
 import { readJson, requireTenant, respond, throttle } from "@/lib/server/orgs/http";
 import { appOrigin } from "@/lib/server/auth-http";
+import { mailOrganizationInvitation } from "@/lib/server/orgs/invitation-mail";
 import { isOrgRole } from "@/lib/server/tenant";
 
 type Params = { params: Promise<{ id: string }> };
@@ -14,9 +15,9 @@ export async function GET(_request: Request, { params }: Params) {
 }
 
 /**
- * Body: { email, role }. Email delivery is not configured, so the response
- * carries the one-time link for the admin to share; it is shown once and only
- * its hash is stored.
+ * Body: { email, role }. The invitation is mailed when the app has a mail
+ * service. The answer says whether that worked, and carries the one-time link
+ * for the admin to share; it is shown once and only its hash is stored.
  */
 export async function POST(request: Request, { params }: Params) {
   const ctx = await requireTenant();
@@ -31,13 +32,15 @@ export async function POST(request: Request, { params }: Params) {
   }
   const result = await createInvitation(ctx.user.id, id, String(body.email ?? ""), role);
   if (!result.ok) return respond(result);
+  const inviteUrl = `${appOrigin(request)}/invite/${result.data.token}`;
+  const delivery = await mailOrganizationInvitation(ctx.user, id, result.data.invitation, inviteUrl);
   return NextResponse.json(
     {
       ok: true,
       data: {
         invitation: result.data.invitation,
-        inviteUrl: `${appOrigin(request)}/invite/${result.data.token}`,
-        delivery: "manual",
+        inviteUrl,
+        delivery,
       },
     },
     { status: 201 },

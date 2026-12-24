@@ -1,110 +1,49 @@
 import { NextResponse } from "next/server";
-import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser } from "@/lib/server/session";
-import { clientIp } from "@/lib/server/rate-limit";
+import { getRoomAccess, loadMeetingContext } from "@/lib/server/meetings/authorization";
+import { deleteFile, serveFile } from "@/lib/server/meetings/files";
 import { meetingAudit } from "@/lib/server/meetings/livekit";
-import { readFile, unlink, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { clientIp } from "@/lib/server/rate-limit";
 
 /**
- * GET  /api/recordings/[id]/file — authorized playback: only an admitted
- * participant of the recording's meeting (or the organizer) may stream it.
- * There is no public URL and no unsigned link.
- *
- * DELETE /api/recordings/[id]/file — host-only deletion (retention): removes
- * the stored media file and drops the row from the list.
+ * GET     playback, for the organizer and members who took part
+ * DELETE  host only: removes the media file and the entry
  */
 
-const STORAGE_DIR = join(process.cwd(), "storage", "recordings");
+async function load(id: string) {
+  const recording = await prisma.meetingRecording.findUnique({ where: { id }, include: { meetingRoom: { select: { meetingRecordId: true } } } });
+  const ctx = recording && (await loadMeetingContext(recording.meetingRoom.meetingRecordId));
+  return recording && ctx ? { recording, title: ctx.title, access: await getRoomAccess(ctx) } : null;
+}
 
-async function loadRecording(id: string) {
-  return prisma.meetingRecording.findUnique({
-    where: { id },
-    include: {
-      meetingRoom: {
-        include: {
-          meetingRecord: { select: { userId: true, organizationId: true, title: true } },
-          participants: true,
-        },
-      },
-    },
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const found = await load((await params).id);
+  if (!found || found.recording.status !== "completed") return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
+  const { recording, access, title } = found;
+  if (!access.authority && !access.participant?.userId) {
+    await meetingAudit(recording.meetingRoomId, access.requester.userId, "recording.playback", "denied", { recordingId: recording.id }, clientIp(request));
+    return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
+  }
+  const download = new URL(request.url).searchParams.get("download") === "1";
+  return serveFile(request, "recordings", recording.storagePath, {
+    mimeType: recording.mimeType,
+    fileName: `${title} ${recording.createdAt.toISOString().slice(0, 10)}.webm`,
+    inline: !download,
   });
 }
 
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id } = await params;
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ ok: false, code: "unauthorized" }, { status: 401 });
+export async function DELETE(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const found = await load((await params).id);
+  if (!found) return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
+  const { recording, access } = found;
+  const audit = (outcome: "success" | "denied") =>
+    meetingAudit(recording.meetingRoomId, access.requester.userId, "recording.delete", outcome, { recordingId: recording.id }, clientIp(request));
+  if (!access.isHost) {
+    await audit("denied");
+    return NextResponse.json({ ok: false, code: "forbidden", message: "Only the host can delete a recording." }, { status: 403 });
   }
-  const recording = await loadRecording(id);
-  if (!recording || !recording.storagePath) {
-    return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
-  }
-  const room = recording.meetingRoom;
-  const isParticipant = room.participants.some((p) => p.userId === user.id);
-  const isOrganizer = (await meetingAuthority(user.id, room.meetingRecord)) !== null;
-  if (!isParticipant && !isOrganizer) {
-    await meetingAudit(room.id, user.id, "recording.playback", "denied", { recordingId: id }, clientIp(_request));
-    return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
-  }
-
-  try {
-    const filePath = join(STORAGE_DIR, recording.storagePath);
-    // Defend against path traversal: storagePath is server-generated, but
-    // never trust stored values blindly.
-    if (!filePath.startsWith(STORAGE_DIR)) {
-      return NextResponse.json({ ok: false, code: "invalid" }, { status: 400 });
-    }
-    const info = await stat(filePath);
-    const bytes = await readFile(filePath);
-    return new NextResponse(new Uint8Array(bytes), {
-      headers: {
-        "Content-Type": recording.mimeType,
-        "Content-Length": String(info.size),
-        "Cache-Control": "private, no-store",
-        "Content-Disposition": `inline; filename="meetingos-recording-${id}.webm"`,
-      },
-    });
-  } catch {
-    return NextResponse.json({ ok: false, code: "not-found", message: "Recording file missing." }, { status: 404 });
-  }
-}
-
-export async function DELETE(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id } = await params;
-  const user = await getSessionUser();
-  if (!user) {
-    return NextResponse.json({ ok: false, code: "unauthorized" }, { status: 401 });
-  }
-  const recording = await loadRecording(id);
-  if (!recording) {
-    return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
-  }
-  const room = recording.meetingRoom;
-  const me = room.participants.find((p) => p.userId === user.id);
-  const isHost = (await meetingAuthority(user.id, room.meetingRecord)) !== null || me?.role === "cohost";
-  if (!isHost) {
-    await meetingAudit(room.id, user.id, "recording.delete", "denied", { recordingId: id }, clientIp(_request));
-    return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
-  }
-
-  if (recording.storagePath) {
-    const filePath = join(STORAGE_DIR, recording.storagePath);
-    if (filePath.startsWith(STORAGE_DIR)) {
-      await unlink(filePath).catch(() => undefined);
-    }
-  }
-  await prisma.meetingRecording.delete({ where: { id } }).catch(async () => {
-    // Row already gone — nothing else to do.
-  });
-  await meetingAudit(room.id, user.id, "recording.deleted", "success", { recordingId: id }, clientIp(_request));
+  await prisma.meetingRecording.delete({ where: { id: recording.id } });
+  await deleteFile("recordings", recording.storagePath);
+  await audit("success");
   return NextResponse.json({ ok: true });
 }

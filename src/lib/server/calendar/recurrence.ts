@@ -33,6 +33,7 @@ export interface OccurrencePatch {
   endUtc?: string;
   location?: string;
   description?: string;
+  videoUrl?: string | null;
 }
 
 export interface SeriesOccurrence {
@@ -202,4 +203,16 @@ export function nextOccurrences(
 ): SeriesOccurrence[] {
   const horizonMs = afterUtc.getTime() + 400 * 86_400_000; // ~13 months
   return expandSeries(series, afterUtc, new Date(horizonMs)).slice(0, limit);
+}
+
+type Series = Parameters<typeof expandSeries>[0];
+
+/** True when the series really has an occurrence starting at this instant. */
+export function isOccurrence(series: Series, instant: Date): boolean {
+  return expandSeries(series, instant, instant).some((item) => item.startUtc.getTime() === instant.getTime());
+}
+
+/** Number of occurrences that start before `instant`. */
+export function occurrencesBefore(series: Series, instant: Date): number {
+  return expandSeries(series, series.startUtc, instant).filter((item) => item.startUtc < instant).length;
 }

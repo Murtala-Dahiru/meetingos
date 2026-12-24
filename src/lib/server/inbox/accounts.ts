@@ -5,6 +5,19 @@ import { writeAudit } from "@/lib/server/audit";
 import { runSync, type SyncOutcome } from "@/lib/server/inbox/sync";
 import { simulateDevIncoming, loadDevSeeds } from "@/lib/inbox/providers/dev/adapter";
 import type { AccountView } from "@/lib/inbox/model";
+import { decryptSecret } from "@/lib/server/crypto";
+import { ProviderError } from "@/lib/server/inbox/providers/errors";
+import {
+  consumeState,
+  exchangeCode,
+  fetchProfile,
+  isOAuthProvider,
+  missingScopes,
+  revokeGrant,
+  type MailOAuthId,
+} from "@/lib/server/inbox/providers/oauth";
+import { storeTokens } from "@/lib/server/inbox/providers/tokens";
+import { stopWatch } from "@/lib/server/inbox/providers/watch";
 import { accountToView } from "@/lib/server/inbox/queries";
 
 /**
@@ -89,27 +102,94 @@ async function applyDevSeedStates(userId: string, accountId: string): Promise<vo
     emailAddress: account.emailAddress,
     displayName: account.displayName,
   });
-  const now = new Date();
+  const conversations = await prisma.conversation.findMany({
+    where: { connectedAccountId: accountId, externalThreadId: { in: Object.keys(seeds) } },
+    select: { id: true, externalThreadId: true },
+  });
+  const now = Date.now();
+  await prisma.$transaction(
+    conversations.map(({ id, externalThreadId }) => {
+      const seed = seeds[externalThreadId]!;
+      return prisma.inboxState.update({
+        where: { userId_conversationId: { userId, conversationId: id } },
+        data: {
+          isRead: seed.isRead,
+          isStarred: seed.isStarred,
+          archivedAt: seed.isArchived ? new Date(now) : null,
+          snoozedUntil:
+            seed.snoozedUntilOffsetMinutes !== null ? new Date(now + seed.snoozedUntilOffsetMinutes * 60_000) : null,
+        },
+      });
+    }),
+  );
+}
 
-  for (const [threadExternalId, seed] of Object.entries(seeds)) {
-    const conversation = await prisma.conversation.findUnique({
+/* ─── Real providers ──────────────────────────────────────────────────────── */
+
+export type ConnectFailure = "expired" | "permissions" | "wrong-account" | "failed";
+
+/**
+ * Finishes an authorization: redeems the single-use state, exchanges the code,
+ * checks the granted permissions and the mailbox identity, and stores the
+ * encrypted tokens. Nothing is stored unless every check passes.
+ */
+export async function completeConnection(
+  userId: string,
+  provider: MailOAuthId,
+  params: { state: string; code: string },
+): Promise<{ ok: true; accountId: string } | { ok: false; reason: ConnectFailure }> {
+  const pending = await consumeState(userId, provider, params.state);
+  if (!pending) return { ok: false, reason: "expired" };
+
+  const fail = async (reason: ConnectFailure) => {
+    await writeAudit({
+      userId,
+      action: "account.connect",
+      outcome: reason === "failed" ? "error" : "denied",
+      metadata: { provider, reason },
+    });
+    return { ok: false, reason } as const;
+  };
+
+  try {
+    const tokens = await exchangeCode(provider, params.code, pending.codeVerifier);
+    if (missingScopes(provider, tokens.scopes).length > 0) return await fail("permissions");
+    const profile = await fetchProfile(provider, tokens.accessToken);
+
+    if (pending.reconnectAccountId) {
+      const target = await prisma.connectedAccount.findFirst({
+        where: { id: pending.reconnectAccountId, userId, provider },
+      });
+      if (target && target.externalAccountId !== profile.externalAccountId) return await fail("wrong-account");
+    }
+
+    const healthy = {
+      emailAddress: profile.emailAddress,
+      displayName: profile.displayName,
+      status: "connected",
+      lastSyncError: null,
+      syncFailures: 0,
+      nextSyncAt: null,
+    };
+    const account = await prisma.connectedAccount.upsert({
       where: {
-        connectedAccountId_externalThreadId: { connectedAccountId: accountId, externalThreadId: threadExternalId },
+        userId_provider_externalAccountId: { userId, provider, externalAccountId: profile.externalAccountId },
       },
+      create: { userId, provider, externalAccountId: profile.externalAccountId, ...healthy },
+      update: healthy,
     });
-    if (!conversation) continue;
-    await prisma.inboxState.update({
-      where: { userId_conversationId: { userId, conversationId: conversation.id } },
-      data: {
-        isRead: seed.isRead,
-        isStarred: seed.isStarred,
-        archivedAt: seed.isArchived ? now : null,
-        snoozedUntil:
-          seed.snoozedUntilOffsetMinutes !== null
-            ? new Date(now.getTime() + seed.snoozedUntilOffsetMinutes * 60_000)
-            : null,
-      },
+    await storeTokens(account.id, tokens);
+    await writeAudit({
+      userId,
+      action: pending.reconnectAccountId ? "account.reconnect" : "account.connect",
+      targetType: "connectedAccount",
+      targetId: account.id,
+      metadata: { provider },
     });
+    return { ok: true, accountId: account.id };
+  } catch (error) {
+    console.error("[inbox-oauth] connection failed", error instanceof ProviderError ? error.message : "internal");
+    return fail("failed");
   }
 }
 
@@ -119,6 +199,27 @@ export async function disconnectAccount(
 ): Promise<{ ok: true } | { ok: false; message: string }> {
   const account = await prisma.connectedAccount.findFirst({ where: { id: accountId, userId } });
   if (!account) return { ok: false, message: "Connected account not found." };
+
+  // Withdraw access at the provider first; a failure there must not keep the
+  // user from removing their data here.
+  const { provider } = account;
+  if (isOAuthProvider(provider)) {
+    await stopWatch(account).catch(() => undefined);
+    const [connection, alsoConnected, calendars, addressBooks] = await Promise.all([
+      prisma.providerConnection.findUnique({ where: { connectedAccountId: account.id } }),
+      // The grant belongs to the mailbox: keep it while another user relies on it.
+      prisma.connectedAccount.count({
+        where: { provider, externalAccountId: account.externalAccountId, id: { not: account.id } },
+      }),
+      // Google withdraws all grants of the app at once, the calendar's too.
+      prisma.calendarAccount.count({
+        where: { provider: "google", externalAccountId: account.externalAccountId, status: { not: "disconnected" } },
+      }),
+      prisma.contactConnection.count({ where: { externalAccountId: account.externalAccountId } }),
+    ]);
+    const refreshToken = connection?.refreshTokenCipher ? decryptSecret(connection.refreshTokenCipher) : null;
+    if (refreshToken && alsoConnected + calendars + addressBooks === 0) await revokeGrant(provider, refreshToken);
+  }
 
   // Removing the account cascades to conversations, messages, states, jobs.
   // (Privacy: disconnecting deletes synced mailbox data.)

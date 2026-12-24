@@ -48,6 +48,7 @@ export interface WorkspacePermissions {
   canUseParking: boolean;
   /** Members see internal decisions/actions; guests do not. */
   canSeeInternal: boolean;
+  canUseTemplates: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -96,6 +97,7 @@ export interface DocumentDTO {
   fileSizeBytes: number | null;
   accessLevel: "participants" | "hosts";
   pinned: boolean;
+  uploadedById: string | null;
   uploaderName: string;
   agendaItemId: string | null;
   decisionId: string | null;
@@ -108,6 +110,7 @@ export interface DecisionDTO {
   id: string;
   title: string;
   description: string;
+  proposedById: string | null;
   proposedByName: string;
   ownerName: string;
   agendaItemId: string | null;
@@ -139,6 +142,7 @@ export interface ActionDTO {
   description: string;
   ownerName: string;
   ownerId: string | null;
+  creatorId: string | null;
   creatorName: string;
   dueAt: string | null;
   priority: "low" | "normal" | "high" | "urgent";
@@ -172,6 +176,7 @@ export interface PollDTO {
 export interface QuestionDTO {
   id: string;
   text: string;
+  authorId: string | null;
   authorName: string;
   status: "open" | "answered" | "dismissed";
   agendaItemId: string | null;
@@ -182,6 +187,7 @@ export interface QuestionDTO {
 export interface ParkingItemDTO {
   id: string;
   text: string;
+  raisedById: string | null;
   raisedByName: string;
   status: "parked" | "agenda" | "action" | "thread" | "dismissed";
   convertedKind: string | null;
@@ -215,6 +221,13 @@ export interface StageState {
   presenterName: string;
 }
 
+export interface PersonDTO {
+  /** User id, or `guest:<participant id>`. */
+  actorId: string;
+  name: string;
+  role: "organizer" | "host" | "cohost" | "participant" | "guest" | "invited";
+}
+
 export interface WorkspaceState {
   meeting: {
     id: string;
@@ -234,11 +247,13 @@ export interface WorkspaceState {
     defaultMode: "conversation" | "collaboration" | "presentation";
     activeAgendaItemId: string | null;
     timer: TimerState | null;
+    facilitatorUserId: string | null;
     facilitatorName: string | null;
     stage: StageState | null;
   };
   permissions: WorkspacePermissions;
-  participants: { participantId: string; userId: string | null; name: string; role: string }[];
+  /** Who can be given an action or the facilitator role: seated or invited, with an identity we know. */
+  people: PersonDTO[];
   agenda: AgendaItemDTO[];
   notes: { shared: NoteDocDTO; private: NoteDocDTO | null };
   documents: DocumentDTO[];
@@ -267,7 +282,6 @@ export const agendaAddSchema = z.object({
   presenterName: z.string().max(80).default(""),
   timeAllocationMin: z.number().int().min(0).max(600).nullable().default(null),
   priority: z.enum(["low", "normal", "high"]).default("normal"),
-  position: z.number().int().min(0).optional(),
 });
 
 export const agendaUpdateSchema = z.object({
@@ -301,11 +315,12 @@ export const noteBlockUpsertSchema = z.object({
     id: z.string().min(1).optional(),
     /** Client-side id for new blocks — echoed in the result for id mapping. */
     tempId: z.string().min(1).optional(),
-    position: z.number().int().min(0),
     blockType: z.enum(["heading", "subheading", "paragraph", "bullet", "check", "quote"]),
     text: z.string().max(8000),
     checked: z.boolean().default(false),
-    /** Version the client based its edit on — reject stale writes. */
+    /** Place among the blocks for a new block; existing ones keep theirs. */
+    position: z.number().int().min(0).max(100_000).default(0),
+    /** Version the edit was based on. Required to change an existing block. */
     baseVersion: z.number().int().min(0).optional(),
   }),
 });
@@ -330,20 +345,18 @@ export const noteRestoreSchema = z.object({
 
 export const canvasApplySchema = z.object({
   type: z.literal("canvas.apply"),
-  templateId: z.string().max(40).optional(),
+  /** Whole Excalidraw elements; a deleted one is sent with isDeleted set. */
   upserts: z
     .array(
       z.object({
         elementId: z.string().min(1).max(64),
         dataJson: z.string().min(2).max(256_000),
-        baseVersion: z.number().int().min(0).optional(),
       }),
     )
     .max(80),
-  removedElementIds: z.array(z.string().min(1).max(64)).max(200).default([]),
   /// Image binaries for image elements: [{ fileId, dataUrl }] (≤1.5 MB each).
   files: z
-    .array(z.object({ fileId: z.string().min(1).max(64), dataUrl: z.string().max(2_000_000) }))
+    .array(z.object({ fileId: z.string().min(1).max(64), dataUrl: z.string().max(2_000_000).regex(/^data:image\/(png|jpeg|gif|webp|svg\+xml);base64,/) }))
     .max(8)
     .default([]),
 });
@@ -395,13 +408,12 @@ export const decisionUpdateSchema = z.object({
     agendaItemId: z.string().min(1).nullable().optional(),
     alternatives: z.string().max(2000).optional(),
     rationale: z.string().max(2000).optional(),
+    /** Approved and rejected are set by decision.approve only. */
     status: z
       .enum([
         "proposed",
         "under-discussion",
         "pending-approval",
-        "approved",
-        "rejected",
         "deferred",
         "superseded",
       ])
@@ -507,12 +519,10 @@ export const parkingUpdateSchema = z.object({
 
 export const documentAddSchema = z.object({
   type: z.literal("document.add"),
-  kind: z.enum(["upload", "link"]),
+  /** Files go through the upload route, which decides where they are stored. */
+  kind: z.literal("link"),
   name: z.string().trim().min(1).max(200),
-  url: z.string().max(2000).default(""),
-  storageKey: z.string().max(300).nullable().default(null),
-  mimeType: z.string().max(100).default(""),
-  fileSizeBytes: z.number().int().min(0).nullable().default(null),
+  url: z.string().max(2000).url().regex(/^https?:\/\//i),
   accessLevel: z.enum(["participants", "hosts"]).default("participants"),
   agendaItemId: z.string().min(1).nullable().default(null),
 });
@@ -560,8 +570,7 @@ export const facilitateStageSchema = z.object({
   stage: z.object({
     kind: z.enum(["none", "document", "canvas"]),
     documentId: z.string().min(1).nullable().default(null),
-    page: z.number().int().min(1).default(1),
-    presenterName: z.string().max(80).default(""),
+    page: z.number().int().min(1).max(10_000).default(1),
   }),
 });
 
@@ -654,6 +663,24 @@ export interface WorkspaceOpEvent {
   visibility?: "internal" | "hosts";
 }
 
+/** Something the receiver could see until now was restricted. */
+export interface WorkspaceWithdrawEvent {
+  seq: number;
+  ts: number;
+  kind: "withdraw";
+  list: "documents" | "decisions" | "actions";
+  id: string;
+  /** Sent only to viewers below this level; the others still see the item. */
+  above: "internal" | "hosts";
+}
+
+/** The receiver's own rights changed: load the workspace again. */
+export interface WorkspaceAccessEvent {
+  seq: number;
+  ts: number;
+  kind: "access";
+}
+
 /** Ephemeral presence relay (cursors, viewport, follow state). */
 export interface WorkspacePresenceEvent {
   seq: number;
@@ -668,8 +695,27 @@ export interface WorkspacePresenceEvent {
     scrollX?: number;
     scrollY?: number;
     zoom?: number;
-    selectedIds?: string[];
   };
 }
 
-export type WorkspaceSseEvent = WorkspaceOpEvent | WorkspacePresenceEvent;
+/** A line for the meeting's timeline, written with the change it is about. */
+export interface WorkspaceActivityEvent {
+  seq: number;
+  ts: number;
+  kind: "activity";
+  entry: TimelineEventDTO;
+  visibility?: "internal" | "hosts";
+}
+
+export type WorkspaceSseEvent = WorkspaceActivityEvent | WorkspaceOpEvent | WorkspacePresenceEvent | WorkspaceWithdrawEvent | WorkspaceAccessEvent;
+
+/** Whether an event may be sent to a viewer. The stream route enforces it. */
+export function canReceive(
+  event: WorkspaceSseEvent,
+  viewer: Pick<WorkspacePermissions, "canSeeInternal" | "isHost" | "isOrganizer">,
+): boolean {
+  const reaches = (level: "internal" | "hosts") => (level === "internal" ? viewer.canSeeInternal : viewer.isHost || viewer.isOrganizer);
+  if (event.kind === "op" || event.kind === "activity") return !event.visibility || reaches(event.visibility);
+  if (event.kind === "withdraw") return !reaches(event.above);
+  return true;
+}

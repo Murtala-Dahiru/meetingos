@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import { sharedRateLimit } from "@/lib/server/shared-rate-limit";
 import { bookSlot } from "@/lib/server/booking/service";
 import { writeAudit } from "@/lib/server/audit";
 
@@ -21,8 +22,13 @@ const bookingSchema = z.object({
     .array(z.object({ questionId: z.string().min(1).max(60), answer: z.string().max(2000) }))
     .max(10)
     .default([]),
-  // Bot guard: a hidden honeypot field that humans leave empty.
-  company: z.string().max(0).optional(),
+  code: z.string().max(60).optional(),
+  /** Made by the page for one attempt to book; repeating it books once. */
+  idempotencyKey: z.string().regex(/^[A-Za-z0-9-]{16,64}$/).optional(),
+  holdKey: z.string().regex(/^[A-Za-z0-9-]{16,64}$/).optional(),
+  // Bot guard: a hidden field that people leave empty. Its name must be one
+  // no browser fills in by itself, or real guests would be refused.
+  trap: z.string().max(200).optional(),
 });
 
 export async function POST(
@@ -32,9 +38,9 @@ export async function POST(
   const { slug } = await context.params;
   const ip = clientIp(request);
   const burst = rateLimit(`book-post:${ip}:${slug}`, 5, 10 * 60_000);
-  if (!burst.allowed) {
+  if (!burst.allowed || !(await sharedRateLimit(`book-post:${ip}`, 20, 60 * 60_000))) {
     return NextResponse.json(
-      { ok: false, message: "Too many booking attempts — please wait a few minutes." },
+      { ok: false, message: "Too many booking attempts. Please wait a few minutes." },
       { status: 429 },
     );
   }
@@ -52,7 +58,7 @@ export async function POST(
       { status: 400 },
     );
   }
-  if (parsed.data.company) {
+  if (parsed.data.trap) {
     await writeAudit({ action: "calendar.booking.bot-blocked", outcome: "denied", metadata: { slug } });
     return NextResponse.json({ ok: false, message: "Booking rejected." }, { status: 400 });
   }
@@ -65,9 +71,14 @@ export async function POST(
     guestEmail: parsed.data.guestEmail,
     guestTimeZone: parsed.data.guestTimeZone,
     answers: parsed.data.answers,
+    code: parsed.data.code,
+    idempotencyKey: parsed.data.idempotencyKey,
+    holdKey: parsed.data.holdKey,
   });
   if (!result.ok) {
-    return NextResponse.json({ ok: false, code: result.code, message: result.message }, { status: 409 });
+    return NextResponse.json({ ok: false, code: result.code, message: result.message }, { status: result.code === "invalid" ? 400 : result.code === "not-found" ? 404 : result.code === "code" ? 403 : 409 });
   }
-  return NextResponse.json({ ok: true, ...result.data });
+  // The booking's own id stays inside; the guest's key to it is the manage link.
+  const { bookingId: _bookingId, ...confirmation } = result.data;
+  return NextResponse.json({ ok: true, ...confirmation }, { headers: { "Cache-Control": "no-store" } });
 }

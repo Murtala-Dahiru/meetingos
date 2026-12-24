@@ -1,322 +1,303 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
 import {
-  ArrowUpRight,
-  CheckCircle2,
-  FileText,
-  Flame,
+  AlarmClock,
+  Archive,
+  ArchiveRestore,
+  Check,
+  Flag,
   Inbox,
   ListChecks,
+  Mail,
   MailOpen,
   Paperclip,
   SearchX,
+  Sparkles,
   Star,
 } from "lucide-react";
-import { Button, buttonVariants } from "@/components/ui/button";
-import { cn, getInitials } from "@/lib/utils";
-import {
-  formatRelativeTime,
-  type ConversationListItem,
-  type InboxViewId,
-} from "@/lib/inbox/model";
-import { routes } from "@/lib/routes";
+import { Highlight, PROVIDER_NAMES, RelativeTime } from "@/components/inbox/shared";
+import { Button } from "@/components/ui/button";
+import { EmptyState } from "@/components/ui/empty-state";
+import { cn } from "@/lib/utils";
+import type { ConversationListItem, InboxViewId } from "@/lib/inbox/model";
 
 /**
- * Area C — the conversation list. Rows are compact (56px), information-dense:
- * counterparty, subject, snippet, time, provider chip, unread/star/attachment
- * indicators, priority badge, and follow-up state. Roving keyboard highlight
- * comes from the workspace (activeId); opening fetches the reader.
+ * Conversation rows. Each row is a real link, so it opens in a new tab and
+ * works with assistive technology; j/k move focus between the links.
  */
+
+export interface RowActions {
+  onOpen: (id: string) => void;
+  onStar: (item: ConversationListItem) => void;
+  onRead: (item: ConversationListItem) => void;
+  onArchive: (item: ConversationListItem) => void;
+  onToggleSelect: (id: string, range: boolean) => void;
+}
 
 export function ConversationList({
   items,
-  activeId,
-  selectedId,
-  selectionMode,
+  openId,
   selectedIds,
+  selecting,
   view,
-  searchContext,
+  searchTerms,
+  filtered,
+  showAccount,
+  hrefFor,
+  total,
   hasMore,
-  page,
-  totalForView,
-  onActivate,
-  onOpen,
-  onToggleStar,
-  onToggleSelect,
+  loadingMore,
   onLoadMore,
+  onClearFilters,
+  onFocusRow,
+  actions,
 }: {
   items: ConversationListItem[];
-  activeId: string | null;
-  selectedId: string | null;
-  selectionMode: boolean;
-  selectedIds: Set<string>;
+  openId: string | null;
+  selectedIds: ReadonlySet<string>;
+  selecting: boolean;
   view: InboxViewId;
-  searchContext: string | null;
+  searchTerms: string[];
+  /** A search or filter narrows the list. */
+  filtered: boolean;
+  showAccount: boolean;
+  hrefFor: (id: string) => string;
+  total: number;
   hasMore: boolean;
-  page: number;
-  totalForView: number;
-  onActivate: (id: string) => void;
-  onOpen: (id: string) => void;
-  onToggleStar: (item: ConversationListItem) => void;
-  onToggleSelect: (id: string) => void;
+  loadingMore: boolean;
   onLoadMore: () => void;
+  onClearFilters: () => void;
+  onFocusRow: (id: string) => void;
+  actions: RowActions;
 }) {
-  const listRef = React.useRef<HTMLDivElement>(null);
-
-  // Keep the keyboard cursor visible.
-  React.useEffect(() => {
-    if (!activeId) return;
-    const row = listRef.current?.querySelector<HTMLElement>(`[data-conversation-id="${activeId}"]`);
-    row?.scrollIntoView({ block: "nearest" });
-  }, [activeId]);
-
-  if (items.length === 0) {
-    return <ListEmptyState view={view} searching={Boolean(searchContext)} />;
-  }
-
   return (
-    <div
-      ref={listRef}
-      role="listbox"
-      aria-label="Conversations"
-      className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
-    >
-      {searchContext ? (
-        <p className="border-b border-border bg-surface px-4 py-1.5 text-2xs text-subtle-foreground">
-          {totalForView} result{totalForView === 1 ? "" : "s"} for “{searchContext}”
-        </p>
-      ) : null}
-      <ul className="divide-y divide-border/70">
-        {items.map((item) => (
-          <ConversationRow
-            key={item.id}
-            item={item}
-            isActive={activeId === item.id}
-            isOpen={selectedId === item.id}
-            selectionMode={selectionMode}
-            isSelected={selectedIds.has(item.id)}
-            onActivate={onActivate}
-            onOpen={onOpen}
-            onToggleStar={onToggleStar}
-            onToggleSelect={onToggleSelect}
-          />
-        ))}
-      </ul>
-      {hasMore ? (
-        <div className="flex items-center justify-center border-t border-border px-4 py-3">
-          <Button variant="outline" size="sm" onClick={onLoadMore}>
-            Load more
-            <span className="text-2xs text-subtle-foreground">
-              {Math.min(page * 40, totalForView)} of {totalForView}
-            </span>
+    <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      {filtered ? (
+        <div className="flex h-9 items-center justify-between border-b border-border pl-4 pr-2 text-caption text-muted-foreground">
+          <span role="status">
+            {total.toLocaleString("en-US")} result{total === 1 ? "" : "s"}
+            {view === "all" ? " in all mail" : ""}
+          </span>
+          <Button variant="ghost" size="xs" onClick={onClearFilters}>
+            Clear
           </Button>
+        </div>
+      ) : null}
+
+      {items.length === 0 ? (
+        <ListEmpty view={view} filtered={filtered} />
+      ) : (
+        <ul aria-label="Conversations">
+          {items.map((item) => (
+            <Row
+              key={item.id}
+              item={item}
+              isOpen={openId === item.id}
+              isSelected={selectedIds.has(item.id)}
+              selecting={selecting}
+              searchTerms={searchTerms}
+              showAccount={showAccount}
+              href={hrefFor(item.id)}
+              onFocusRow={onFocusRow}
+              actions={actions}
+            />
+          ))}
+        </ul>
+      )}
+
+      {hasMore ? (
+        <div className="p-3 text-center">
+          <Button variant="outline" size="sm" loading={loadingMore} onClick={onLoadMore}>
+            Load more
+          </Button>
+          <p className="mt-1.5 text-caption text-subtle-foreground">
+            {items.length} of {total.toLocaleString("en-US")}
+          </p>
         </div>
       ) : null}
     </div>
   );
 }
 
-function ConversationRow({
+function Row({
   item,
-  isActive,
   isOpen,
-  selectionMode,
   isSelected,
-  onActivate,
-  onOpen,
-  onToggleStar,
-  onToggleSelect,
+  selecting,
+  searchTerms,
+  showAccount,
+  href,
+  onFocusRow,
+  actions,
 }: {
   item: ConversationListItem;
-  isActive: boolean;
   isOpen: boolean;
-  selectionMode: boolean;
   isSelected: boolean;
-  onActivate: (id: string) => void;
-  onOpen: (id: string) => void;
-  onToggleStar: (item: ConversationListItem) => void;
-  onToggleSelect: (id: string) => void;
+  selecting: boolean;
+  searchTerms: string[];
+  showAccount: boolean;
+  href: string;
+  onFocusRow: (id: string) => void;
+  actions: RowActions;
 }) {
+  const unread = !item.isRead;
+  const followUps = item.openFollowUps || item.suggestedFollowUps;
   return (
-    <li data-conversation-id={item.id}>
-      <div
-        role="option"
-        aria-selected={isOpen}
-        tabIndex={isActive ? 0 : -1}
-        onMouseEnter={() => onActivate(item.id)}
-        onClick={() => (selectionMode ? onToggleSelect(item.id) : onOpen(item.id))}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" && !selectionMode) onOpen(item.id);
-        }}
+    <li
+      className={cn(
+        "group relative border-b border-border transition-colors",
+        isSelected || isOpen ? "bg-brand-50" : "hover:bg-surface has-[a:focus-visible]:bg-surface",
+      )}
+    >
+      {/* Reading position */}
+      {isOpen ? <span className="absolute inset-y-0 left-0 w-0.5 bg-brand-600" aria-hidden="true" /> : null}
+
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={isSelected}
+        aria-label={`Select ${item.subject || "conversation"} from ${item.senderName}`}
+        onClick={(event) => actions.onToggleSelect(item.id, event.shiftKey)}
         className={cn(
-          "group relative flex cursor-pointer items-start gap-3 px-3 py-2.5 outline-none transition-colors sm:px-4",
-          isOpen
-            ? "bg-brand-50/70"
-            : isActive
-              ? "bg-surface"
-              : "hover:bg-surface/70",
-          isActive && "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500/50",
+          "absolute left-0 top-0 z-10 flex h-11 w-9 items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-brand-500/60",
+          !selecting && "max-md:hidden",
         )}
       >
-        {isOpen ? <span className="absolute inset-y-0 left-0 w-0.5 bg-brand-600" aria-hidden="true" /> : null}
-
-        {selectionMode ? (
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={isSelected}
-            aria-label={`Select conversation with ${item.senderName}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleSelect(item.id);
-            }}
-            className={cn(
-              "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition-colors",
-              isSelected ? "border-brand-600 bg-brand-600 text-white" : "border-border-strong bg-background hover:border-brand-400",
-            )}
-          >
-            {isSelected ? <CheckCircle2 className="size-3" aria-hidden="true" /> : null}
-          </button>
-        ) : null}
-
         <span
-          aria-hidden="true"
           className={cn(
-            "mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold",
-            item.isRead ? "bg-surface-strong text-muted-foreground" : "bg-brand-100 text-brand-700",
+            "size-4 items-center justify-center rounded-[5px] border",
+            isSelected ? "flex border-brand-600 bg-brand-600 text-white" : "border-border-strong bg-background",
+            !isSelected && (selecting ? "flex" : "hidden group-hover:flex [button:focus-visible>&]:flex"),
           )}
         >
-          {getInitials(item.senderName) || "?"}
+          {isSelected ? <Check className="size-3" strokeWidth={3} aria-hidden="true" /> : null}
         </span>
+        {unread && !isSelected && !selecting ? (
+          <span className="size-2 rounded-full bg-brand-600 group-hover:hidden [button:focus-visible>&]:hidden" aria-hidden="true" />
+        ) : null}
+      </button>
+      {unread && !selecting ? (
+        <span className="absolute left-3.5 top-[18px] size-2 rounded-full bg-brand-600 md:hidden" aria-hidden="true" />
+      ) : null}
 
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline gap-2">
-            <p className={cn("truncate text-[13px]", item.isRead ? "font-medium text-muted-foreground" : "font-semibold text-foreground")}>
-              {item.senderName}
-            </p>
-            {item.folder === "sent" ? (
-              <span className="shrink-0 text-2xs text-subtle-foreground">To:</span>
-            ) : null}
-            <span className="ml-auto shrink-0 text-2xs tabular-nums text-subtle-foreground">
-              {formatRelativeTime(item.lastMessageAt)}
+      <div className="py-2.5 pl-9 pr-3">
+        <div className="flex items-baseline gap-2">
+          <a
+            href={href}
+            data-conversation={item.id}
+            aria-current={isOpen ? "true" : undefined}
+            onFocus={() => onFocusRow(item.id)}
+            onClick={(event) => {
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.button !== 0) return;
+              event.preventDefault();
+              if (selecting) actions.onToggleSelect(item.id, event.shiftKey);
+              else actions.onOpen(item.id);
+            }}
+            className={cn(
+              "min-w-0 truncate text-body outline-none after:absolute after:inset-0",
+              "focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-brand-500/60",
+              unread ? "font-semibold text-foreground" : "text-foreground",
+            )}
+          >
+            {unread ? <span className="sr-only">Unread, </span> : null}
+            {item.folder === "sent" ? <span className="font-normal text-muted-foreground">To </span> : null}
+            <Highlight text={item.senderName || item.senderEmail} terms={searchTerms} />
+          </a>
+          {item.messageCount > 1 ? (
+            <span className="shrink-0 text-caption tabular-nums text-subtle-foreground">
+              {item.messageCount}
+              <span className="sr-only"> messages</span>
             </span>
-          </div>
-          <p className={cn("truncate text-[13px]", item.isRead ? "text-muted-foreground" : "font-medium text-foreground")}>
-            {item.subject || "(no subject)"}
-          </p>
-          <p className="truncate text-xs text-subtle-foreground">{item.snippet}</p>
-
-          <div className="mt-1 flex h-4 items-center gap-1.5">
-            {!item.isRead ? (
-              <span className="size-1.5 shrink-0 rounded-full bg-brand-600" aria-label="Unread" />
-            ) : null}
-            {item.isPriority && item.priorityOverride !== "mute" ? (
-              <span
-                title={item.priorityReasons.map((reason) => reason.detail).join(" · ")}
-                className="inline-flex items-center gap-1 rounded-full bg-warning-50 px-1.5 py-px text-[10px] font-semibold text-warning-700"
-              >
-                <Flame className="size-2.5" aria-hidden="true" />
-                Priority
-              </span>
-            ) : null}
-            {item.priorityOverride === "boost" ? (
-              <span className="inline-flex items-center gap-0.5 rounded-full bg-brand-50 px-1.5 py-px text-[10px] font-semibold text-brand-700">
-                <ArrowUpRight className="size-2.5" aria-hidden="true" />
-                Pinned
-              </span>
-            ) : null}
-            {item.hasAttachments ? (
-              <Paperclip className="size-3 shrink-0 text-subtle-foreground" aria-label="Has attachments" />
-            ) : null}
-            {item.openFollowUps > 0 ? (
-              <span className="inline-flex items-center gap-0.5 text-[10px] font-medium text-success-700" title="Confirmed follow-up">
-                <ListChecks className="size-3" aria-hidden="true" />
-                {item.openFollowUps}
-              </span>
-            ) : item.suggestedFollowUps > 0 ? (
-              <span className="inline-flex items-center gap-0.5 text-[10px] text-subtle-foreground" title="Suggested follow-up — needs your confirmation">
-                <ListChecks className="size-3" aria-hidden="true" />
-                {item.suggestedFollowUps}
-              </span>
-            ) : null}
-            {item.messageCount > 1 ? (
-              <span className="shrink-0 text-[10px] font-medium text-subtle-foreground">{item.messageCount}</span>
-            ) : null}
-            <span className="ml-auto flex items-center gap-1">
-              {item.isArchived ? (
-                <span className="text-[10px] text-subtle-foreground">archived</span>
-              ) : null}
-              <button
-                type="button"
-                aria-label={item.isStarred ? "Remove star" : "Add star"}
-                aria-pressed={item.isStarred}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onToggleStar(item);
-                }}
-                className={cn(
-                  "rounded p-0.5 transition-colors",
-                  item.isStarred
-                    ? "text-warning-600"
-                    : "text-subtle-foreground/0 group-hover:text-subtle-foreground hover:!text-warning-600 focus-visible:!text-warning-600",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60",
-                )}
-              >
-                <Star className={cn("size-3.5", item.isStarred && "fill-current")} aria-hidden="true" />
-              </button>
-            </span>
-          </div>
+          ) : null}
+          <RelativeTime
+            iso={item.lastMessageAt}
+            className={cn(
+              "ml-auto shrink-0 text-caption transition-opacity md:group-hover:opacity-0",
+              unread ? "font-medium text-foreground" : "text-subtle-foreground",
+            )}
+          />
         </div>
+
+        <div className="flex items-baseline gap-2">
+          <p className={cn("min-w-0 flex-1 truncate text-[13px] leading-5", unread ? "font-medium text-foreground" : "text-foreground/85")}>
+            <Highlight text={item.subject || "(no subject)"} terms={searchTerms} />
+          </p>
+          {showAccount ? <span className="shrink-0 text-caption text-subtle-foreground">{PROVIDER_NAMES[item.provider]}</span> : null}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <p className="min-w-0 flex-1 truncate text-[13px] leading-5 text-muted-foreground">
+            {item.match ? (
+              <>
+                {item.match.source === "attachment" ? <Paperclip className="mr-1 inline size-3" aria-label="Attachment:" /> : null}
+                <Highlight text={item.match.text} terms={searchTerms} />
+              </>
+            ) : (
+              <Highlight text={item.snippet} terms={searchTerms} />
+            )}
+          </p>
+          <span className="flex shrink-0 items-center gap-1.5 text-subtle-foreground [&_svg]:size-3.5">
+            {item.snoozedUntil ? <AlarmClock aria-label="Snoozed" /> : null}
+            {item.isArchived ? <Archive aria-label="Archived" /> : null}
+            {item.hasSummary ? <Sparkles className="text-brand-600" aria-label="Summary ready" /> : null}
+            {item.hasAttachments ? <Paperclip aria-label="Has attachments" /> : null}
+            {followUps > 0 ? (
+              <span className="inline-flex items-center gap-0.5 text-caption tabular-nums">
+                <ListChecks aria-label={item.openFollowUps ? "Follow-ups:" : "Suggested follow-ups:"} />
+                {followUps}
+              </span>
+            ) : null}
+            {item.isPriority ? <Flag className="text-warning-600" aria-label="Priority" /> : null}
+            {item.isStarred ? <Star className="fill-current text-warning-600" aria-label="Starred" /> : null}
+          </span>
+        </div>
+      </div>
+
+      {/* Quick actions for pointer users; the same actions exist as shortcuts and in the reader. */}
+      <div className="absolute right-2 top-1.5 z-10 hidden items-center rounded-lg bg-inherit md:group-hover:flex">
+        <RowButton label={item.isStarred ? "Remove star" : "Star"} onClick={() => actions.onStar(item)}>
+          <Star className={cn(item.isStarred && "fill-current text-warning-600")} aria-hidden="true" />
+        </RowButton>
+        <RowButton label={unread ? "Mark as read" : "Mark as unread"} onClick={() => actions.onRead(item)}>
+          {unread ? <MailOpen aria-hidden="true" /> : <Mail aria-hidden="true" />}
+        </RowButton>
+        <RowButton label={item.isArchived ? "Move to inbox" : "Archive"} onClick={() => actions.onArchive(item)}>
+          {item.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
+        </RowButton>
       </div>
     </li>
   );
 }
 
-function ListEmptyState({ view, searching }: { view: InboxViewId; searching: boolean }) {
-  if (searching) {
+function RowButton({ label, onClick, children }: { label: string; onClick: () => void; children: React.ReactNode }) {
+  return (
+    <Button variant="ghost" size="icon-xs" tabIndex={-1} aria-label={label} title={label} onClick={onClick}>
+      {children}
+    </Button>
+  );
+}
+
+const EMPTY: Partial<Record<InboxViewId, [title: string, description: string]>> = {
+  all: ["You're all caught up", "New conversations appear here as they arrive."],
+  priority: ["Nothing urgent", "Conversations with a direct question, a deadline or an open request show up here."],
+  unread: ["Nothing unread", "You've opened every conversation."],
+  starred: ["No starred conversations", "Star a conversation to find it here later."],
+  sent: ["No sent messages", "Conversations you've written in show up here."],
+  snoozed: ["Nothing snoozed", "Snoozed conversations wait here and return to the inbox at the time you pick."],
+  archived: ["Nothing archived", "Archived conversations stay here and remain searchable."],
+};
+
+function ListEmpty({ view, filtered }: { view: InboxViewId; filtered: boolean }) {
+  if (filtered) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-16 text-center">
-        <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-muted-foreground">
-          <SearchX className="size-5" aria-hidden="true" />
-        </span>
-        <div>
-          <p className="text-sm font-medium text-foreground">No conversations match</p>
-          <p className="mt-1 text-xs text-muted-foreground">
-            Try a different term, or clear the filters — search covers senders, subjects, and message bodies.
-          </p>
-        </div>
-      </div>
+      <EmptyState
+        icon={SearchX}
+        title="No matches"
+        description="Check the spelling or use fewer words. Search covers people, subjects, messages and attachment names."
+      />
     );
   }
-
-  const emptyCopy: Partial<Record<InboxViewId, { title: string; body: string }>> = {
-    all: { title: "Inbox zero", body: "Nothing needs your attention. New conversations appear the moment they sync." },
-    priority: { title: "Nothing prioritized right now", body: "Priority appears when a thread carries a direct question, a deadline, or an open commitment." },
-    unread: { title: "All read", body: "You've seen every conversation. Nice." },
-    starred: { title: "No starred conversations", body: "Star a conversation to keep it close — starred threads survive archive purges." },
-    sent: { title: "Nothing sent yet", body: "Your outgoing messages will collect here." },
-    snoozed: { title: "Nothing snoozed", body: "Snooze a conversation and it resurfaces exactly when you choose." },
-    archived: { title: "Archive is empty", body: "Archived conversations stay searchable and one click from restored." },
-  };
-  const copy = emptyCopy[view] ?? { title: "Nothing here yet", body: "This view fills up as your mailbox syncs." };
-
-  return (
-    <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-16 text-center">
-      <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-muted-foreground">
-        {view === "unread" ? <MailOpen className="size-5" aria-hidden="true" /> : <Inbox className="size-5" aria-hidden="true" />}
-      </span>
-      <div>
-        <p className="text-sm font-medium text-foreground">{copy.title}</p>
-        <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted-foreground">{copy.body}</p>
-      </div>
-      {view === "sent" ? (
-        <Link href={routes.app.inbox} className={cn(buttonVariants({ variant: "outline", size: "sm" }))}>
-          <FileText className="size-3.5" aria-hidden="true" />
-          Back to inbox
-        </Link>
-      ) : null}
-    </div>
-  );
+  const [title, description] = EMPTY[view] ?? EMPTY.all!;
+  return <EmptyState icon={Inbox} title={title} description={description} />;
 }

@@ -9,6 +9,8 @@ export default defineConfig({
     setupFiles: ["tests/unit/setup.ts"],
     testTimeout: 240_000, // DB tests run against remote Postgres; allow for WAN latency
     hookTimeout: 120_000,
+    // Each worker holds up to 3 of the session pooler's few client slots.
+    maxWorkers: 3,
   },
   resolve: {
     alias: {

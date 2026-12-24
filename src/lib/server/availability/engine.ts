@@ -1,19 +1,33 @@
 /**
- * Availability slot engine (Part 4) — pure functions, no database access.
+ * Availability engine: pure functions, no database access.
  *
- * Inputs are plain data (rules, exceptions, busy intervals); the booking
- * service re-runs `isSlotAvailable` inside its transaction so a booking is
- * confirmed only against live state, never against a stale browser list.
+ * `computeSlots` (what a guest sees) and `isSlotAvailable` (what the booking
+ * transaction checks) share one evaluation, so a slot that is offered is
+ * judged by exactly the rules that offered it.
  *
- * All wall-clock logic resolves through the IANA tz engine, so overnight
- * windows and DST-transition days behave correctly.
+ * Order of rules
+ *   1. Bookable windows: weekday rules plus "free" exceptions. Touching and
+ *      overlapping windows join, and windows may cross midnight.
+ *   2. Time off, holidays and blocks always win over a window.
+ *   3. Busy events always win, with room for this meeting's own buffers.
+ *   4. Notice, booking window, and limits per day and per week.
+ *
+ * Results carry a code and a neutral reason. Neither ever names the event in
+ * the way: that information belongs to the calendar owner only.
  */
 
-import { localParts, zonedTimeToUtc, dayKeyInZone, addDaysInZone, startOfDayInZone } from "@/lib/calendar/tz";
+import {
+  addDaysInZone,
+  dayKeyInZone,
+  dayKeyMinuteToUtc,
+  minutesOfDayInZone,
+  shiftDayKey,
+  weekdayOfDayKey,
+} from "@/lib/calendar/tz";
 
 export interface AvailabilityRuleData {
   weekday: number; // 0 (Sunday) … 6 (Saturday)
-  startMinute: number; // minutes from local midnight; end < start crosses midnight
+  startMinute: number; // minutes from local midnight; end <= start crosses midnight
   endMinute: number;
 }
 
@@ -21,15 +35,14 @@ export interface AvailabilityExceptionData {
   kind: "busy" | "free" | "holiday" | "time-off";
   startUtc: Date;
   endUtc: Date;
-  title?: string;
 }
 
 export interface BusyIntervalData {
   startUtc: Date;
   endUtc: Date;
-  title?: string;
-  /** Busy events respect the organizer's "show as free" choice. */
-  showAs?: "busy" | "free";
+  /** Free time this block itself asks for, such as a booking with its own buffers. */
+  bufferBeforeMinutes?: number;
+  bufferAfterMinutes?: number;
 }
 
 export interface AvailabilityProfileData {
@@ -39,309 +52,246 @@ export interface AvailabilityProfileData {
   minimumNoticeHours: number;
   maximumAdvanceDays: number;
   dailyBookingLimit: number | null;
+  slotStepMinutes?: number;
 }
 
-export interface SlotCandidate {
+/** Limits of one meeting type, counted over its own bookings. */
+export interface TypeLimitData {
+  daily: number | null;
+  /** Weeks start on Monday in the profile's zone. */
+  weekly: number | null;
+  bookingStarts: Date[];
+}
+
+export interface AvailabilitySlot {
   startUtc: Date;
   endUtc: Date;
-  /** Local wall-clock keys for display in the organizer's zone. */
+  /** Date and minute in the profile's zone. */
   localDayKey: string;
   localStartMinute: number;
 }
 
-export interface AvailabilitySlot extends SlotCandidate {
-  reasons: string[];
-}
+export type UnavailableCode = "duration" | "notice" | "window" | "hours" | "time-off" | "busy" | "limit";
 
-interface Window {
-  startUtc: Date;
-  endUtc: Date;
-  source: string;
+const REASONS: Record<UnavailableCode, string> = {
+  duration: "The length doesn't match this meeting type",
+  notice: "This time is too soon to book",
+  window: "This date can't be booked yet",
+  hours: "This time is outside the available hours",
+  "time-off": "This time isn't available",
+  busy: "This time was just taken",
+  limit: "This day is fully booked",
+};
+
+interface Span {
+  start: number;
+  end: number;
 }
 
 const MINUTE = 60_000;
-const DAY_MS = 86_400_000;
+const DEFAULT_STEP = 15;
 
-function overlaps(aStart: Date, aEnd: Date, bStart: Date, bEnd: Date): boolean {
-  return aStart.getTime() < bEnd.getTime() && bStart.getTime() < aEnd.getTime();
-}
-
-/** Local instant for (dayKey + minute-of-day) in the profile's zone. */
-function localInstant(dayKey: string, minuteOfDay: number, timeZone: string): Date {
-  const [year, month, day] = dayKey.split("-").map(Number);
-  const overflowDays = Math.floor(minuteOfDay / 1440);
-  const withinDay = minuteOfDay % 1440;
-  const base = Date.UTC(year!, month! - 1, day! + overflowDays);
-  const normalized = new Date(base);
-  return zonedTimeToUtc(
-    {
-      year: normalized.getUTCFullYear(),
-      month: normalized.getUTCMonth() + 1,
-      day: normalized.getUTCDate(),
-      hour: Math.floor(withinDay / 60),
-      minute: withinDay % 60,
-    },
-    timeZone,
-  );
-}
-
-/** The next local calendar date after a day key. */
-function nextDayKey(dayKey: string): string {
-  const [year, month, day] = dayKey.split("-").map(Number);
-  const shifted = new Date(Date.UTC(year!, month! - 1, day! + 1));
-  return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
-}
-
-/** A rule's end instant; end < start crosses midnight into the next day. */
-function ruleWindow(rule: AvailabilityRuleData, dayKey: string, timeZone: string): Window {
-  const startUtc = localInstant(dayKey, rule.startMinute, timeZone);
-  const endUtc =
-    rule.endMinute > rule.startMinute
-      ? localInstant(dayKey, rule.endMinute, timeZone)
-      : localInstant(nextDayKey(dayKey), rule.endMinute, timeZone);
-  return { startUtc, endUtc, source: `rule-${rule.weekday}-${rule.startMinute}` };
-}
-
-/** End of the booking window: local end of the (now + advanceDays−1)-th day. */
-function advanceWindowEnd(nowUtc: Date, maximumAdvanceDays: number, timeZone: string): Date {
-  const days = Math.max(1, maximumAdvanceDays) - 1;
-  return new Date(
-    startOfDayInZone(new Date(nowUtc.getTime() + days * DAY_MS), timeZone).getTime() + DAY_MS,
-  );
-}
-
-function subtractWindows(windows: Window[], cutStart: Date, cutEnd: Date): Window[] {
-  const result: Window[] = [];
-  for (const window of windows) {
-    if (!overlaps(window.startUtc, window.endUtc, cutStart, cutEnd)) {
-      result.push(window);
-      continue;
-    }
-    if (cutStart.getTime() > window.startUtc.getTime()) {
-      result.push({
-        ...window,
-        startUtc: window.startUtc,
-        endUtc: new Date(Math.min(cutStart.getTime(), window.endUtc.getTime())),
-      });
-    }
-    if (cutEnd.getTime() < window.endUtc.getTime()) {
-      result.push({
-        ...window,
-        startUtc: new Date(Math.max(cutEnd.getTime(), window.startUtc.getTime())),
-        endUtc: window.endUtc,
-      });
-    }
-  }
-  return result.filter((w) => w.endUtc.getTime() - w.startUtc.getTime() >= MINUTE);
-}
-
-/**
- * Computes bookable slots for the next `days` local days (defaults to the
- * profile's advance window). Busy intervals expand by the profile's buffers.
- */
-export function computeSlots(input: {
+export interface AvailabilityInput {
   profile: AvailabilityProfileData;
   rules: AvailabilityRuleData[];
   exceptions: AvailabilityExceptionData[];
   busy: BusyIntervalData[];
-  /** Existing booking starts, for daily limits (organizer-side). */
+  /** Starts of confirmed bookings, for the daily limit. */
   existingBookingStarts?: Date[];
-  durationMinutes: number;
+  typeLimits?: TypeLimitData;
   nowUtc: Date;
-  days?: number;
-  slotStepMinutes?: number;
-  limit?: number;
-}): AvailabilitySlot[] {
-  const { profile, rules, exceptions, busy } = input;
-  const timeZone = profile.timeZone;
-  const stepMs = (input.slotStepMinutes ?? 15) * MINUTE;
-  const durationMs = input.durationMinutes * MINUTE;
-  const noticeCutoff = new Date(input.nowUtc.getTime() + profile.minimumNoticeHours * 3_600_000);
-  const windowEnd = advanceWindowEnd(input.nowUtc, profile.maximumAdvanceDays, timeZone);
-  const totalDays = input.days ?? profile.maximumAdvanceDays;
+}
+
+/** The Monday that begins the week of a date. */
+const weekOf = (dayKey: string) => shiftDayKey(dayKey, -((weekdayOfDayKey(dayKey) + 6) % 7));
+
+/** End of the booking window: midnight after its last day (today is day one). */
+export function bookingWindowEnd(nowUtc: Date, profile: AvailabilityProfileData): Date {
+  return addDaysInZone(nowUtc, Math.max(1, profile.maximumAdvanceDays), profile.timeZone);
+}
+
+function mergeSpans(spans: Span[]): Span[] {
+  const merged: Span[] = [];
+  for (const span of [...spans].sort((a, b) => a.start - b.start)) {
+    const last = merged[merged.length - 1];
+    if (last && span.start <= last.end) last.end = Math.max(last.end, span.end);
+    else merged.push({ ...span });
+  }
+  return merged;
+}
+
+/** Windows that begin on `dayKey` or, for exceptions, anywhere. */
+function rawWindows(input: AvailabilityInput, firstDay: string, dayCount: number): Span[] {
+  const { timeZone } = input.profile;
+  const spans: Span[] = [];
+  for (let offset = 0; offset < dayCount; offset += 1) {
+    const dayKey = shiftDayKey(firstDay, offset);
+    const weekday = weekdayOfDayKey(dayKey);
+    for (const rule of input.rules) {
+      if (rule.weekday !== weekday) continue;
+      const endMinute = rule.endMinute > rule.startMinute ? rule.endMinute : rule.endMinute + 1440;
+      const start = dayKeyMinuteToUtc(dayKey, rule.startMinute, timeZone).getTime();
+      const end = dayKeyMinuteToUtc(dayKey, endMinute, timeZone).getTime();
+      if (end > start) spans.push({ start, end });
+    }
+  }
+  for (const exception of input.exceptions) {
+    if (exception.kind === "free") spans.push({ start: exception.startUtc.getTime(), end: exception.endUtc.getTime() });
+  }
+  return spans;
+}
+
+class Evaluator {
+  readonly raw: Span[];
+  private readonly open: Span[];
+  private readonly timeOff: Span[];
+  private readonly busy: Span[];
+  private readonly perDay = new Map<string, number>();
+  private readonly typePerDay = new Map<string, number>();
+  private readonly typePerWeek = new Map<string, number>();
+  private readonly notice: number;
+  private readonly windowEnd: number;
+  private readonly step: number;
+
+  constructor(
+    private readonly input: AvailabilityInput,
+    firstDay: string,
+    dayCount: number,
+  ) {
+    const { profile, nowUtc } = input;
+    // One day back for a window that started before midnight, one ahead for a
+    // slot that runs into the next day's window.
+    this.raw = rawWindows(input, shiftDayKey(firstDay, -1), dayCount + 2);
+    this.open = mergeSpans(this.raw);
+    this.timeOff = mergeSpans(
+      input.exceptions
+        .filter((exception) => exception.kind !== "free")
+        .map((exception) => ({ start: exception.startUtc.getTime(), end: exception.endUtc.getTime() })),
+    );
+    // Room for the new meeting's buffers: it needs `before` minutes free ahead
+    // of it, so each busy block reaches that much further to the right, and
+    // `after` minutes further to the left. Where the block asks for more room
+    // than the new meeting, the longer of the two pauses counts.
+    this.busy = mergeSpans(
+      input.busy.map((interval) => ({
+        start: interval.startUtc.getTime() - Math.max(profile.bufferAfterMinutes, interval.bufferBeforeMinutes ?? 0) * MINUTE,
+        end: interval.endUtc.getTime() + Math.max(profile.bufferBeforeMinutes, interval.bufferAfterMinutes ?? 0) * MINUTE,
+      })),
+    );
+    for (const start of input.existingBookingStarts ?? []) {
+      const key = dayKeyInZone(start, profile.timeZone);
+      this.perDay.set(key, (this.perDay.get(key) ?? 0) + 1);
+    }
+    for (const start of input.typeLimits?.bookingStarts ?? []) {
+      const key = dayKeyInZone(start, profile.timeZone);
+      this.typePerDay.set(key, (this.typePerDay.get(key) ?? 0) + 1);
+      this.typePerWeek.set(weekOf(key), (this.typePerWeek.get(weekOf(key)) ?? 0) + 1);
+    }
+    this.notice = nowUtc.getTime() + profile.minimumNoticeHours * 60 * MINUTE;
+    this.windowEnd = bookingWindowEnd(nowUtc, profile).getTime();
+    this.step = Math.max(5, profile.slotStepMinutes ?? DEFAULT_STEP) * MINUTE;
+  }
+
+  private static hits(spans: Span[], start: number, end: number): boolean {
+    let [low, high] = [0, spans.length];
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (spans[middle]!.end <= start) low = middle + 1;
+      else high = middle;
+    }
+    return low < spans.length && spans[low]!.start < end;
+  }
+
+  check(start: number, end: number): UnavailableCode | null {
+    if (start < this.notice) return "notice";
+    if (end > this.windowEnd) return "window";
+    if (!this.open.some((span) => start >= span.start && end <= span.end)) return "hours";
+    if (Evaluator.hits(this.timeOff, start, end)) return "time-off";
+    if (Evaluator.hits(this.busy, start, end)) return "busy";
+    const { dailyBookingLimit, timeZone } = this.input.profile;
+    if (dailyBookingLimit !== null && (this.perDay.get(dayKeyInZone(new Date(start), timeZone)) ?? 0) >= dailyBookingLimit) {
+      return "limit";
+    }
+    const own = this.input.typeLimits;
+    if (own && (own.daily !== null || own.weekly !== null)) {
+      const key = dayKeyInZone(new Date(start), timeZone);
+      if (own.daily !== null && (this.typePerDay.get(key) ?? 0) >= own.daily) return "limit";
+      if (own.weekly !== null && (this.typePerWeek.get(weekOf(key)) ?? 0) >= own.weekly) return "limit";
+    }
+    return null;
+  }
+
+  /** Start times come from the grid of a window, never from the request alone. */
+  onGrid(start: number): boolean {
+    return this.raw.some((span) => start >= span.start && start < span.end && (start - span.start) % this.step === 0);
+  }
+
+  *starts(): Generator<number> {
+    const seen = new Set<number>();
+    for (const span of this.raw) {
+      for (let start = span.start; start < span.end; start += this.step) {
+        if (seen.has(start)) continue;
+        seen.add(start);
+        yield start;
+      }
+    }
+  }
+}
+
+/** Bookable slots for `days` days, counted from today or from `fromDay`. */
+export function computeSlots(
+  input: AvailabilityInput & { durationMinutes: number; days?: number; fromDay?: string; limit?: number },
+): AvailabilitySlot[] {
+  const { timeZone } = input.profile;
+  const firstDay = input.fromDay ?? dayKeyInZone(input.nowUtc, timeZone);
+  const days = input.days ?? input.profile.maximumAdvanceDays;
+  const evaluator = new Evaluator(input, firstDay, days);
+  const from = dayKeyMinuteToUtc(firstDay, 0, timeZone).getTime();
+  // An evening window of the last day may run past midnight.
+  const lastDay = shiftDayKey(firstDay, days);
+  const until = dayKeyMinuteToUtc(lastDay, 0, timeZone).getTime();
+  const belongsToRange = (start: number) =>
+    start >= from &&
+    (start < until ||
+      evaluator.raw.some((span) => span.start < until && span.start >= from && start >= span.start && start < span.end));
 
   const slots: AvailabilitySlot[] = [];
-  const dayCounters = new Map<string, number>();
-  for (const bookingStart of input.existingBookingStarts ?? []) {
-    const key = dayKeyInZone(bookingStart, timeZone);
-    dayCounters.set(key, (dayCounters.get(key) ?? 0) + 1);
+  for (const start of evaluator.starts()) {
+    const end = start + input.durationMinutes * MINUTE;
+    if (!belongsToRange(start) || evaluator.check(start, end) !== null) continue;
+    const startUtc = new Date(start);
+    slots.push({
+      startUtc,
+      endUtc: new Date(end),
+      localDayKey: dayKeyInZone(startUtc, timeZone),
+      localStartMinute: minutesOfDayInZone(startUtc, timeZone),
+    });
   }
-
-  for (let dayOffset = 0; dayOffset < totalDays && slots.length < (input.limit ?? 400); dayOffset += 1) {
-    const dayStart = addDaysInZone(input.nowUtc, dayOffset, timeZone);
-    const dayKey = dayKeyInZone(dayStart, timeZone);
-    const weekday = localParts(dayStart, timeZone).weekday;
-
-    if (profile.dailyBookingLimit !== null) {
-      const used = dayCounters.get(dayKey) ?? 0;
-      if (used >= profile.dailyBookingLimit) continue;
-    }
-
-    // 1. Working windows from the weekday rules (supports overnight spans).
-    const windows: Window[] = rules
-      .filter((rule) => rule.weekday === weekday)
-      .map((rule) => ruleWindow(rule, dayKey, timeZone))
-      .filter((w) => w.endUtc.getTime() - w.startUtc.getTime() >= durationMs);
-
-    // "free" exceptions add bookable windows outside working hours.
-    for (const exception of exceptions) {
-      if (exception.kind === "free") {
-        windows.push({ startUtc: exception.startUtc, endUtc: exception.endUtc, source: "exception-free" });
-      }
-    }
-    if (windows.length === 0) continue;
-
-    // 2. Blocked intervals: blocking exceptions + busy events, the latter
-    //    expanded by the profile's buffers.
-    const blocked: { startUtc: Date; endUtc: Date }[] = exceptions
-      .filter((exception) => exception.kind !== "free")
-      .map((exception) => ({ startUtc: exception.startUtc, endUtc: exception.endUtc }));
-    for (const interval of busy) {
-      if (interval.showAs === "free") continue;
-      blocked.push({
-        startUtc: new Date(interval.startUtc.getTime() - profile.bufferBeforeMinutes * MINUTE),
-        endUtc: new Date(interval.endUtc.getTime() + profile.bufferAfterMinutes * MINUTE),
-      });
-    }
-
-    // 3. Emit candidates on a grid anchored at each window's start; blocked
-    //    intervals skip candidates instead of splitting windows, so the grid
-    //    stays on clean :00/:15/:30/:45 marks.
-    let remainingToday =
-      profile.dailyBookingLimit === null
-        ? Number.POSITIVE_INFINITY
-        : profile.dailyBookingLimit - (dayCounters.get(dayKey) ?? 0);
-    for (const window of windows) {
-      for (
-        let slotStart = window.startUtc.getTime();
-        slotStart + durationMs <= window.endUtc.getTime();
-        slotStart += stepMs
-      ) {
-        if (slots.length >= (input.limit ?? 400)) break;
-        if (remainingToday <= 0) break;
-        const startUtc = new Date(slotStart);
-        const endUtc = new Date(slotStart + durationMs);
-        if (startUtc < noticeCutoff) continue;
-        if (endUtc > windowEnd) continue;
-        const hitsBlocked = blocked.some(
-          (interval) =>
-            slotStart < interval.endUtc.getTime() && interval.startUtc.getTime() < slotStart + durationMs,
-        );
-        if (hitsBlocked) continue;
-
-        const localStart = localParts(startUtc, timeZone);
-        slots.push({
-          startUtc,
-          endUtc,
-          localDayKey: dayKey,
-          localStartMinute: localStart.hour * 60 + localStart.minute,
-          reasons: [slotReason(localStart.hour, timeZone)],
-        });
-        remainingToday -= 1;
-      }
-    }
-  }
-
-  return slots;
+  slots.sort((a, b) => a.startUtc.getTime() - b.startUtc.getTime());
+  return input.limit === undefined ? slots : slots.slice(0, input.limit);
 }
 
-function slotReason(localHour: number, timeZone: string): string {
-  const partOfDay =
-    localHour < 12 ? "morning" : localHour < 17 ? "afternoon" : "evening";
-  return `Within working hours (${partOfDay}, ${timeZone})`;
-}
-
-/**
- * Revalidates a single slot against live data. The booking transaction calls
- * this with freshly-read state before confirming a reservation.
- */
+/** Judges one requested slot against current data. */
 export function isSlotAvailable(
   slot: { startUtc: Date; endUtc: Date },
-  input: {
-    profile: AvailabilityProfileData;
-    rules: AvailabilityRuleData[];
-    exceptions: AvailabilityExceptionData[];
-    busy: BusyIntervalData[];
-    existingBookingStarts?: Date[];
-    durationMinutes?: number;
-    nowUtc: Date;
-  },
-): { ok: true } | { ok: false; reason: string } {
-  const { profile } = input;
-  const durationMinutes =
-    input.durationMinutes ?? Math.round((slot.endUtc.getTime() - slot.startUtc.getTime()) / MINUTE);
-
-  // Notice and advance window.
-  const noticeCutoff = new Date(input.nowUtc.getTime() + profile.minimumNoticeHours * 3_600_000);
-  if (slot.startUtc < noticeCutoff) {
-    return { ok: false, reason: `Requires ${profile.minimumNoticeHours}h minimum notice` };
-  }
-  const windowEnd = advanceWindowEnd(input.nowUtc, profile.maximumAdvanceDays, profile.timeZone);
-  if (slot.endUtc > windowEnd) {
-    return { ok: false, reason: `Outside the ${profile.maximumAdvanceDays}-day booking window` };
-  }
-
-  // The slot must sit inside working windows (minus exceptions, plus frees).
-  const timeZone = profile.timeZone;
-  const dayKey = dayKeyInZone(slot.startUtc, timeZone);
-  const weekday = localParts(slot.startUtc, timeZone).weekday;
-  let windows: Window[] = input.rules
-    .filter((rule) => rule.weekday === weekday)
-    .map((rule) => ruleWindow(rule, dayKey, timeZone));
-  for (const exception of input.exceptions) {
-    if (exception.kind === "free") {
-      windows.push({ startUtc: exception.startUtc, endUtc: exception.endUtc, source: "free" });
-    } else {
-      windows = subtractWindows(windows, exception.startUtc, exception.endUtc);
-    }
-  }
-
-  const inWindow = windows.some(
-    (w) => slot.startUtc >= w.startUtc && slot.endUtc <= w.endUtc,
-  );
-  // A "free" exception only unblocks dates, never busy events.
-  const freeOverride = input.exceptions.some(
-    (e) => e.kind === "free" && overlaps(slot.startUtc, slot.endUtc, e.startUtc, e.endUtc),
-  );
-  if (!inWindow && !freeOverride) {
-    return { ok: false, reason: "Outside working hours or during time off" };
-  }
-
-  // Buffers + busy events (free overrides never beat real busy events).
-  for (const interval of input.busy) {
-    if (interval.showAs === "free") continue;
-    const blockedStart = new Date(interval.startUtc.getTime() - profile.bufferBeforeMinutes * MINUTE);
-    const blockedEnd = new Date(interval.endUtc.getTime() + profile.bufferAfterMinutes * MINUTE);
-    if (overlaps(slot.startUtc, slot.endUtc, blockedStart, blockedEnd)) {
-      return {
-        ok: false,
-        reason: interval.title ? `Conflicts with ${interval.title} (incl. buffers)` : "Conflicts with an existing event",
-      };
-    }
-  }
-
-  // Daily limit.
-  if (profile.dailyBookingLimit !== null) {
-    const sameDay = (input.existingBookingStarts ?? []).filter(
-      (start) => dayKeyInZone(start, timeZone) === dayKey,
-    );
-    if (sameDay.length >= profile.dailyBookingLimit) {
-      return { ok: false, reason: `Daily booking limit reached (${profile.dailyBookingLimit})` };
-    }
-  }
-
-  void durationMinutes;
-  return { ok: true };
+  input: AvailabilityInput & { durationMinutes?: number },
+): { ok: true } | { ok: false; code: UnavailableCode; reason: string } {
+  const refuse = (code: UnavailableCode) => ({ ok: false as const, code, reason: REASONS[code] });
+  const [start, end] = [slot.startUtc.getTime(), slot.endUtc.getTime()];
+  if (input.durationMinutes !== undefined && end - start !== input.durationMinutes * MINUTE) return refuse("duration");
+  if (!(end > start)) return refuse("duration");
+  const evaluator = new Evaluator(input, dayKeyInZone(slot.startUtc, input.profile.timeZone), 1);
+  const code = evaluator.check(start, end);
+  if (code) return refuse(code);
+  return evaluator.onGrid(start) ? { ok: true } : refuse("hours");
 }
 
-/** Overlap helper reused by conflict detection and the conflict assistant. */
+/** Shared time of two intervals; null when they only touch. */
 export function intervalOverlap(
   a: { startUtc: Date; endUtc: Date },
   b: { startUtc: Date; endUtc: Date },
 ): { startUtc: Date; endUtc: Date } | null {
-  if (!overlaps(a.startUtc, a.endUtc, b.startUtc, b.endUtc)) return null;
-  return {
-    startUtc: new Date(Math.max(a.startUtc.getTime(), b.startUtc.getTime())),
-    endUtc: new Date(Math.min(a.endUtc.getTime(), b.endUtc.getTime())),
-  };
+  const start = Math.max(a.startUtc.getTime(), b.startUtc.getTime());
+  const end = Math.min(a.endUtc.getTime(), b.endUtc.getTime());
+  return start < end ? { startUtc: new Date(start), endUtc: new Date(end) } : null;
 }

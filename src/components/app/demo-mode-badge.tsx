@@ -30,7 +30,7 @@ export function DemoModeBadge() {
 
   return (
     <span
-      className="hidden items-center gap-1.5 rounded-full border border-warning-200 bg-warning-50 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide text-warning-700 sm:inline-flex"
+      className="hidden items-center gap-1.5 rounded-full border border-warning-200 bg-warning-50 px-2.5 py-1 text-[11px] font-semibold text-warning-700 sm:inline-flex"
       title="You are exploring MeetingOS with isolated sample data."
     >
       <FlaskConical className="size-3" aria-hidden="true" />

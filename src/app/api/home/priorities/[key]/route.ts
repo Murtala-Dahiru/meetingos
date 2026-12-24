@@ -1,8 +1,9 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser } from "@/lib/server/session";
 import { rateLimit } from "@/lib/server/rate-limit";
+import { approveBooking } from "@/lib/server/booking/service";
 import { applyWorkspaceOp } from "@/lib/server/meetings/workspace-ops";
 import { resolveWorkspaceAccess, resolveWorkspaceViewer } from "@/lib/server/meetings/workspace-access";
 import { updateFollowUp, confirmFollowUp } from "@/lib/server/inbox/operations";
@@ -13,7 +14,8 @@ import type { WorkspaceOp } from "@/lib/workspace/protocol";
  *
  * Home owns no records: every mutation routes to the canonical writer for
  * the source (workspace ops for meeting actions and decisions, the inbox
- * operations for follow-ups), re-checking permissions server-side.
+ * operations for follow-ups, the booking service for requests), re-checking
+ * permissions server-side.
  *
  * key = `<sourceType>:<sourceId>` (the canonical identity from the
  * aggregation services). Never trust client-side flags.
@@ -115,6 +117,13 @@ export async function PATCH(request: Request, context: { params: Promise<{ key: 
     }
     if (!outcome.ok) return error(400, outcome.code ?? "invalid", outcome.message ?? "Could not update.");
     return NextResponse.json({ ok: true });
+  }
+
+  // ── Booking requests: canonical path is the booking service ─────────────
+  if (sourceType === "booking") {
+    if (body.action !== "approve") return error(400, "invalid", "This item doesn't support that change.");
+    const outcome = await approveBooking(user.id, sourceId, { later: after });
+    return outcome.ok ? NextResponse.json({ ok: true }) : error(400, outcome.code, outcome.message);
   }
 
   // ── Approvals: canonical path is the decision op engine ─────────────────

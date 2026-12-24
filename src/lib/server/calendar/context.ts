@@ -77,24 +77,30 @@ function slugify(value: string): string {
   );
 }
 
+export interface KnownContact {
+  id: string;
+  name: string;
+}
+
 /** Resolves an email to the user's contact, creating one when unknown. */
 export async function resolveOrCreateContact(
   userId: string,
   emailAddress: string,
   name?: string,
-): Promise<string | null> {
+): Promise<KnownContact | null> {
   const email = emailAddress.trim().toLowerCase();
   if (!email.includes("@")) return null;
-  const existing = await prisma.contact.findUnique({
-    where: { userId_emailAddress: { userId, emailAddress: email } },
-    select: { id: true },
+  // Any address of a contact counts, and a merged contact means its survivor.
+  const known = await prisma.contact.findMany({
+    where: { userId, OR: [{ emailAddress: email }, { identities: { some: { kind: "email", value: email } } }] },
+    select: { id: true, name: true, mergedInto: { select: { id: true, name: true } } },
   });
-  if (existing) return existing.id;
-  const created = await prisma.contact.create({
-    data: { userId, emailAddress: email, name: name?.trim() || email.split("@")[0]! },
-    select: { id: true },
+  const existing = known.find((contact) => !contact.mergedInto) ?? known[0];
+  if (existing) return existing.mergedInto ?? { id: existing.id, name: existing.name };
+  return prisma.contact.create({
+    data: { userId, emailAddress: email, name: name?.trim() || email.split("@")[0]!, source: "calendar" },
+    select: { id: true, name: true },
   });
-  return created.id;
 }
 
 /** The user's default availability profile, if configured. */
@@ -119,4 +125,40 @@ export async function getUserTimeZone(userId: string): Promise<string> {
     select: { timeZone: true },
   });
   return preference?.timeZone ?? "UTC";
+}
+
+/** Absolute address of a page, for mail and calendar files. Null when unknown. */
+export function appUrl(path: string): string | null {
+  const base = process.env.APP_URL;
+  return base ? new URL(path, base).toString() : null;
+}
+
+/** Everyone starts with weekday office hours they can adjust. */
+export async function ensureDefaultProfile(userId: string) {
+  const existing = await getDefaultAvailabilityProfile(userId);
+  if (existing) return existing;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"availability-default:" + userId}))`;
+    const raced = await tx.availabilityProfile.findFirst({ where: { userId }, include: { rules: true } });
+    if (raced) return raced;
+    return tx.availabilityProfile.create({
+      data: {
+        userId,
+        name: "Working hours",
+        isDefault: true,
+        rules: { create: [1, 2, 3, 4, 5].map((weekday) => ({ weekday, startMinute: 540, endMinute: 1020 })) },
+      },
+      include: { rules: true },
+    });
+  });
+}
+
+/** "20,5" → [20, 5]. Ignores anything that isn't a sensible number of minutes. */
+export function parseReminderMinutes(value: string): number[] {
+  const minutes = value
+    .split(",")
+    .filter((part) => part.trim() !== "")
+    .map(Number)
+    .filter((minute) => Number.isInteger(minute) && minute >= 0 && minute <= 20_160);
+  return [...new Set(minutes)].slice(0, 5);
 }

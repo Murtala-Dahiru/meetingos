@@ -1,218 +1,107 @@
-/**
- * Workspace access — the server-side authorization boundary for every
- * Phase 5 capability (agenda, notes, documents, canvas, decisions, actions,
- * polls, questions, parking lot, facilitation, outcomes).
- *
- * The viewer's capabilities are computed HERE from database state (meeting
- * ownership, participant rows, invitations, facilitator designation, guest
- * identity) — never from anything the browser claims. UI hiding is never the
- * enforcement layer; every op re-resolves access server-side.
- */
-
-import { cookies } from "next/headers";
-import { meetingAuthority } from "@/lib/server/tenant";
 import { prisma } from "@/lib/server/db";
-import { getSessionUser, type SessionUser } from "@/lib/server/session";
-import { GUEST_COOKIE } from "@/lib/server/meetings/authorization";
+import { isHostRole, isInvited, resolveRequester, type Requester } from "@/lib/server/meetings/authorization";
+import { entryOf } from "@/lib/server/meetings/guest-access";
+import { meetingAuthority } from "@/lib/server/tenant";
 import type { WorkspacePermissions, WorkspaceRole } from "@/lib/workspace/protocol";
+
+/**
+ * Who may do what in a meeting's workspace, decided from the database on
+ * every request and re-checked while a stream is open.
+ *
+ *   organizer, org admin   everything
+ *   member who took part   by role, also after the meeting
+ *   invited member         as a participant, so they can prepare
+ *   guest                  only while they are in the running meeting
+ *
+ * A personal room is one lasting workspace used with different people, so
+ * members other than its owner are treated like guests in time: they see it
+ * while they are in it.
+ */
 
 export class WorkspaceAccessError extends Error {
   constructor(
-    public code:
-      | "not-found"
-      | "forbidden"
-      | "guest-pending",
+    public code: "not-found" | "forbidden",
     message: string,
   ) {
     super(message);
   }
 }
 
-export interface WorkspaceViewer {
-  userId: string | null;
-  guestKey: string | null;
-  name: string;
-  email: string | null;
-  sessionUser: SessionUser | null;
-}
+export type WorkspaceViewer = Requester;
+export const resolveWorkspaceViewer = resolveRequester;
+export const guestActorId = (participantId: string) => `guest:${participantId}`;
 
-/** Reads the guest identity cookie (without creating one). */
-async function readGuestIdentity(): Promise<{ guestKey: string; name: string } | null> {
-  const store = await cookies();
-  const raw = store.get(GUEST_COOKIE)?.value;
-  if (!raw) return null;
-  const idx = raw.indexOf(".");
-  if (idx <= 0) return null;
-  const guestKey = raw.slice(0, idx);
-  try {
-    return { guestKey, name: decodeURIComponent(raw.slice(idx + 1)) || "Guest" };
-  } catch {
-    return { guestKey, name: "Guest" };
-  }
-}
-
-/** Resolves the current viewer (session user first, then guest identity). */
-export async function resolveWorkspaceViewer(): Promise<WorkspaceViewer> {
-  const user = await getSessionUser();
-  if (user) {
-    return {
-      userId: user.id,
-      guestKey: null,
-      name: user.name,
-      email: user.email,
-      sessionUser: user,
-    };
-  }
-  const guest = await readGuestIdentity();
-  if (guest) {
-    return { userId: null, guestKey: guest.guestKey, name: guest.name, email: null, sessionUser: null };
-  }
-  return { userId: null, guestKey: null, name: "Anonymous", email: null, sessionUser: null };
-}
-
-/**
- * Computes the viewer's capabilities for a meeting workspace.
- *
- * Access ladder (server-side, in order):
- *  1. Organizer (record owner) — everything.
- *  2. Admitted member participant — role-based (host/cohost/participant).
- *  3. Invited member (accepted or pending invitation for their email) —
- *     participant capabilities so invitees can prepare before joining.
- *  4. Admitted guest participant — scoped guest capabilities.
- *  5. Guest without an admitted participant row — nothing yet (they must go
- *     through the join/waiting-room flow first).
- *
- * The designated facilitator gains facilitation powers (agenda flow, timers,
- * stage, focus) on top of their base role.
- */
-export async function resolveWorkspaceAccess(
-  meetingRecordId: string,
-  viewer: WorkspaceViewer,
-): Promise<WorkspacePermissions> {
-  const record = await prisma.meetingRecord.findUnique({
-    where: { id: meetingRecordId },
-    select: { id: true, userId: true, organizationId: true, room: { select: { id: true } } },
-  });
+export async function resolveWorkspaceAccess(meetingRecordId: string, viewer: WorkspaceViewer): Promise<WorkspacePermissions> {
+  // Reads side by side: nested ones would run one after the other, on every request.
+  const [record, workspace, seat, entry] = await Promise.all([
+    prisma.meetingRecord.findUnique({ where: { id: meetingRecordId }, select: { id: true, userId: true, organizationId: true, origin: true } }),
+    viewer.userId ? prisma.meetingWorkspace.findUnique({ where: { meetingRecordId }, select: { facilitatorUserId: true } }) : null,
+    prisma.meetingParticipant.findFirst({
+      where: { meetingRoom: { meetingRecordId }, ...(viewer.userId ? { userId: viewer.userId } : { guestKey: viewer.guestKey ?? "-" }) },
+      select: { id: true, name: true, role: true, joinedAt: true, leftAt: true, removedAt: true, meetingRoom: { select: { status: true } } },
+    }),
+    viewer.userId ? null : entryOf(meetingRecordId, viewer),
+  ]);
   if (!record) throw new WorkspaceAccessError("not-found", "Meeting not found.");
 
-  // Organization authority: the organizer (while still a member of the
-  // meeting's org) gets organizer access; org owners/admins get host access.
+  const facilitates = viewer.userId !== null && workspace?.facilitatorUserId === viewer.userId;
   const authority = await meetingAuthority(viewer.userId, record);
-  if (authority === "organizer") return organizerAccess(viewer);
-  if (authority === "org-admin") return buildAccess("host", viewer, record);
-
-  if (!record.room) {
-    // No media room yet → only the organizer may prepare.
-    throw new WorkspaceAccessError("forbidden", "This meeting is not open yet.");
+  if (authority) {
+    return permissionsFor(authority === "organizer" ? "organizer" : "host", viewer.userId!, viewer.name, facilitates);
   }
 
-  const participant = await prisma.meetingParticipant.findFirst({
-    where: {
-      meetingRoomId: record.room.id,
-      OR: [
-        { userId: viewer.userId ?? "" },
-        { guestKey: viewer.guestKey ?? "" },
-      ],
-    },
-  });
-
-  if (participant) {
-    if (participant.removedAt) {
-      throw new WorkspaceAccessError("forbidden", "You were removed from this meeting.");
-    }
-    const isGuestParticipant = participant.userId === null;
-    return buildAccess(
-      isGuestParticipant ? "guest" : (participant.role as WorkspaceRole),
-      viewer,
-      record,
-    );
+  if (seat?.removedAt) throw new WorkspaceAccessError("forbidden", "You were removed from this meeting.");
+  const inRoom = Boolean(seat?.joinedAt && !seat.leftAt && seat.meetingRoom.status === "active");
+  if (!viewer.userId) {
+    if (seat && inRoom && entry?.open) return permissionsFor("guest", guestActorId(seat.id), seat.name, false);
+    throw new WorkspaceAccessError("forbidden", "Guests can use the workspace while they are in the meeting.");
   }
-
-  // Invited member (pre-join preparation access).
-  if (viewer.email) {
-    const invitation = await prisma.meetingInvitation.findFirst({
-      where: { meetingRecordId, email: viewer.email, status: { in: ["pending", "accepted"] } },
-    });
-    if (invitation) return buildAccess("participant", viewer, record);
+  if (seat?.joinedAt && (inRoom || record.origin !== "personal")) {
+    return permissionsFor(seat.role === "cohost" ? "cohost" : "participant", viewer.userId, viewer.name, facilitates);
   }
-
+  if (record.origin !== "personal" && (await isInvited(record.id, viewer.user?.email))) {
+    return permissionsFor("participant", viewer.userId, viewer.name, facilitates);
+  }
   throw new WorkspaceAccessError("forbidden", "You don't have access to this meeting workspace.");
 }
 
-function organizerAccess(viewer: WorkspaceViewer): WorkspacePermissions {
+export function permissionsFor(base: WorkspaceRole, actorId: string, actorName: string, facilitates: boolean): WorkspacePermissions {
+  const isOrganizer = base === "organizer";
+  const isHost = isOrganizer || isHostRole(base);
+  const isGuest = base === "guest";
+  const isFacilitator = isHost || (facilitates && !isGuest);
   return {
-    role: "organizer",
-    isOrganizer: true,
-    isHost: true,
-    isFacilitator: true,
-    isGuest: false,
-    actorId: viewer.userId ?? "",
-    actorName: viewer.name,
-    canEditAgenda: true,
-    canEditNotes: true,
-    canEditCanvas: true,
-    canAddDocuments: true,
-    canManageDocumentAccess: true,
-    canProposeDecisions: true,
-    canApproveDecisions: true,
-    canCreateActions: true,
-    canManageActions: true,
-    canCreatePolls: true,
-    canVote: true,
-    canAskQuestions: true,
-    canUseParking: true,
-    canSeeInternal: true,
-  };
-}
-
-async function buildAccess(
-  baseRole: WorkspaceRole,
-  viewer: WorkspaceViewer,
-  record: { id: string; userId: string },
-): Promise<WorkspacePermissions> {
-  const isGuest = baseRole === "guest";
-  const isHostRole = baseRole === "host" || baseRole === "cohost";
-
-  // Designated facilitator (members only — the host can hand the role over).
-  let isFacilitator = false;
-  if (viewer.userId) {
-    const workspace = await prisma.meetingWorkspace.findUnique({
-      where: { meetingRecordId: record.id },
-      select: { facilitatorUserId: true },
-    });
-    isFacilitator = workspace?.facilitatorUserId === viewer.userId;
-  }
-
-  const actorId = isGuest
-    ? `guest:${viewer.guestKey ?? "unknown"}`
-    : (viewer.userId ?? "");
-
-  return {
-    role: isFacilitator && !isHostRole ? "facilitator" : baseRole,
-    isOrganizer: false,
-    isHost: isHostRole,
-    isFacilitator: isFacilitator || isHostRole,
+    role: isFacilitator && !isHost ? "facilitator" : base,
+    isOrganizer,
+    isHost,
+    isFacilitator,
     isGuest,
     actorId,
-    actorName: viewer.name,
-    canEditAgenda: true,
+    actorName,
+    canEditAgenda: !isGuest,
     canEditNotes: true,
-    // Guests collaborate on the shared canvas and shared notes (spec: guest
-    // experience); what they cannot touch is private notes, host-level
-    // documents, internal decisions/actions and previous occurrences.
     canEditCanvas: true,
+    canUseTemplates: !isGuest,
     canAddDocuments: true,
-    canManageDocumentAccess: isHostRole,
+    canManageDocumentAccess: isHost,
     canProposeDecisions: true,
-    // Formal approvals are a host/facilitator responsibility — proposers
-    // without host rights cannot single-handedly confirm a decision.
-    canApproveDecisions: isHostRole || isFacilitator,
+    // Whoever proposes a decision can't confirm it alone.
+    canApproveDecisions: isFacilitator,
     canCreateActions: true,
-    canManageActions: !isGuest,
-    canCreatePolls: isHostRole || isFacilitator,
+    canManageActions: isFacilitator,
+    canCreatePolls: isFacilitator,
     canVote: true,
     canAskQuestions: true,
     canUseParking: true,
     canSeeInternal: !isGuest,
   };
+}
+
+/** The response for a request that has no access; anything else is a bug. */
+export function workspaceErrorResponse(error: unknown): Response {
+  if (error instanceof WorkspaceAccessError) {
+    return Response.json({ ok: false, code: error.code, message: error.message }, { status: error.code === "not-found" ? 404 : 403 });
+  }
+  console.error("[workspace]", error);
+  return Response.json({ ok: false, code: "server-error", message: "Something went wrong. Try again." }, { status: 500 });
 }

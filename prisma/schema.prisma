@@ -37,37 +37,64 @@ model User {
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
 
-  memberships            Membership[]
-  connectedAccounts      ConnectedAccount[]
-  conversations          Conversation[]
-  inboxStates            InboxState[]
-  drafts                 Draft[]
-  followUps              FollowUp[]
-  contacts               Contact[]
-  notifications          Notification[]
-  auditEvents            AuditEvent[]
-  aiUsageLogs            AiUsageLog[]
+  memberships                Membership[]
+  connectedAccounts          ConnectedAccount[]
+  oauthStates                OAuthState[]
+  aiSummaries                AISummary[]
+  conversations              Conversation[]
+  inboxStates                InboxState[]
+  drafts                     Draft[]
+  followUps                  FollowUp[]
+  contacts                   Contact[]
+  notifications              Notification[]
+  auditEvents                AuditEvent[]
+  aiUsageLogs                AiUsageLog[]
   // Phase 3 — Calendar & Scheduling
-  schedulingPreference   SchedulingPreference?
-  calendarAccounts       CalendarAccount[]
-  calendarEvents         CalendarEvent[]
-  meetingTypes           MeetingType[]
-  availabilityProfiles   AvailabilityProfile[]
-  availabilityExceptions AvailabilityException[]
-  eventReminders         EventReminder[]
-  meetingRecords         MeetingRecord[]
-  bookings               Booking[]
+  schedulingPreference       SchedulingPreference?
+  calendarAccounts           CalendarAccount[]
+  calendarEvents             CalendarEvent[]
+  meetingTypes               MeetingType[]
+  slotHolds                  SlotHold[]
+  availabilityProfiles       AvailabilityProfile[]
+  availabilityExceptions     AvailabilityException[]
+  eventReminders             EventReminder[]
+  meetingRecords             MeetingRecord[]
+  bookings                   Booking[]
   // Phase 6 — AI Intelligence & Connected Professional Memory
-  aiConversations        AiConversation[]
-  aiMemoryDocs           AiMemoryDoc[]
-  aiActivities           AiActivity[]
-  aiActionProposals      AiActionProposal[]
-  aiPreference           AiPreference?
-  aiIndexJobs            AiIndexJob[]
+  aiConversations            AiConversation[]
+  aiMemoryDocs               AiMemoryDoc[]
+  aiActivities               AiActivity[]
+  aiActionProposals          AiActionProposal[]
+  aiPreference               AiPreference?
+  aiIndexJobs                AiIndexJob[]
   // Phase 8 — People & Relationships
-  contactOrganizations   ContactOrganization[]
-  contactTags            ContactTag[]
-  contactMergeRecords    ContactMergeRecord[]
+  contactOrganizations       ContactOrganization[]
+  contactTags                ContactTag[]
+  contactDuplicateDismissals ContactDuplicateDismissal[]
+  contactMergeRecords        ContactMergeRecord[]
+  conferencingConnections    ConferencingConnection[]
+  // Communicate
+  chatMemberships            ChatMember[]
+  chatMessages               ChatMessage[]
+  chatProfile                ChatProfile?
+  photo                      PersonPhoto?
+  chatGuestAccess            ChatGuest[]
+  chatCallSeats              ChatCallParticipant[]
+  pushSubscriptions          PushSubscription[]
+  // Phase 8.2 — Unified identity
+  personProfile              PersonProfile?
+  verifiedAddresses          PersonIdentity[]
+  contactLinksOwned          ContactLink[]               @relation("LinkOwner")
+  contactLinksAsPerson       ContactLink[]               @relation("LinkPerson")
+  contactShares              ContactShare[]
+  contactInvitationsSent     ContactInvitation[]         @relation("ContactInviter")
+  contactInvitationsAccepted ContactInvitation[]         @relation("ContactAccepter")
+  contactInvitationsReceived ContactInvitation[]         @relation("ContactInvitee")
+  contactConnections         ContactConnection[]
+  teamSeats                  OrganizationTeamMember[]
+  // Settings 2.0
+  accountPreference          AccountPreference?
+  suspensions                SuspendedMember[]
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +247,7 @@ model AiActionProposal {
   conversation AiConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
 
   @@index([userId, status, createdAt])
+  @@index([conversationId])
 }
 
 /// Per-user AI preferences. Explicit settings only — no inferred sensitive
@@ -249,10 +277,24 @@ model Organization {
 
   memberships    Membership[]
   invitations    OrganizationInvitation[]
+  contactNotes   ContactNote[]
   meetingRecords MeetingRecord[]
   calendarEvents CalendarEvent[]
   bookings       Booking[]
   auditEvents    AuditEvent[]
+
+  chatConversations ChatConversation[]
+  chatSpaces        ChatSpace[]
+  chatGuests        ChatGuest[]
+  chatInvites       ChatInvite[]
+  chatPolicy        ChatPolicy?
+  bookingPolicy     BookingPolicy?
+  meetingTypes      MeetingType[]
+  contactShares     ContactShare[]
+  teams             OrganizationTeam[]
+  profile           OrganizationProfile?
+  policy            OrganizationPolicy?
+  suspended         SuspendedMember[]
 }
 
 /// Invitation to join an organization. The raw token is shown once; only its
@@ -281,6 +323,8 @@ model Membership {
   userId         String
   organizationId String
   role           String   @default("member") // "owner" | "admin" | "member"
+  /// What this person does in this organization. Another one can say something else.
+  title          String?
   createdAt      DateTime @default(now())
 
   user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -312,6 +356,12 @@ model ConnectedAccount {
   lastSyncError     String?
   // True while the account's mailbox content is explicitly labeled sample data.
   isDevelopment     Boolean   @default(false)
+  // One sync runs per account at a time. The holder of an unexpired lease owns it.
+  syncLeaseToken    String?
+  syncLeaseUntil    DateTime?
+  // Backoff after failed runs; background sync skips the account until then.
+  syncFailures      Int       @default(0)
+  nextSyncAt        DateTime?
 
   user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   connection    ProviderConnection?
@@ -336,10 +386,48 @@ model ProviderConnection {
   grantedScopes      String    @default("")
   status             String    @default("active") // "active" | "revoked" | "expired"
   revokedAt          DateTime?
+  // Provider push channel (Gmail watch / Graph subscription), when configured.
+  watchId            String?
+  watchSecretCipher  String?
+  watchExpiresAt     DateTime?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
   connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
+}
+
+/// One pending OAuth authorization. Only a hash of the state value is stored;
+/// the PKCE verifier is encrypted. Single use, expires after ten minutes.
+model OAuthState {
+  id                 String    @id @default(cuid())
+  userId             String
+  provider           String // "gmail" | "outlook"
+  stateHash          String    @unique
+  codeVerifierCipher String
+  // Set when the flow repairs an existing account; the identity must match.
+  reconnectAccountId String?
+  createdAt          DateTime  @default(now())
+  expiresAt          DateTime
+  consumedAt         DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, provider])
+  @@index([expiresAt])
+}
+
+/// Delivery log of provider push notifications. The unique key makes repeated
+/// deliveries of one notification harmless. Holds no message content.
+model ProviderEvent {
+  id                 String    @id @default(cuid())
+  provider           String
+  dedupeKey          String
+  connectedAccountId String?
+  receivedAt         DateTime  @default(now())
+  processedAt        DateTime?
+
+  @@unique([provider, dedupeKey])
+  @@index([receivedAt])
 }
 
 model SyncCursor {
@@ -359,7 +447,7 @@ model SyncJob {
   connectedAccountId String
   // "initial" | "incremental" | "reconcile"
   kind               String
-  // "queued" | "running" | "succeeded" | "failed"
+  // "queued" | "running" | "succeeded" | "partial" | "failed"
   status             String
   fetched            Int       @default(0)
   upserted           Int       @default(0)
@@ -398,6 +486,9 @@ model Conversation {
   // Monotonic provider version when available (Gmail historyId); used for
   // AI cache keys and stale-detection.
   sourceVersion      String   @default("")
+  // Sum of PrioritySignal weights, kept in step by the priority engine so the
+  // Priority view can be filtered and paged in the database.
+  priorityScore      Int      @default(0)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
@@ -416,6 +507,7 @@ model Conversation {
   @@index([userId, lastMessageAt])
   @@index([userId, folder, lastMessageAt])
   @@index([userId, connectedAccountId, lastMessageAt])
+  @@index([userId, priorityScore])
 }
 
 /// User triage state, kept separate from synced provider data so local
@@ -440,6 +532,7 @@ model InboxState {
   @@unique([userId, conversationId])
   @@index([userId, archivedAt])
   @@index([userId, isRead])
+  @@index([conversationId])
 }
 
 model Message {
@@ -491,7 +584,10 @@ model Attachment {
   filename   String
   mimeType   String
   sizeBytes  Int     @default(0)
+  // Local file (development mailbox) or "" when the content stays at the provider.
   storageKey String
+  // Provider attachment id: content is fetched on request, never copied.
+  externalId String?
   isInline   Boolean @default(false)
   contentId  String?
 
@@ -517,8 +613,11 @@ model Draft {
   bccAddresses       String    @default("[]")
   subject            String    @default("")
   bodyPlain          String    @default("")
-  // "draft" | "scheduled" | "sending" | "sent" | "failed"
+  // "draft" | "scheduled" | "sending" | "sent" | "failed" | "unconfirmed"
+  // "unconfirmed": the provider may have accepted the message, but the answer
+  // was lost. It is checked against the provider before any retry.
   state              String    @default("draft")
+  sendStartedAt      DateTime?
   scheduledAt        DateTime?
   sentAt             DateTime?
   sentMessageId      String?
@@ -533,6 +632,8 @@ model Draft {
   conversation     Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
 
   @@index([userId, state, updatedAt])
+  @@index([connectedAccountId])
+  @@index([conversationId])
 }
 
 /**
@@ -560,6 +661,8 @@ model PrioritySignal {
 /// workspace-level artifact (daily briefing).
 model AISummary {
   id             String   @id @default(cuid())
+  // Owner. Required for workspace-level artifacts, which have no conversation.
+  userId         String?
   conversationId String?
   kind           String // "short" | "detailed" | "key-points" | "requests" | "questions" | "deadlines" | "next-steps" | "briefing"
   sourceVersion  String
@@ -569,9 +672,11 @@ model AISummary {
   durationMs     Int      @default(0)
   createdAt      DateTime @default(now())
 
+  user         User?         @relation(fields: [userId], references: [id], onDelete: Cascade)
   conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
   @@unique([conversationId, kind, sourceVersion])
+  @@index([userId, kind, createdAt])
 }
 
 /// Follow-ups: confirmed commitments, AI-suggested candidates, and
@@ -598,6 +703,10 @@ model FollowUp {
   contactId          String?
   /// Due-reminder dedupe marker for the existing notification engine.
   reminderNotifiedAt DateTime?
+  /// When to remind. Null = at the due time.
+  reminderAt         DateTime?
+  /// "mine" (I owe it) | "theirs" (they owe me) | "waiting" (I wait for a reply)
+  direction          String    @default("mine")
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
@@ -609,6 +718,8 @@ model FollowUp {
   @@index([userId, status, dueAt])
   @@index([userId, origin, status])
   @@index([userId, contactId])
+  @@index([contactId])
+  @@index([conversationId])
 }
 
 /// Typed links between a conversation and related entities. Meeting links
@@ -640,18 +751,28 @@ model ConversationRelationship {
  */
 
 model Notification {
-  id        String    @id @default(cuid())
-  userId    String
-  kind      String // "inbox" | "follow-up" | "sync" | "system"
-  title     String
-  body      String?
-  href      String?
-  readAt    DateTime?
-  createdAt DateTime  @default(now())
+  id           String    @id @default(cuid())
+  userId       String
+  // "inbox" | "follow-up" | "sync" | "system" | "calendar" | "meeting" |
+  // "message" | "mention" | "thread" | "call" | "invitation" | "announcement"
+  kind         String
+  title        String
+  body         String?
+  href         String?
+  readAt       DateTime?
+  createdAt    DateTime  @default(now())
+  /// One row per subject: news about the same thing updates the row.
+  dedupeKey    String?
+  /// What it is about, so reading or deleting the source settles it.
+  sourceId     String?
+  sourceItemId String?
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user       User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  deliveries NotificationDelivery[]
 
+  @@unique([userId, dedupeKey])
   @@index([userId, readAt, createdAt])
+  @@index([sourceId])
 }
 
 /// Privacy-aware audit trail. Metadata never includes message bodies or
@@ -735,6 +856,9 @@ model CalendarAccount {
   // True while the account's content is explicitly labeled sample data.
   isDevelopment      Boolean   @default(false)
 
+  // One sync at a time per account; expires so a crashed run can't block it.
+  syncLeaseUntil DateTime?
+
   user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
   calendars Calendar[]
 
@@ -762,11 +886,21 @@ model Calendar {
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
+  timeZone          String?
+  // Last complete pull; the synced window moves forward with each one.
+  fullSyncedAt      DateTime?
+  // Provider push channel (Google channel / Graph subscription).
+  watchId           String?
+  watchResourceId   String?
+  watchSecretCipher String?
+  watchExpiresAt    DateTime?
+
   account           CalendarAccount    @relation(fields: [calendarAccountId], references: [id], onDelete: Cascade)
   events            CalendarEvent[]
   calendarSyncState CalendarSyncState?
 
   @@unique([calendarAccountId, externalCalendarId])
+  @@index([watchId])
   @@index([calendarAccountId])
 }
 
@@ -812,6 +946,12 @@ model CalendarEvent {
   // "user" | "booking" | "sync" | "assistant" | "inbox"
   source             String    @default("user")
   conversationId     String?
+  // Provider version this copy is based on; a stale write is refused by it.
+  providerEtag       String?
+  // Recurring provider event this synced instance belongs to.
+  providerSeriesId   String?
+  // Revision number sent with .ics updates (RFC 5545 SEQUENCE).
+  icsSequence        Int       @default(0)
   deletedAt          DateTime?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
@@ -825,12 +965,14 @@ model CalendarEvent {
   mappings      CalendarProviderMapping[]
   bookings      Booking[]
   meetingRecord MeetingRecord?
+  conference    EventConference?
   organization  Organization              @relation(fields: [orgId], references: [id], onDelete: Cascade)
 
   @@unique([calendarId, providerEventId])
   @@index([ownerUserId, startUtc])
   @@index([ownerUserId, status, startUtc])
   @@index([calendarId, startUtc])
+  @@index([calendarId, providerSeriesId])
   @@index([conversationId])
   @@index([orgId])
 }
@@ -866,6 +1008,10 @@ model EventParticipant {
   rsvp         String    @default("pending")
   rsvpSource   String    @default("unknown") // "provider" | "meetingos" | "unknown"
   rsvpAt       DateTime?
+  // "none" | "sent" | "failed": set only after the mail or calendar provider
+  // accepted the invitation.
+  inviteStatus String    @default("none")
+  inviteSentAt DateTime?
   contactId    String?
 
   event   CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
@@ -873,6 +1019,7 @@ model EventParticipant {
 
   @@unique([eventId, emailAddress])
   @@index([emailAddress])
+  @@index([contactId])
 }
 
 model Contact {
@@ -889,6 +1036,7 @@ model Contact {
   // record; the columns below add profile depth, archival and merge recovery.
   phone             String?
   location          String?
+  website           String?
   avatarToken       String    @default("brand")
   archivedAt        DateTime?
   /// Where this record first appeared: "inbox" | "calendar" | "manual" | "import".
@@ -896,71 +1044,113 @@ model Contact {
   /// Set when this contact was merged into another; the row stays (archived)
   /// so merges stay reversible via ContactMergeRecord snapshots.
   mergedIntoId      String?
+  /// Who supplied each field: { "title": { "source": "manual", "at": "ISO" } }.
+  /// A value a person typed is never replaced by an automatic one.
+  fieldSourcesJson  String    @default("{}")
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
 
-  user              User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user              User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
   eventParticipants EventParticipant[]
-  mergedInto        Contact?               @relation("ContactMerges", fields: [mergedIntoId], references: [id], onDelete: SetNull)
-  mergedFrom        Contact[]              @relation("ContactMerges")
+  mergedInto        Contact?                    @relation("ContactMerges", fields: [mergedIntoId], references: [id], onDelete: SetNull)
+  mergedFrom        Contact[]                   @relation("ContactMerges")
   identities        ContactIdentity[]
   affiliations      ContactAffiliation[]
   tagAssignments    ContactTagAssignment[]
   contactNotes      ContactNote[]
   followUps         FollowUp[]
+  dismissalsA       ContactDuplicateDismissal[] @relation("DismissalA")
+  dismissalsB       ContactDuplicateDismissal[] @relation("DismissalB")
+  links             ContactLink[]
+  shares            ContactShare[]
+  invitations       ContactInvitation[]
 
   @@unique([userId, emailAddress])
   @@index([userId, isStarred])
   @@index([userId, archivedAt])
   @@index([userId, name])
+  @@index([userId, lastInteractionAt])
+  @@index([userId, createdAt])
+  @@index([mergedIntoId])
 }
 
 /// Bookable meeting types on the public booking page.
 model MeetingType {
-  id                      String   @id @default(cuid())
+  id                      String    @id @default(cuid())
   userId                  String
   slug                    String
   name                    String
-  description             String   @default("")
+  description             String    @default("")
   durationMinutes         Int
-  location                String   @default("")
-  videoProvider           String   @default("none")
-  colorToken              String   @default("brand")
+  location                String    @default("")
+  videoProvider           String    @default("none")
+  colorToken              String    @default("brand")
   availabilityProfileId   String?
   // JSON array of {id, label, required, kind: "text"|"paragraph"}
-  questionsJson           String   @default("[]")
-  confirmationMessage     String   @default("")
-  cancelNoticeMinutes     Int      @default(60)
-  rescheduleNoticeMinutes Int      @default(120)
-  isActive                Boolean  @default(true)
-  sortOrder               Int      @default(0)
-  createdAt               DateTime @default(now())
-  updatedAt               DateTime @updatedAt
+  questionsJson           String    @default("[]")
+  confirmationMessage     String    @default("")
+  cancelNoticeMinutes     Int       @default(60)
+  rescheduleNoticeMinutes Int       @default(120)
+  isActive                Boolean   @default(true)
+  // "public" (listed on the page) | "unlisted" (link only) | "restricted" (link and code)
+  visibility              String    @default("public")
+  accessCodeCipher        String?
+  requiresApproval        Boolean   @default(false)
+  expiresAt               DateTime?
+  archivedAt              DateTime?
+  // Null = as set in the hours. Limits count bookings of this type only.
+  bufferBeforeMinutes     Int?
+  bufferAfterMinutes      Int?
+  minimumNoticeHours      Int?
+  maximumAdvanceDays      Int?
+  dailyBookingLimit       Int?
+  weeklyBookingLimit      Int?
+  // Minutes before the start, comma separated; empty = no reminder to the guest.
+  guestReminders          String    @default("1440")
+  // Mailed to the guest an hour after the meeting; empty = nothing.
+  followUpMessage         String    @default("")
+  // Guests wait until the host lets them in. Off: the booking link opens the room.
+  waitingRoom             Boolean   @default(true)
+  guestCanReschedule      Boolean   @default(true)
+  guestCanCancel          Boolean   @default(true)
+  // Set for a link that belongs to an organization. `userId` is its host.
+  organizationId          String?
+  sortOrder               Int       @default(0)
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
 
-  user     User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  profile  AvailabilityProfile? @relation(fields: [availabilityProfileId], references: [id], onDelete: SetNull, onUpdate: SetNull)
-  bookings Booking[]
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  profile      AvailabilityProfile? @relation(fields: [availabilityProfileId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  organization Organization?        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bookings     Booking[]
+  holds        SlotHold[]
 
   @@unique([userId, slug])
   @@index([userId, isActive])
+  @@index([organizationId])
 }
 
 /// An availability profile (General Meetings, Client Calls, Interviews…).
 model AvailabilityProfile {
-  id                  String   @id @default(cuid())
-  userId              String
-  name                String
-  description         String   @default("")
+  id                   String   @id @default(cuid())
+  userId               String
+  name                 String
+  description          String   @default("")
   // Null = the user's scheduling-preference time zone.
-  timeZone            String?
-  bufferBeforeMinutes Int      @default(0)
-  bufferAfterMinutes  Int      @default(0)
-  minimumNoticeHours  Int      @default(2)
-  maximumAdvanceDays  Int      @default(30)
-  dailyBookingLimit   Int?
-  isDefault           Boolean  @default(false)
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  timeZone             String?
+  bufferBeforeMinutes  Int      @default(0)
+  bufferAfterMinutes   Int      @default(0)
+  minimumNoticeHours   Int      @default(2)
+  maximumAdvanceDays   Int      @default(30)
+  dailyBookingLimit    Int?
+  // Distance between offered start times.
+  slotStepMinutes      Int      @default(15)
+  // Hours suggestions favour inside the bookable windows (local minutes).
+  preferredStartMinute Int?
+  preferredEndMinute   Int?
+  isDefault            Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
 
   user         User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   rules        AvailabilityRule[]
@@ -1015,23 +1205,38 @@ model Booking {
   guestTimeZone     String
   // JSON array of {questionId, label, answer}
   responsesJson     String   @default("[]")
-  // "confirmed" | "cancelled" | "rescheduled"
+  // "pending" | "confirmed" | "declined" | "expired" | "cancelled" | "rescheduled" | "no-show"
   status            String   @default("confirmed")
+  // Sent by the guest's browser; the same key never makes a second booking.
+  idempotencyKey    String?
+  // The manage link is derived from this, so later mail can carry it again.
+  manageSeed        String?
+  // The guest was told a join link would follow and has not received it yet.
+  linkOwed          Boolean  @default(false)
+  // "guest" | "host"
+  cancelledBy       String?
+  cancelReason      String   @default("")
   manageTokenHash   String   @unique
   tokenExpiresAt    DateTime
+  // "none" | "sent" | "failed" | "no-account": last mail to the guest.
+  guestEmailStatus  String   @default("none")
   previousBookingId String?
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
-  organizer    User          @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
-  meetingType  MeetingType   @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
-  event        CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  previous     Booking?      @relation("RescheduleChain", fields: [previousBookingId], references: [id], onDelete: SetNull, onUpdate: SetNull)
-  chain        Booking[]     @relation("RescheduleChain")
-  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  organizer    User             @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
+  meetingType  MeetingType      @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
+  event        CalendarEvent    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  previous     Booking?         @relation("RescheduleChain", fields: [previousBookingId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  chain        Booking[]        @relation("RescheduleChain")
+  organization Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  messages     BookingMessage[]
 
+  @@unique([organizerUserId, idempotencyKey])
   @@index([organizerUserId, eventStartUtc])
   @@index([meetingTypeId, status])
+  @@index([eventId])
+  @@index([linkOwed])
   @@index([orgId])
 }
 
@@ -1053,27 +1258,46 @@ model EventReminder {
   event CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
 
   @@index([userId, dueAt, deliveredAt])
+  @@index([eventId])
 }
 
 /// Calendar-side scheduling preferences and the public booking identity.
 model SchedulingPreference {
-  id                           String   @id @default(cuid())
-  userId                       String   @unique
-  timeZone                     String   @default("UTC")
+  id                           String    @id @default(cuid())
+  userId                       String    @unique
+  timeZone                     String    @default("UTC")
   // "sunday" | "monday"
-  weekStartsOn                 String   @default("monday")
+  weekStartsOn                 String    @default("monday")
   // "day" | "week" | "month" | "agenda"
-  defaultView                  String   @default("week")
-  bookingSlug                  String   @unique
-  bookingTitle                 String   @default("")
-  bookingHeading               String   @default("Book time with me")
-  bookingBio                   String   @default("")
+  defaultView                  String    @default("week")
+  bookingSlug                  String    @unique
+  bookingTitle                 String    @default("")
+  bookingHeading               String    @default("Book time with me")
+  bookingBio                   String    @default("")
   bookingAvatarUrl             String?
-  showOrganization             Boolean  @default(true)
+  showOrganization             Boolean   @default(true)
+  // The host chose to show their profile picture to anyone with the link.
+  bookingUsePhoto              Boolean   @default(false)
+  // Email the host about bookings, where the app has a mail service of its own.
+  bookingEmails                Boolean   @default(true)
   defaultMeetingTypeId         String?
   defaultAvailabilityProfileId String?
-  updatedAt                    DateTime @updatedAt
-  createdAt                    DateTime @default(now())
+  // Null until the user (or their first visit) set the zone above.
+  timeZoneSetAt                DateTime?
+  defaultDurationMinutes       Int       @default(30)
+  // Minutes before the start, comma separated; 0 = when it starts.
+  defaultReminders             String    @default("20")
+  /// Notify when a follow-up is due.
+  followUpReminders            Boolean   @default(true)
+  quietHoursEnabled            Boolean   @default(true)
+  quietStartMinute             Int       @default(1320)
+  quietEndMinute               Int       @default(420)
+  // Where new events and bookings go; null = the built-in calendar.
+  defaultCalendarId            String?
+  // Lets members of the user's organizations see busy times, never details.
+  shareFreeBusy                Boolean   @default(false)
+  updatedAt                    DateTime  @updatedAt
+  createdAt                    DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
@@ -1124,56 +1348,64 @@ model CalendarSyncState {
 /// The canonical meeting record (Part 11). One row per scheduled meeting;
 /// `calendarEventId` is 1:1 when the meeting came from Calendar.
 model MeetingRecord {
-  id                String    @id @default(cuid())
+  id                 String    @id @default(cuid())
   // Tenant. The organizer (userId) must be a member (DB trigger enforced).
-  organizationId    String
-  userId            String
+  organizationId     String
+  userId             String
   // Null = instant/personal meeting with no calendar event.
-  calendarEventId   String?   @unique
-  title             String
-  purpose           String    @default("")
+  calendarEventId    String?   @unique
+  title              String
+  purpose            String    @default("")
   // "scheduled" | "completed" | "cancelled"
-  status            String    @default("scheduled")
-  scheduledStartUtc DateTime?
+  status             String    @default("scheduled")
+  scheduledStartUtc  DateTime?
   // JSON array of agenda item strings
-  agendaJson        String    @default("[]")
-  prepNotes         String    @default("")
+  agendaJson         String    @default("[]")
+  prepNotes          String    @default("")
   // "calendar" | "inbox" | "assistant" | "manual"
-  source            String    @default("calendar")
+  source             String    @default("calendar")
   // "instant" | "personal" | "scheduled" (UI labeling only; origin marker)
-  origin            String    @default("scheduled")
+  origin             String    @default("scheduled")
   // Phase 5: recurring series this occurrence belongs to (nullable).
-  seriesId          String?
+  seriesId           String?
   // Phase 5: occurrence index within the series (1-based, label only).
-  occurrenceIndex   Int?
+  occurrenceIndex    Int?
   /// Phase 5 room preset: "executive" | "strategy" | "team" | "client" | "sales"
   /// | "interview" | "review" | "brainstorm" | "workshop" | "board" | "one-on-one" | "training"
-  meetingKind       String    @default("team")
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  meetingKind        String    @default("team")
+  /// The Communicate conversation it was started from; recaps go back there.
+  chatConversationId String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
-  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
-  organization  Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  calendarEvent CalendarEvent?       @relation(fields: [calendarEventId], references: [id], onDelete: Cascade)
-  series        MeetingSeries?       @relation(fields: [seriesId], references: [id], onDelete: SetNull)
-  room          MeetingRoom?
-  accessPolicy  MeetingAccessPolicy?
-  invitations   MeetingInvitation[]
-  workspace     MeetingWorkspace?
-  agendaItems   MeetingAgendaItem[]
-  documents     MeetingDocument[]
-  noteDocs      MeetingNoteDoc[]
-  canvas        MeetingCanvas?
-  decisions     MeetingDecision[]
-  actions       MeetingAction[]
-  polls         MeetingPoll[]
-  questions     MeetingQuestion[]
-  parkingItems  MeetingParkingItem[]
-  roomEvents    MeetingRoomEvent[]
-  outcome       MeetingOutcome?
+  user             User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization     Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  calendarEvent    CalendarEvent?       @relation(fields: [calendarEventId], references: [id], onDelete: Cascade)
+  series           MeetingSeries?       @relation(fields: [seriesId], references: [id], onDelete: SetNull)
+  room             MeetingRoom?
+  accessPolicy     MeetingAccessPolicy?
+  guestAccess      MeetingGuestAccess?
+  links            MeetingLink[]
+  guestGrants      MeetingGuestGrant[]
+  invitations      MeetingInvitation[]
+  workspace        MeetingWorkspace?
+  agendaItems      MeetingAgendaItem[]
+  documents        MeetingDocument[]
+  noteDocs         MeetingNoteDoc[]
+  canvas           MeetingCanvas?
+  decisions        MeetingDecision[]
+  actions          MeetingAction[]
+  polls            MeetingPoll[]
+  questions        MeetingQuestion[]
+  parkingItems     MeetingParkingItem[]
+  roomEvents       MeetingRoomEvent[]
+  outcome          MeetingOutcome?
+  chatConversation ChatConversation?    @relation(fields: [chatConversationId], references: [id], onDelete: SetNull)
 
+  @@index([chatConversationId])
   @@index([userId, scheduledStartUtc])
   @@index([organizationId, scheduledStartUtc])
+  @@index([seriesId])
 }
 
 // ---------------------------------------------------------------------------
@@ -1330,6 +1562,58 @@ model MeetingAccessPolicy {
   meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
 }
 
+/// How people reach a meeting by link. In a table of its own next to
+/// MeetingAccessPolicy; without a row the careful defaults apply.
+model MeetingGuestAccess {
+  meetingRecordId String   @id
+  /// Only invited people: a shared link alone lets nobody in.
+  invitedOnly     Boolean  @default(false)
+  /// Links with the record's id were sent out before /meet links existed.
+  /// They keep working until the organizer resets the link.
+  idLinkOpen      Boolean  @default(false)
+  updatedAt       DateTime @updatedAt
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+}
+
+/// A secret address of a meeting. Only a hash of the secret is stored.
+model MeetingLink {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  tokenHash       String    @unique
+  /// Null: the link for everybody. Otherwise made for this one address.
+  email           String?
+  createdByUserId String?
+  createdAt       DateTime  @default(now())
+  revokedAt       DateTime?
+
+  meetingRecord MeetingRecord       @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  grants        MeetingGuestGrant[]
+
+  @@index([meetingRecordId, revokedAt])
+}
+
+/// What opening a link gave one browser or account: this meeting only, for a
+/// limited time, until it is taken back.
+model MeetingGuestGrant {
+  id              String    @id @default(cuid())
+  meetingRecordId String
+  /// Null for an old link with the record's id.
+  linkId          String?
+  guestKey        String?
+  userId          String?
+  expiresAt       DateTime
+  revokedAt       DateTime?
+  createdAt       DateTime  @default(now())
+
+  meetingRecord MeetingRecord @relation(fields: [meetingRecordId], references: [id], onDelete: Cascade)
+  link          MeetingLink?  @relation(fields: [linkId], references: [id], onDelete: Cascade)
+
+  @@unique([meetingRecordId, guestKey])
+  @@unique([meetingRecordId, userId])
+  @@index([linkId])
+}
+
 /// A durable invitation row (also drives "Meeting Invitations" on Home).
 model MeetingInvitation {
   id              String    @id @default(cuid())
@@ -1369,6 +1653,7 @@ model MeetingChatMessage {
 
   @@unique([meetingRoomId, seq])
   @@index([meetingRoomId, createdAt])
+  @@index([participantId])
 }
 
 /// Cloud/room egress recordings created via LiveKit. `storagePath` points at
@@ -1413,6 +1698,7 @@ model MeetingTranscript {
   participant MeetingParticipant? @relation(fields: [participantId], references: [id], onDelete: SetNull)
 
   @@index([meetingRoomId, offsetMs])
+  @@index([participantId])
 }
 
 /// Typed AI-artifact hook (summaries, decisions, action items …) — Phase 5/6
@@ -1982,24 +2268,26 @@ model ContactIdentity {
 /// a client, partner or vendor entity. Deliberately separate from the
 /// internal tenant Organization model.
 model ContactOrganization {
-  id          String   @id @default(cuid())
+  id          String    @id @default(cuid())
   userId      String
   name        String
   /// Normalized name (case/space-insensitive) for idempotent lookups.
   nameKey     String
   website     String?
   industry    String?
-  description String   @default("")
+  description String    @default("")
   phone       String?
   email       String?
   location    String?
-  logoToken   String   @default("brand")
-  notes       String   @default("")
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  logoToken   String    @default("brand")
+  notes       String    @default("")
+  archivedAt  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
 
-  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user         User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
   affiliations ContactAffiliation[]
+  tags         ContactOrganizationTag[]
 
   @@unique([userId, nameKey])
   @@index([userId])
@@ -2038,8 +2326,9 @@ model ContactTag {
   colorToken String   @default("brand")
   createdAt  DateTime @default(now())
 
-  user        User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
-  assignments ContactTagAssignment[]
+  user          User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignments   ContactTagAssignment[]
+  organizations ContactOrganizationTag[]
 
   @@unique([userId, labelKey])
 }
@@ -2062,20 +2351,27 @@ model ContactTagAssignment {
 /// only to their author; shared notes are workspace-level context. Every edit
 /// preserves the prior body in ContactNoteVersion for history.
 model ContactNote {
-  id         String   @id @default(cuid())
-  contactId  String
-  authorId   String
+  id             String   @id @default(cuid())
+  contactId      String
+  authorId       String
   /// "private" | "shared"
-  visibility String   @default("private")
-  body       String
-  pinned     Boolean  @default(false)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  visibility     String   @default("private")
+  body           String
+  /// "text" (older notes) | "html" (sanitized on the server before it is stored)
+  format         String   @default("text")
+  /// Set for shared notes: the workspace whose members may read it, if they
+  /// know the same person (same email address). Null = only the author.
+  organizationId String?
+  pinned         Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
-  contact  Contact              @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  versions ContactNoteVersion[]
+  contact      Contact              @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organization Organization?        @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  versions     ContactNoteVersion[]
 
   @@index([contactId, updatedAt])
+  @@index([organizationId])
 }
 
 /// Prior body of a note, kept on every edit (version history).
@@ -2083,6 +2379,7 @@ model ContactNoteVersion {
   id      String   @id @default(cuid())
   noteId  String
   body    String
+  format  String   @default("text")
   savedAt DateTime @default(now())
 
   note ContactNote @relation(fields: [noteId], references: [id], onDelete: Cascade)
@@ -2109,4 +2406,853 @@ model ContactMergeRecord {
 
   @@index([userId, mergedAt])
   @@index([survivingContactId])
+}
+
+/// Tags on organizations in the directory; the same tags people have.
+model ContactOrganizationTag {
+  id             String   @id @default(cuid())
+  organizationId String
+  tagId          String
+  createdAt      DateTime @default(now())
+
+  organization ContactOrganization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tag          ContactTag          @relation(fields: [tagId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, tagId])
+  @@index([tagId])
+}
+
+/// Two records the user said are different people. Ids are stored in order.
+model ContactDuplicateDismissal {
+  id         String   @id @default(cuid())
+  userId     String
+  contactAId String
+  contactBId String
+  createdAt  DateTime @default(now())
+
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  contactA Contact @relation("DismissalA", fields: [contactAId], references: [id], onDelete: Cascade)
+  contactB Contact @relation("DismissalB", fields: [contactBId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, contactAId, contactBId])
+  @@index([contactAId])
+  @@index([contactBId])
+}
+
+/// Scheduling: video accounts, their meetings, and mail to guests.
+
+/// A host's own account at a video provider. One per provider.
+model ConferencingConnection {
+  id                 String    @id @default(cuid())
+  userId             String
+  // "zoom"
+  provider           String
+  externalAccountId  String
+  emailAddress       String
+  displayName        String
+  // "connected" | "needs-reconnect"
+  status             String    @default("connected")
+  accessTokenCipher  String?
+  refreshTokenCipher String?
+  tokenExpiresAt     DateTime?
+  grantedScopes      String    @default("")
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@index([provider, externalAccountId])
+}
+
+/// The provider's meeting behind an event. Never holds the host's start link.
+model EventConference {
+  id                String    @id @default(cuid())
+  eventId           String    @unique
+  provider          String
+  providerMeetingId String?
+  joinUrl           String?
+  // "pending" | "ready" | "failed" | "removed"
+  status            String    @default("pending")
+  // What the provider has confirmed; compared with the event to find changes.
+  syncedKey         String    @default("")
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime  @default(now())
+  leaseUntil        DateTime?
+  lastError         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  event CalendarEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([provider, providerMeetingId])
+}
+
+/// Every mail to a booking guest: planned, sent or failed.
+model BookingMessage {
+  id            String    @id @default(cuid())
+  bookingId     String
+  // "request" | "confirm" | "reschedule" | "cancel" | "decline" | "link" | "reminder" | "follow-up"
+  kind          String
+  dedupeKey     String
+  dueAt         DateTime
+  // "queued" | "sent" | "sample" | "failed" | "no-account" | "skipped"
+  status        String    @default("queued")
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime
+  leaseUntil    DateTime?
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  booking Booking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([bookingId, dedupeKey])
+  @@index([status, nextAttemptAt])
+}
+
+/// Shared counters for public endpoints. Keys are hashed.
+model RateLimitBucket {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
+}
+
+// ---------------------------------------------------------------------------
+// Communicate: conversations people take part in on purpose.
+//
+// `Conversation` and `Message` above are e-mail and belong to one mailbox.
+// Everything here starts with Chat and belongs to an organization. Rules:
+// - Access is decided in src/lib/server/communicate/access.ts, nowhere else.
+//   Browser roles have no rights on these tables.
+// - `seq` orders messages, `revision` numbers changes. A client that was away
+//   asks for everything after the last revision it has.
+// - A guest is a ChatGuest, never a Membership: membership opens the rest of
+//   the organization.
+// ---------------------------------------------------------------------------
+
+model ChatConversation {
+  id             String    @id @default(cuid())
+  organizationId String
+  /// "direct" | "group" | "channel"
+  kind           String
+  /// Channels: "public" | "restricted" (listed, by invitation) | "private". Others: "private".
+  visibility     String    @default("private")
+  /// Channels: "general" | "department" | "project" | "announcement" | "custom"
+  category       String    @default("custom")
+  name           String    @default("")
+  /// Lower-case channel name while it is in use; unique per organization.
+  nameKey        String?
+  /// Direct conversations: both user ids, sorted. One conversation per pair.
+  directKey      String?
+  description    String    @default("")
+  topic          String    @default("")
+  imageFileId    String?
+  spaceId        String?
+  /// Everyone who joins the organization joins this channel.
+  isDefault      Boolean   @default(false)
+  /// "everyone" | "admins"
+  postingPolicy  String    @default("everyone")
+  /// "everyone" | "admins": who may add people.
+  invitePolicy   String    @default("everyone")
+  lastSeq        Int       @default(0)
+  revision       Int       @default(0)
+  lastMessageAt  DateTime  @default(now())
+  archivedAt     DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  space        ChatSpace?      @relation(fields: [spaceId], references: [id], onDelete: SetNull)
+  members      ChatMember[]
+  messages     ChatMessage[]
+  files        ChatFile[]
+  calls        ChatCall[]
+  meetings     MeetingRecord[]
+
+  @@unique([organizationId, nameKey])
+  @@unique([organizationId, directKey])
+  @@index([organizationId, kind, archivedAt])
+  @@index([spaceId])
+}
+
+model ChatMember {
+  id             String    @id @default(cuid())
+  conversationId String
+  userId         String
+  /// "admin" | "member"
+  role           String    @default("member")
+  /// "member" (belongs to the organization) | "guest"
+  kind           String    @default("member")
+  /// Nothing up to this message is shown to them.
+  historyFromSeq Int       @default(0)
+  lastReadSeq    Int       @default(0)
+  deliveredSeq   Int       @default(0)
+  markedUnread   Boolean   @default(false)
+  /// "all" | "mentions" | "none"
+  notify         String    @default("all")
+  mutedUntil     DateTime?
+  pinnedAt       DateTime?
+  archivedAt     DateTime?
+  addedById      String?
+  joinedAt       DateTime  @default(now())
+
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, userId])
+  @@index([userId])
+}
+
+model ChatMessage {
+  id             String    @id @default(cuid())
+  conversationId String
+  /// Null once the account is gone; the name stays.
+  senderId       String?
+  senderName     String
+  /// "text" | "voice" | "system" | "call" | "meeting"
+  kind           String    @default("text")
+  body           String    @default("")
+  /// Facts of system, call and meeting entries, and where a forward came from.
+  metaJson       String    @default("{}")
+  /// Made by the sender's browser: sending twice stores once.
+  clientId       String
+  seq            Int
+  /// Own seq, or that of the message whose thread this is in. Decides history visibility.
+  anchorSeq      Int
+  revision       Int
+  threadRootId   String?
+  /// A thread reply that is shown in the conversation too.
+  alsoInMain     Boolean   @default(false)
+  replyToId      String?
+  replyCount     Int       @default(0)
+  lastReplyAt    DateTime?
+  resolvedAt     DateTime?
+  resolvedById   String?
+  pinnedAt       DateTime?
+  pinnedById     String?
+  editedAt       DateTime?
+  deletedAt      DateTime?
+  deletedById    String?
+  createdAt      DateTime  @default(now())
+
+  conversation  ChatConversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender        User?                @relation(fields: [senderId], references: [id], onDelete: SetNull)
+  threadRoot    ChatMessage?         @relation("ChatThread", fields: [threadRootId], references: [id], onDelete: Cascade)
+  threadReplies ChatMessage[]        @relation("ChatThread")
+  replyTo       ChatMessage?         @relation("ChatReply", fields: [replyToId], references: [id], onDelete: SetNull)
+  quotedBy      ChatMessage[]        @relation("ChatReply")
+  versions      ChatMessageVersion[]
+  reactions     ChatReaction[]
+  mentions      ChatMention[]
+  saves         ChatSaved[]
+  files         ChatFile[]
+  followers     ChatThreadFollow[]
+
+  @@unique([conversationId, seq])
+  @@unique([conversationId, senderId, clientId])
+  @@index([conversationId, revision])
+  @@index([threadRootId, seq])
+  @@index([conversationId, pinnedAt])
+  @@index([conversationId, createdAt])
+  @@index([replyToId])
+  @@index([senderId])
+}
+
+/// What a message said before an edit. Goes when the message is deleted.
+model ChatMessageVersion {
+  id        String   @id @default(cuid())
+  messageId String
+  body      String
+  createdAt DateTime @default(now())
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId, createdAt])
+}
+
+model ChatReaction {
+  id        String   @id @default(cuid())
+  messageId String
+  userId    String
+  emoji     String
+  createdAt DateTime @default(now())
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId, emoji])
+}
+
+model ChatMention {
+  id             String   @id @default(cuid())
+  messageId      String
+  conversationId String
+  userId         String
+  createdAt      DateTime @default(now())
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId])
+  @@index([userId, conversationId])
+}
+
+model ChatSaved {
+  id        String   @id @default(cuid())
+  messageId String
+  userId    String
+  createdAt DateTime @default(now())
+
+  message ChatMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@unique([messageId, userId])
+  @@index([userId, createdAt])
+}
+
+model ChatThreadFollow {
+  id          String   @id @default(cuid())
+  rootId      String
+  userId      String
+  following   Boolean  @default(true)
+  lastReadSeq Int      @default(0)
+  updatedAt   DateTime @updatedAt
+
+  root ChatMessage @relation(fields: [rootId], references: [id], onDelete: Cascade)
+
+  @@unique([rootId, userId])
+  @@index([userId, following])
+}
+
+model ChatFile {
+  id             String    @id @default(cuid())
+  conversationId String
+  uploaderId     String?
+  uploaderName   String    @default("")
+  /// Set when a message carries it. A file without one is an unfinished draft.
+  messageId      String?
+  /// "file" | "voice" | "image" (a group's picture)
+  purpose        String    @default("file")
+  fileName       String
+  extension      String
+  mimeType       String
+  sizeBytes      Int
+  storageKey     String    @unique
+  /// "pending" | "ready" | "rejected" | "removed"
+  status         String    @default("pending")
+  width          Int?
+  height         Int?
+  durationMs     Int?
+  /// Loudness 0 to 100 at even steps, for voice messages.
+  waveformJson   String    @default("[]")
+  createdAt      DateTime  @default(now())
+  removedAt      DateTime?
+
+  conversation ChatConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  message      ChatMessage?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId, status, createdAt])
+  @@index([messageId])
+  @@index([status, createdAt])
+}
+
+/// An organization's rules for Communicate.
+model ChatPolicy {
+  organizationId        String   @id
+  /// "everyone" | "admins"
+  createPublicChannels  String   @default("everyone")
+  createPrivateChannels String   @default("everyone")
+  inviteGuests          String   @default("admins")
+  mentionEveryone       String   @default("everyone")
+  /// "own" (people delete their own messages) | "admins"
+  deleteMessages        String   @default("own")
+  /// Minutes after sending; null = no limit, 0 = no editing.
+  editWindowMinutes     Int?
+  /// Null = kept until deleted.
+  retentionDays         Int?
+  maxFileMb             Int      @default(50)
+  storageQuotaMb        Int      @default(5120)
+  aiEnabled             Boolean  @default(true)
+  updatedAt             DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// A client or project space: channels shared with people outside.
+model ChatSpace {
+  id             String    @id @default(cuid())
+  organizationId String
+  name           String
+  description    String    @default("")
+  /// "client" | "project" | "partner" | "vendor"
+  kind           String    @default("client")
+  archivedAt     DateTime?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+
+  organization  Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversations ChatConversation[]
+  invites       ChatInvite[]
+
+  @@index([organizationId, archivedAt])
+}
+
+/// Somebody outside the organization who was let in. The conversations they
+/// can open are their ChatMember rows, nothing else.
+model ChatGuest {
+  id             String    @id @default(cuid())
+  organizationId String
+  userId         String
+  company        String    @default("")
+  invitedById    String?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+}
+
+/// Invitation of a guest to one conversation or one space. Same rules as
+/// OrganizationInvitation: hashed token, bound to the address, single use.
+model ChatInvite {
+  id             String    @id @default(cuid())
+  organizationId String
+  conversationId String?
+  spaceId        String?
+  email          String
+  company        String    @default("")
+  tokenHash      String    @unique
+  invitedById    String?
+  createdAt      DateTime  @default(now())
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  acceptedById   String?
+  revokedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  space        ChatSpace?   @relation(fields: [spaceId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, createdAt])
+  @@index([conversationId])
+  @@index([email])
+}
+
+/// A spontaneous call. Never a meeting: formal meetings are MeetingRecords.
+model ChatCall {
+  id              String    @id @default(cuid())
+  conversationId  String
+  startedById     String?
+  startedByName   String
+  /// "audio" | "video"
+  media           String    @default("audio")
+  /// "ringing" | "active" | "ended" | "missed" | "declined" | "cancelled"
+  status          String    @default("ringing")
+  providerRoomId  String    @unique
+  /// The conversation's id while the call runs: one call at a time.
+  activeKey       String?   @unique
+  messageId       String?
+  /// The formal meeting it was turned into.
+  meetingRecordId String?
+  createdAt       DateTime  @default(now())
+  answeredAt      DateTime?
+  endedAt         DateTime?
+
+  conversation ChatConversation      @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  participants ChatCallParticipant[]
+
+  @@index([conversationId, createdAt])
+  @@index([status, createdAt])
+}
+
+model ChatCallParticipant {
+  id        String    @id @default(cuid())
+  callId    String
+  userId    String
+  /// "ringing" | "joined" | "left" | "declined" | "missed"
+  status    String    @default("ringing")
+  joinedAt  DateTime?
+  leftAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  call ChatCall @relation(fields: [callId], references: [id], onDelete: Cascade)
+  user User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([callId, userId])
+  @@index([userId, status])
+}
+
+/// Presence and personal settings for Communicate.
+model ChatProfile {
+  userId            String    @id
+  /// "auto" | "away" | "dnd" | "offline"
+  availability      String    @default("auto")
+  availabilityUntil DateTime?
+  statusEmoji       String    @default("")
+  statusText        String    @default("")
+  statusUntil       DateTime?
+  /// Last sign of an open MeetingOS window, and of a person using it.
+  lastSeenAt        DateTime?
+  lastActiveAt      DateTime?
+  shareLastActive   Boolean   @default(true)
+  readReceipts      Boolean   @default(true)
+  notifyDirect      Boolean   @default(true)
+  notifyMentions    Boolean   @default(true)
+  notifyThreads     Boolean   @default(true)
+  notifyCalls       Boolean   @default(true)
+  sound             Boolean   @default(true)
+  updatedAt         DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// A profile picture, kept in the private bucket of Communicate.
+model PersonPhoto {
+  userId     String   @id
+  storageKey String
+  mimeType   String
+  updatedAt  DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// A browser that agreed to receive push messages.
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userId    String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// One attempt history per notification outside the app.
+model NotificationDelivery {
+  id             String    @id @default(cuid())
+  notificationId String
+  /// "push"
+  channel        String    @default("push")
+  /// "pending" | "sent" | "failed" | "skipped"
+  status         String    @default("pending")
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @default(now())
+  lastError      String?
+  sentAt         DateTime?
+  createdAt      DateTime  @default(now())
+
+  notification Notification @relation(fields: [notificationId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([notificationId])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8.2 — Unified identity
+//
+// A registered person is a User; PersonProfile is what they say about
+// themselves and who may read it. A Contact stays one user's own record of
+// somebody. ContactLink connects the two without copying either.
+// ---------------------------------------------------------------------------
+
+/// What a person says about themselves. The database id is never shown;
+/// `handle` is their public name.
+model PersonProfile {
+  userId           String   @id
+  /// Lowercase, 3 to 30 of a-z 0-9 . _ -
+  handle           String   @unique
+  preferredName    String?
+  headline         String?
+  bio              String?
+  title            String?
+  organizationName String?
+  location         String?
+  website          String?
+  phone            String?
+  /// Who reads each part: "public" | "organization" | "connections" | "private"
+  aboutAudience    String   @default("organization")
+  emailAudience    String   @default("organization")
+  phoneAudience    String   @default("connections")
+  /// Somebody who knows the exact username or address may find this person.
+  discoverable     Boolean  @default(false)
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Another address this person has proven to own, by connecting its mailbox.
+model PersonIdentity {
+  id         String   @id @default(cuid())
+  userId     String
+  /// Lowercase email address.
+  value      String
+  /// "gmail" | "outlook"
+  provider   String
+  /// The ConnectedAccount that proved it; without it the proof is gone.
+  accountId  String
+  /// The person agreed to be recognized by it. One person per address.
+  matchable  Boolean  @default(false)
+  verifiedAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, value])
+  @@index([value])
+}
+
+/// "This contact of mine is that MeetingOS account", or "is not".
+model ContactLink {
+  id        String   @id @default(cuid())
+  ownerId   String
+  contactId String
+  personId  String
+  /// "linked" | "declined"
+  status    String   @default("linked")
+  /// What it rests on: "address" | "invitation" | "user"
+  basis     String   @default("address")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  owner   User    @relation("LinkOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  person  User    @relation("LinkPerson", fields: [personId], references: [id], onDelete: Cascade)
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([contactId, personId])
+  @@index([ownerId, personId])
+  @@index([personId])
+}
+
+/// A contact its owner lets an organization see: the card, never notes, tags or history.
+model ContactShare {
+  id             String   @id @default(cuid())
+  contactId      String
+  organizationId String
+  sharedById     String
+  createdAt      DateTime @default(now())
+
+  contact      Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  sharedBy     User         @relation(fields: [sharedById], references: [id], onDelete: Cascade)
+
+  @@unique([contactId, organizationId])
+  @@index([organizationId, createdAt])
+}
+
+/// An invitation to connect as contacts. Two people are connected while one
+/// of these is accepted, confirmed and not ended.
+model ContactInvitation {
+  id            String    @id @default(cuid())
+  inviterId     String
+  contactId     String?
+  email         String
+  /// Set when the inviter chose an account whose address they may not see.
+  personId      String?
+  name          String    @default("")
+  message       String    @default("")
+  tokenHash     String    @unique
+  /// How the newest one went out: "link" | "sent" | "failed" | "unconfirmed"
+  delivery      String    @default("link")
+  sentAt        DateTime?
+  sendCount     Int       @default(0)
+  createdAt     DateTime  @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  declinedAt    DateTime?
+  acceptedAt    DateTime?
+  acceptedById  String?
+  acceptedEmail String?
+  /// Accepting with another address than the invited one waits for the inviter.
+  confirmedAt   DateTime?
+  endedAt       DateTime?
+
+  inviter    User     @relation("ContactInviter", fields: [inviterId], references: [id], onDelete: Cascade)
+  acceptedBy User?    @relation("ContactAccepter", fields: [acceptedById], references: [id], onDelete: SetNull)
+  person     User?    @relation("ContactInvitee", fields: [personId], references: [id], onDelete: Cascade)
+  contact    Contact? @relation(fields: [contactId], references: [id], onDelete: SetNull)
+
+  @@index([inviterId, createdAt])
+  @@index([email])
+  @@index([acceptedById])
+  @@index([contactId])
+}
+
+/// An address book connected with the owner's consent. Tokens are encrypted.
+model ContactConnection {
+  id                 String    @id @default(cuid())
+  userId             String
+  /// "google-contacts" | "outlook-contacts"
+  provider           String
+  externalAccountId  String
+  emailAddress       String
+  displayName        String
+  /// "connected" | "needs-reconnect"
+  status             String    @default("connected")
+  accessTokenCipher  String?
+  refreshTokenCipher String?
+  tokenExpiresAt     DateTime?
+  grantedScopes      String    @default("")
+  lastImportAt       DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+}
+
+model OrganizationTeam {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  /// Normalized name: one team of a name per organization.
+  nameKey        String
+  description    String   @default("")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization             @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members      OrganizationTeamMember[]
+
+  @@unique([organizationId, nameKey])
+}
+
+model OrganizationTeamMember {
+  teamId    String
+  userId    String
+  isLead    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  team OrganizationTeam @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([teamId, userId])
+  @@index([userId])
+}
+
+/// A time kept for a guest while they fill in the form. Only a courtesy: the
+/// booking itself is still decided under the host's lock.
+model SlotHold {
+  id              String   @id @default(cuid())
+  organizerUserId String
+  meetingTypeId   String
+  /// Hash of a random key only the guest's page knows. One hold per page.
+  holderHash      String   @unique
+  /// Hash of the address it came from, to keep one visitor from holding a calendar.
+  sourceHash      String
+  startUtc        DateTime
+  endUtc          DateTime
+  expiresAt       DateTime
+  createdAt       DateTime @default(now())
+
+  organizer   User        @relation(fields: [organizerUserId], references: [id], onDelete: Cascade)
+  meetingType MeetingType @relation(fields: [meetingTypeId], references: [id], onDelete: Cascade)
+
+  @@index([organizerUserId, expiresAt])
+  @@index([expiresAt])
+}
+
+/// Rules an organization sets for the booking links that belong to it.
+model BookingPolicy {
+  organizationId     String   @id
+  /// Who may publish links for the organization: "everyone" | "admins"
+  createLinks        String   @default("admins")
+  /// Null = the link decides. Otherwise the stricter of the two applies.
+  minimumNoticeHours Int?
+  maximumAdvanceDays Int?
+  requireWaitingRoom Boolean  @default(false)
+  updatedAt          DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+// ─── Settings 2.0 ───────────────────────────────────────────────────────────
+
+/// How one person likes MeetingOS, on every device. Chosen cameras,
+/// microphones and speakers are not here: they belong to a computer.
+model AccountPreference {
+  userId            String   @id
+  /// "system" | "light" | "dark"
+  theme             String   @default("system")
+  /// "normal" | "more"
+  contrast          String   @default("normal")
+  /// "normal" | "large" | "larger"
+  textSize          String   @default("normal")
+  /// "system" | "reduced"
+  motion            String   @default("system")
+  /// "12h" | "24h"
+  timeFormat        String   @default("12h")
+  /// "monday" | "sunday"
+  weekStart         String   @default("monday")
+  /// Where signing in leads: "home" | "inbox" | "communicate" | "calendar" | "meetings"
+  startPage         String   @default("home")
+  /// The shapes are in src/lib/settings/model.ts, which also reads them.
+  homeJson          String   @default("{}")
+  meetingJson       String   @default("{}")
+  chatJson          String   @default("{}")
+  notificationsJson String   @default("{}")
+  updatedAt         DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model OrganizationProfile {
+  organizationId String   @id
+  /// One of the types in src/lib/config.ts, or empty.
+  type           String   @default("")
+  description    String   @default("")
+  website        String   @default("")
+  country        String   @default("")
+  timeZone       String   @default("")
+  /// Object in the private files bucket.
+  logoKey        String?
+  logoMimeType   String?
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// Rules no member can override. Communicate and booking have their own.
+model OrganizationPolicy {
+  organizationId     String   @id
+  aiEnabled          Boolean  @default(true)
+  guestsInMeetings   Boolean  @default(true)
+  requireWaitingRoom Boolean  @default(false)
+  allowRecording     Boolean  @default(true)
+  allowTranscription Boolean  @default(true)
+  /// Members may share contacts with the organization.
+  contactSharing     Boolean  @default(true)
+  /// Comma separated; empty = invitations may go to any address.
+  inviteDomains      String   @default("")
+  updatedAt          DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+/// Someone whose membership is on hold. The membership row itself is gone, so
+/// every check in the app and the database refuses them; this row remembers
+/// what to give back.
+model SuspendedMember {
+  id             String   @id @default(cuid())
+  organizationId String
+  userId         String
+  role           String   @default("member")
+  title          String?
+  /// Teams and conversations they had.
+  restoreJson    String   @default("{}")
+  suspendedById  String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
 }

@@ -16,7 +16,8 @@ import {
   setRsvp,
 } from "@/lib/server/calendar/operations";
 import { getRangeOccurrences, getEventDetail, searchEvents, getConflicts } from "@/lib/server/calendar/queries";
-import { connectDevCalendarAccount, syncCalendarAccount } from "@/lib/server/calendar/sync";
+import { connectDevCalendarAccount } from "@/lib/server/calendar/connections";
+import { syncCalendarAccount } from "@/lib/server/calendar/sync";
 
 let userA: { id: string; email: string };
 let userB: { id: string; email: string };

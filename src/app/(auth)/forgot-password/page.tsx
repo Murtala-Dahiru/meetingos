@@ -12,9 +12,9 @@ export const metadata: Metadata = {
 export default async function ForgotPasswordPage({
   searchParams,
 }: {
-  searchParams: Promise<{ expired?: string }>;
+  searchParams: Promise<{ expired?: string; browser?: string }>;
 }) {
-  const { expired } = await searchParams;
+  const { expired, browser } = await searchParams;
   return (
     <AuthShell
       title="Reset your password"
@@ -24,14 +24,14 @@ export default async function ForgotPasswordPage({
           Remembered it after all?{" "}
           <Link
             href={routes.signIn}
-            className="font-medium text-brand-600 transition-colors hover:text-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
+            className="font-medium text-foreground underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
           >
             Back to sign in
           </Link>
         </p>
       }
     >
-      <ForgotPasswordForm expired={expired === "1"} />
+      <ForgotPasswordForm problem={browser === "1" ? "Reset links only work in the browser you asked for them in. Request a new one here." : expired === "1" ? "That reset link has expired or was already used. Request a new one below." : null} />
     </AuthShell>
   );
 }

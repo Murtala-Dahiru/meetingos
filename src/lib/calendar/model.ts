@@ -86,8 +86,13 @@ export const RSVP_LABELS: Record<RsvpState, string> = {
 export const REMINDER_KINDS = ["minutes-before", "at-start"] as const;
 export type ReminderKind = (typeof REMINDER_KINDS)[number];
 
-export const BOOKING_STATUSES = ["confirmed", "cancelled", "rescheduled"] as const;
+export const BOOKING_STATUSES = ["pending", "confirmed", "declined", "expired", "cancelled", "rescheduled", "no-show"] as const;
 export type BookingStatus = (typeof BOOKING_STATUSES)[number];
+
+/** What to call a stretch the user blocked in their scheduling settings. */
+export function timeOffName(item: { kind: string; title: string }): string {
+  return item.title.trim() || ({ holiday: "Holiday", "time-off": "Time off" }[item.kind] ?? "Blocked");
+}
 
 export const AVAILABILITY_EXCEPTION_KINDS = ["busy", "free", "holiday", "time-off"] as const;
 export type AvailabilityExceptionKind = (typeof AVAILABILITY_EXCEPTION_KINDS)[number];
@@ -118,12 +123,26 @@ export interface CalendarListEntry {
   syncStatus: string;
 }
 
+export type InviteStatus = "none" | "queued" | "sent" | "failed";
+
+/** Where a local change stands with the connected calendar provider. */
+export type SyncState = "synced" | "pending" | "failed" | "conflict";
+
+export interface RecurrenceView {
+  freq: RecurrenceFreq;
+  interval: number;
+  byDay?: string[];
+  count?: number;
+  until?: string;
+}
+
 export interface ParticipantView {
   emailAddress: string;
   name: string;
   role: ParticipantRole;
   rsvp: RsvpState;
   rsvpSource: "provider" | "meetingos" | "unknown";
+  inviteStatus: InviteStatus;
 }
 
 export interface ReminderView {
@@ -141,6 +160,17 @@ export interface ReminderView {
  */
 export interface CalendarEventView {
   id: string;
+  /** "guest": another person's meeting the viewer is invited to. */
+  access: "owner" | "guest";
+  /** False for guests and for calendars the provider shares read-only. */
+  canEdit: boolean;
+  myRsvp: RsvpState | null;
+  colorToken: string;
+  recurrence: RecurrenceView | null;
+  /** Part of a series that is managed at the connected provider. */
+  isProviderInstance: boolean;
+  sync: { state: SyncState; message: string | null } | null;
+  agenda: string[];
   occurrenceStartUtc: string;
   startUtc: string;
   endUtc: string;
@@ -172,6 +202,12 @@ export interface CalendarEventView {
   organizerEmail: string | null;
   participants: ParticipantView[];
   reminders: ReminderView[];
+}
+
+/** Address of an event. A repeating event needs the date that is meant. */
+export function eventHref(eventId: string, occurrenceStartUtc?: string | Date | null): string {
+  const at = occurrenceStartUtc ? `&at=${encodeURIComponent(new Date(occurrenceStartUtc).toISOString())}` : "";
+  return `/calendar?event=${eventId}${at}`;
 }
 
 /** Busy interval used by availability and free/busy lookups. */

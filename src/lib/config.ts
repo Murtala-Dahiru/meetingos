@@ -1,19 +1,12 @@
 import {
-  Bell,
-  Blocks,
   Brain,
-  Building2,
   Calendar,
-  CalendarClock,
   CalendarDays,
   House,
   Inbox,
   Mail,
   MessageSquare,
   MessagesSquare,
-  Palette,
-  ShieldCheck,
-  User,
   Users,
   Video,
   type LucideIcon,
@@ -22,7 +15,7 @@ import { routes } from "@/lib/routes";
 
 /* ─── Product modules ─────────────────────────────────────────────────────── */
 
-export type ModuleId = "home" | "inbox" | "calendar" | "meetings" | "memory" | "people";
+export type ModuleId = "home" | "inbox" | "communicate" | "calendar" | "meetings" | "memory" | "people";
 
 export interface ModuleMeta {
   id: ModuleId;
@@ -58,6 +51,16 @@ export const modules: ModuleMeta[] = [
     summary:
       "One inbox for Gmail, Outlook, and Slack conversations with AI summaries, reply drafts, and clear follow-up tracking.",
     icon: Inbox,
+  },
+  {
+    id: "communicate",
+    name: "Communicate",
+    fullName: "Communicate",
+    href: routes.app.communicate,
+    tagline: "Messages, channels and calls for your team and your clients, next to the meetings they lead to.",
+    summary:
+      "Direct messages, groups, channels and threads with files, voice messages and calls, for colleagues and invited guests.",
+    icon: MessagesSquare,
   },
   {
     id: "calendar",
@@ -237,73 +240,4 @@ export const organizationTypes = [
   "Agency or consultancy",
   "Community or non-profit",
   "Other",
-];
-
-/* ─── Settings navigation ─────────────────────────────────────────────────── */
-
-export interface SettingsSectionMeta {
-  id: string;
-  name: string;
-  href: string;
-  description: string;
-  icon: LucideIcon;
-}
-
-export const settingsSections: SettingsSectionMeta[] = [
-  {
-    id: "profile",
-    name: "Profile",
-    href: routes.settings.profile,
-    description: "Your name, contact details, and time zone.",
-    icon: User,
-  },
-  {
-    id: "appearance",
-    name: "Appearance",
-    href: routes.settings.appearance,
-    description: "Time format, calendar week, and display preferences.",
-    icon: Palette,
-  },
-  {
-    id: "notifications",
-    name: "Notifications",
-    href: routes.settings.notifications,
-    description: "Choose what MeetingOS nudges you about.",
-    icon: Bell,
-  },
-  {
-    id: "organization",
-    name: "Organization",
-    href: routes.settings.organization,
-    description: "Workspace name, type, and organization settings.",
-    icon: Building2,
-  },
-  {
-    id: "members",
-    name: "Members",
-    href: routes.settings.members,
-    description: "Invite teammates and manage their access.",
-    icon: Users,
-  },
-  {
-    id: "integrations",
-    name: "Integrations",
-    href: routes.settings.integrations,
-    description: "Connect the tools your team already uses.",
-    icon: Blocks,
-  },
-  {
-    id: "security",
-    name: "Security",
-    href: routes.settings.security,
-    description: "Sessions, sign-in history, and safety controls.",
-    icon: ShieldCheck,
-  },
-  {
-    id: "scheduling",
-    name: "Scheduling",
-    href: routes.settings.scheduling,
-    description: "Availability, meeting types, and your booking page.",
-    icon: CalendarClock,
-  },
 ];

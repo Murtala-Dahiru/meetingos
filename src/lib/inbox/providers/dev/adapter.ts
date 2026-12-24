@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type {
   AdapterAccountContext,
+  AdapterAttachment,
   AdapterChangeBatch,
+  AdapterSendInput,
   AdapterSendResult,
   AdapterThread,
   EmailProviderAdapter,
@@ -25,6 +27,28 @@ import {
  * labeled sample data.
  */
 
+function devAttachments(input: AdapterSendInput): AdapterAttachment[] {
+  return (input.attachments ?? []).map((attachment) => ({
+    filename: attachment.filename,
+    mimeType: attachment.mimeType,
+    contentBase64: attachment.content.toString("base64"),
+    isInline: false,
+  }));
+}
+
+/** Threads as a provider sends them: files are named, their content is fetched on request. */
+const listed = (thread: AdapterThread): AdapterThread => ({
+  ...thread,
+  messages: thread.messages.map((message) => ({
+    ...message,
+    attachments: message.attachments?.map(({ contentBase64, ...attachment }, index) => ({
+      ...attachment,
+      externalId: String(index),
+      sizeBytes: Buffer.byteLength(contentBase64 ?? "", "base64"),
+    })),
+  })),
+});
+
 export const devAdapter: EmailProviderAdapter = {
   id: "dev",
   capabilities: { star: true, archive: true, snooze: true, pushState: false },
@@ -39,15 +63,49 @@ export const devAdapter: EmailProviderAdapter = {
     const threads =
       Number.isNaN(sinceRevision) || cursor === null
         ? state.threads
-        : state.threads.filter((thread) => thread.revision > sinceRevision);
+        : state.threads.filter((thread) => (thread.revision ?? 0) > sinceRevision);
 
     return {
-      threads,
+      threads: threads.map(listed),
       removedExternalIds: [],
       nextCursor: null,
       hasMore: false,
       syncedCursor: String(state.revision),
     };
+  },
+
+  async getThread(account, threadExternalId) {
+    const state = await loadDevRemote({
+      connectedAccountId: account.connectedAccountId,
+      owner: { name: account.displayName, email: account.emailAddress },
+    });
+    const thread = state.threads.find((item) => item.externalId === threadExternalId);
+    return thread ? listed(thread) : null;
+  },
+
+  async fetchAttachment(account, messageExternalId, attachmentExternalId) {
+    const state = await loadDevRemote({
+      connectedAccountId: account.connectedAccountId,
+      owner: { name: account.displayName, email: account.emailAddress },
+    });
+    const message = state.threads.flatMap((thread) => thread.messages).find((item) => item.externalId === messageExternalId);
+    const content = message?.attachments?.[Number(attachmentExternalId)]?.contentBase64;
+    if (content === undefined) throw new Error("Attachment not found on the dev remote");
+    return Buffer.from(content, "base64");
+  },
+
+  async findSent(account, messageIdHeader) {
+    const state = await loadDevRemote({
+      connectedAccountId: account.connectedAccountId,
+      owner: { name: account.displayName, email: account.emailAddress },
+    });
+    for (const thread of state.threads) {
+      const message = thread.messages.find((item) => item.headerMessageId === messageIdHeader);
+      if (message) {
+        return { externalId: message.externalId, threadExternalId: thread.externalId, sentAt: message.sentAt };
+      }
+    }
+    return null;
   },
 
   async send(account, input): Promise<AdapterSendResult> {
@@ -65,11 +123,11 @@ export const devAdapter: EmailProviderAdapter = {
       });
       const existing = state.threads.find((item) => item.externalId === threadExternalId);
       if (!existing) {
-        throw Object.assign(new Error("Thread not found on the dev remote"), { retryable: false });
+        throw new Error("Thread not found on the dev remote");
       }
       existing.messages.push({
         externalId,
-        headerMessageId: `<${externalId}@dev.meetingos.local>`,
+        headerMessageId: input.messageIdHeader,
         inReplyToHeader: input.inReplyToHeader,
         sentAt,
         from: owner,
@@ -78,6 +136,7 @@ export const devAdapter: EmailProviderAdapter = {
         subject: input.subject,
         bodyPlain: input.bodyPlain,
         snippet: input.bodyPlain.replace(/\s+/g, " ").trim().slice(0, 180),
+        attachments: devAttachments(input),
       });
       await appendRemoteThread(account.connectedAccountId, existing, { mode: "append-message" });
       thread = existing;
@@ -91,7 +150,7 @@ export const devAdapter: EmailProviderAdapter = {
         messages: [
           {
             externalId,
-            headerMessageId: `<${externalId}@dev.meetingos.local>`,
+            headerMessageId: input.messageIdHeader,
             sentAt,
             from: owner,
             to: input.to,
@@ -99,6 +158,7 @@ export const devAdapter: EmailProviderAdapter = {
             subject: input.subject,
             bodyPlain: input.bodyPlain,
             snippet: input.bodyPlain.replace(/\s+/g, " ").trim().slice(0, 180),
+            attachments: devAttachments(input),
           },
         ],
         version: "1",

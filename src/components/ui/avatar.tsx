@@ -12,6 +12,14 @@ const avatarSizes = {
   xl: "size-12 text-base",
 } as const;
 
+/** Each person keeps one quiet colour everywhere, taken from the name. */
+const HUES = [262, 205, 165, 125, 75, 45, 15, 330];
+export function hueOf(name: string): number {
+  let sum = 0;
+  for (const char of name.trim().toLowerCase()) sum = (sum * 31 + char.codePointAt(0)!) >>> 0;
+  return HUES[sum % HUES.length]!;
+}
+
 export interface AvatarProps
   extends React.ComponentPropsWithRef<typeof AvatarPrimitive.Root> {
   /** Full name used for the initials fallback. */
@@ -20,14 +28,16 @@ export interface AvatarProps
   size?: keyof typeof avatarSizes;
 }
 
-export function Avatar({ name, src, size = "md", className, ...props }: AvatarProps) {
+export function Avatar({ name, src, size = "md", className, style, ...props }: AvatarProps) {
   return (
     <AvatarPrimitive.Root
       className={cn(
-        "relative flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full border border-border bg-brand-50 font-medium text-brand-700",
+        "relative flex shrink-0 select-none items-center justify-center overflow-hidden rounded-full font-semibold",
+        "bg-[oklch(0.92_0.045_var(--avatar-hue))] text-[oklch(0.41_0.1_var(--avatar-hue))] dark:bg-[oklch(0.34_0.055_var(--avatar-hue))] dark:text-[oklch(0.89_0.06_var(--avatar-hue))]",
         avatarSizes[size],
         className,
       )}
+      style={{ "--avatar-hue": hueOf(name), ...style } as React.CSSProperties}
       {...props}
     >
       {src ? <AvatarPrimitive.Image src={src} alt={name} className="size-full object-cover" /> : null}
@@ -47,7 +57,7 @@ export interface AvatarGroupProps extends React.ComponentPropsWithRef<"div"> {
 /** Overlapping avatar stack. Pass Avatars as children; overflow is hidden. */
 export function AvatarGroup({ children, className, ...props }: AvatarGroupProps) {
   return (
-    <div className={cn("flex items-center -space-x-2", className)} {...props}>
+    <div className={cn("flex items-center -space-x-1", className)} {...props}>
       {React.Children.map(children, (child) =>
         React.isValidElement(child)
           ? React.cloneElement(child as React.ReactElement<Record<string, unknown>>, {

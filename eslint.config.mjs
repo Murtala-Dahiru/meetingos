@@ -20,6 +20,7 @@ const eslintConfig = [
     "out/**",
     "node_modules/**",
     "next-env.d.ts",
+    "backups/**",
     // Sandbox assets outside the application itself.
     "skills/**",
     "upload/**",

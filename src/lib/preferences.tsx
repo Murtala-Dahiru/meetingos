@@ -1,148 +1,108 @@
 "use client";
 
 import * as React from "react";
+import { adoptChatPrefs } from "@/lib/communicate/chat-prefs";
+import { setDisplayClock } from "@/lib/display-clock";
+import { defaultHomeLayout, readHomeLayout, type HomeLayout } from "@/lib/home-layout";
+import { adoptMeetingPreferences } from "@/lib/meetings/preferences";
+import type { AccountPrefs, AccountPrefsPatch, StartPage } from "@/lib/settings/model";
+import { saveToAccount, setSignedIn } from "@/lib/settings/sync";
+import { adoptDisplay, readStoredDisplay } from "@/lib/theme";
+
+export * from "@/lib/home-layout";
 
 /**
- * Workspace preferences (profile, workspace, display settings) for the
- * authenticated app. In Phase 1 these persist to localStorage on this device —
- * an honest, clearly-scoped stand-in until the organization module provides a
- * backend. Both the onboarding wizard and the settings pages read and write
- * through this provider.
+ * Preferences of the signed-in person. They belong to the account (table
+ * AccountPreference) and arrive with the page; a change shows at once and is
+ * saved in the background. Without an account (onboarding before the first
+ * page, guests) they live in this browser only.
  */
 
-export interface Profile {
-  name: string;
-  email: string;
-  role: string;
-  timezone: string;
-}
-
-export interface WorkspaceInfo {
-  name: string;
-  kind: "personal" | "organization";
-  /** Organization type ("Company", "Team within a company", …). */
-  type: string;
-}
-
 export interface Preferences {
-  profile: Profile;
-  workspace: WorkspaceInfo;
   timeFormat: "12h" | "24h";
   weekStart: "sunday" | "monday";
+  startPage: StartPage;
   homeLayout: HomeLayout;
 }
 
-/** Home personalization — section order/visibility and defaults (this device). */
-export interface HomeLayout {
-  /** Section ids in display order; hidden sections keep their position. */
-  order: HomeSectionId[];
-  hidden: HomeSectionId[];
-  /** Which priority tab Home opens with. */
-  defaultPriorityFilter: PriorityFilter;
-  /** Open Home directly into focus on the chosen priority. */
-  defaultView: "overview" | "focus";
-}
+export const defaultPreferences: Preferences = { timeFormat: "12h", weekStart: "monday", startPage: "home", homeLayout: defaultHomeLayout };
 
-export type HomeSectionId = "briefing" | "next-meeting" | "my-day" | "priorities" | "attention";
-export type PriorityFilter = "overdue" | "today" | "upcoming" | "waiting" | "completed";
-
-export const HOME_SECTIONS: { id: HomeSectionId; label: string }[] = [
-  { id: "briefing", label: "Daily briefing" },
-  { id: "next-meeting", label: "Next meeting" },
-  { id: "my-day", label: "My day timeline" },
-  { id: "priorities", label: "My priorities" },
-  { id: "attention", label: "Needs attention" },
-];
-
-export const defaultHomeLayout: HomeLayout = {
-  order: ["briefing", "next-meeting", "my-day", "priorities", "attention"],
-  hidden: [],
-  defaultPriorityFilter: "today",
-  defaultView: "overview",
+/** Where preferences were kept before accounts had them. */
+const OLD_KEY = "meetingos:preferences:v1";
+const oldOnes = (): Partial<Preferences> | null => {
+  try {
+    const raw = window.localStorage.getItem(OLD_KEY);
+    if (!raw) return null;
+    const stored = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      ...(stored.timeFormat === "24h" || stored.timeFormat === "12h" ? { timeFormat: stored.timeFormat } : {}),
+      ...(stored.weekStart === "sunday" || stored.weekStart === "monday" ? { weekStart: stored.weekStart } : {}),
+      ...(stored.homeLayout ? { homeLayout: readHomeLayout(stored.homeLayout) } : {}),
+    };
+  } catch {
+    return null;
+  }
 };
-
-export const defaultPreferences: Preferences = {
-  profile: { name: "", email: "", role: "", timezone: "" },
-  workspace: { name: "Personal Workspace", kind: "personal", type: "" },
-  timeFormat: "12h",
-  weekStart: "monday",
-  homeLayout: defaultHomeLayout,
+const forgetOld = () => {
+  try {
+    window.localStorage.removeItem(OLD_KEY);
+  } catch {
+    // Nothing to forget, then.
+  }
 };
-
-const STORAGE_KEY = "meetingos:preferences:v1";
 
 interface PreferencesContextValue {
   preferences: Preferences;
-  /** True once stored preferences have been read from localStorage. */
+  /** True once the preferences are the person's own and not the usual ones. */
   hydrated: boolean;
   update: (patch: Partial<Preferences>) => void;
-  updateProfile: (patch: Partial<Profile>) => void;
-  updateWorkspace: (patch: Partial<WorkspaceInfo>) => void;
   updateHomeLayout: (patch: Partial<HomeLayout>) => void;
 }
 
 const PreferencesContext = React.createContext<PreferencesContextValue | null>(null);
 
-export function PreferencesProvider({ children }: { children: React.ReactNode }) {
-  const [preferences, setPreferences] = React.useState<Preferences>(defaultPreferences);
-  const [hydrated, setHydrated] = React.useState(false);
+const pick = ({ timeFormat, weekStart, startPage, homeLayout }: Preferences): Preferences => ({ timeFormat, weekStart, startPage, homeLayout });
+
+export function PreferencesProvider({ account, timeZone = null, children }: { /** From the server; leave out where nobody is signed in. */ account?: { saved: boolean; preferences: AccountPrefs } | null; /** The account's own zone, null until it has chosen one. */ timeZone?: string | null; children: React.ReactNode }) {
+  const [preferences, setPreferences] = React.useState<Preferences>(() => (account ? pick(account.preferences) : defaultPreferences));
+  const [hydrated, setHydrated] = React.useState(Boolean(account?.saved));
+  const first = React.useRef(account);
+  // Before the children render, so no page shows a time by another clock first.
+  setDisplayClock(timeZone, account ? preferences.timeFormat : null);
 
   React.useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Partial<Preferences>;
-        // eslint-disable-next-line react-hooks/set-state-in-effect -- hydrate stored preferences after mount (SSR-safe)
-        setPreferences({
-          ...defaultPreferences,
-          ...parsed,
-          profile: { ...defaultPreferences.profile, ...parsed.profile },
-          workspace: { ...defaultPreferences.workspace, ...parsed.workspace },
-          homeLayout: { ...defaultHomeLayout, ...parsed.homeLayout },
-        });
-      }
-    } catch {
-      // Corrupted or unavailable storage — fall back to defaults.
+    const from = first.current;
+    setSignedIn(Boolean(from));
+    if (from?.saved) {
+      adoptDisplay(from.preferences);
+      adoptMeetingPreferences(from.preferences.meeting);
+      adoptChatPrefs(from.preferences.chat);
+      forgetOld();
+      return () => setSignedIn(false);
     }
+    // The first visit since accounts keep preferences: this browser hands over what it had.
+    const old = oldOnes();
+    if (from) {
+      const handOver: AccountPrefsPatch = { ...old, ...readStoredDisplay(), meeting: adoptMeetingPreferences(null), chat: adoptChatPrefs(null) };
+      saveToAccount(handOver, 0, true);
+    }
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- the browser's own copy is only readable after mount
+    if (old) setPreferences((current) => ({ ...current, ...old }));
     setHydrated(true);
+    return () => setSignedIn(false);
   }, []);
-
-  React.useEffect(() => {
-    if (!hydrated) return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(preferences));
-    } catch {
-      // Storage unavailable (private mode, quota) — preferences stay in memory.
-    }
-  }, [preferences, hydrated]);
 
   const update = React.useCallback((patch: Partial<Preferences>) => {
     setPreferences((current) => ({ ...current, ...patch }));
+    saveToAccount(patch);
   }, []);
 
   const updateHomeLayout = React.useCallback((patch: Partial<HomeLayout>) => {
     setPreferences((current) => ({ ...current, homeLayout: { ...current.homeLayout, ...patch } }));
+    saveToAccount({ homeLayout: patch });
   }, []);
 
-  const updateProfile = React.useCallback((patch: Partial<Profile>) => {
-    setPreferences((current) => ({
-      ...current,
-      profile: { ...current.profile, ...patch },
-    }));
-  }, []);
-
-  const updateWorkspace = React.useCallback((patch: Partial<WorkspaceInfo>) => {
-    setPreferences((current) => ({
-      ...current,
-      workspace: { ...current.workspace, ...patch },
-    }));
-  }, []);
-
-  const value = React.useMemo(
-    () => ({ preferences, hydrated, update, updateProfile, updateWorkspace, updateHomeLayout }),
-    [preferences, hydrated, update, updateProfile, updateWorkspace, updateHomeLayout],
-  );
-
+  const value = React.useMemo(() => ({ preferences, hydrated, update, updateHomeLayout }), [preferences, hydrated, update, updateHomeLayout]);
   return <PreferencesContext.Provider value={value}>{children}</PreferencesContext.Provider>;
 }
 

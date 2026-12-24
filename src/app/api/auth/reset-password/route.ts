@@ -3,7 +3,7 @@ import { z } from "zod";
 import { createServerSupabase } from "@/lib/server/supabase";
 import { getSessionClaims } from "@/lib/server/session";
 import { writeAudit } from "@/lib/server/audit";
-import { fail, limited } from "@/lib/server/auth-http";
+import { fail, limitedEverywhere } from "@/lib/server/auth-http";
 
 const bodySchema = z.object({
   password: z
@@ -20,7 +20,7 @@ const bodySchema = z.object({
  * password here without proving control of the mailbox.
  */
 export async function POST(request: Request) {
-  const blocked = limited(request, "reset-password", 5);
+  const blocked = await limitedEverywhere(request, "reset-password", 5);
   if (blocked) return blocked;
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
@@ -42,6 +42,9 @@ export async function POST(request: Request) {
     }
     if (error.code === "weak_password") {
       return fail("invalid-credentials", "Choose a stronger password — that one is too easy to guess.", 400);
+    }
+    if (error.code === "insufficient_aal") {
+      return fail("mfa-required", "This account uses two-step verification. Enter the code from your authenticator app first.", 403);
     }
     return fail("network", "We couldn't update your password. Request a new link and try again.", 502);
   }

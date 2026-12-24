@@ -8,13 +8,11 @@ import { Input } from "@/components/ui/input";
 import { authGateway } from "@/lib/auth";
 import { validateEmail } from "@/lib/validation";
 
-export function ForgotPasswordForm({ expired = false }: { expired?: boolean }) {
+export function ForgotPasswordForm({ problem = null }: { problem?: string | null }) {
   const [email, setEmail] = React.useState("");
   const [error, setError] = React.useState<string>();
   const [submitting, setSubmitting] = React.useState(false);
-  const [failure, setFailure] = React.useState<string | null>(
-    expired ? "That reset link has expired or was already used. Request a new one below." : null,
-  );
+  const [failure, setFailure] = React.useState(problem);
   const [sentTo, setSentTo] = React.useState<string | null>(null);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
@@ -39,7 +37,7 @@ export function ForgotPasswordForm({ expired = false }: { expired?: boolean }) {
       <div role="status" className="space-y-3 text-sm leading-relaxed text-muted-foreground">
         <p>
           If <span className="font-medium text-foreground">{sentTo}</span> has a MeetingOS account,
-          a reset link is on its way. It works once and expires after a short time.
+          a reset link is on its way. Open it in this browser. It works once and expires after a short time.
         </p>
         <p>Didn&apos;t arrive within a few minutes? Check spam, or request another link.</p>
         <Button variant="outline" className="w-full" onClick={() => setSentTo(null)}>

@@ -1,45 +1,55 @@
-/**
- * Lean busy-interval loading with recurrence expansion — shared by calendar
- * queries (plain client) and the booking transaction (tx client), so the
- * conflict check inside a booking always reads live state.
- */
-
 import type { Prisma, PrismaClient } from "@prisma/client";
-import { decodeRecurrence, expandSeries } from "./recurrence";
-import { dayKeyInZone } from "@/lib/calendar/tz";
+import { busySpan, expandRows, rangeWhere } from "./occurrences";
+
+/**
+ * Busy time of one user. Takes the client as an argument so a booking reads
+ * the same data inside its transaction.
+ */
 
 type Tx = Prisma.TransactionClient | PrismaClient;
 
 export interface BusyRow {
+  eventId: string;
+  occurrenceStartUtc: Date;
   startUtc: Date;
   endUtc: Date;
   title: string;
-  showAs: string;
+  isAllDay: boolean;
 }
 
-/**
- * Busy intervals for a user in a range: confirmed/tentative events marked
- * busy (all calendars), series expanded, exceptions applied.
- */
+const DAY_MS = 86_400_000;
+
 export async function loadBusyIntervals(
   tx: Tx,
   userId: string,
   rangeStart: Date,
   rangeEnd: Date,
-  excludeEventIds: string[] = [],
+  options: { excludeEventIds?: string[]; dayZone?: string; /** Saves a lookup where it is known. */ email?: string } = {},
 ): Promise<BusyRow[]> {
+  // All-day events are re-anchored to `dayZone`, which can move them by a day.
+  const from = new Date(rangeStart.getTime() - DAY_MS);
+  const to = new Date(rangeEnd.getTime() + DAY_MS);
+  const user = options.email ? { email: options.email } : await tx.user.findUnique({ where: { id: userId }, select: { email: true } });
   const rows = await tx.calendarEvent.findMany({
     where: {
-      ownerUserId: userId,
       deletedAt: null,
       status: { in: ["confirmed", "tentative"] },
       showAs: "busy",
-      isAllDay: false,
-      id: excludeEventIds.length ? { notIn: excludeEventIds } : undefined,
-      OR: [
-        { AND: [{ recurrenceFreq: null }, { startUtc: { lte: rangeEnd } }, { endUtc: { gte: rangeStart } }] },
-        { recurrenceFreq: { not: null }, startUtc: { lte: rangeEnd } },
+      id: options.excludeEventIds?.length ? { notIn: options.excludeEventIds } : undefined,
+      AND: [
+        {
+          OR: [
+            { ownerUserId: userId },
+            // Meetings of other people count once accepted.
+            ...(user ? [{ participants: { some: { emailAddress: user.email.toLowerCase(), rsvp: "accepted" } } }] : []),
+          ],
+        },
+        { OR: rangeWhere(from, to) },
       ],
+      // A synced event the user declined at the provider doesn't block time.
+      NOT: user
+        ? { ownerUserId: userId, participants: { some: { emailAddress: user.email.toLowerCase(), rsvp: "declined" } } }
+        : undefined,
     },
     select: {
       id: true,
@@ -47,61 +57,23 @@ export async function loadBusyIntervals(
       startUtc: true,
       endUtc: true,
       timeZone: true,
-      showAs: true,
+      isAllDay: true,
       recurrenceFreq: true,
       recurrenceInterval: true,
       recurrenceByDay: true,
       recurrenceCount: true,
       recurrenceUntil: true,
+      exceptions: { select: { seriesEventId: true, occurrenceStartUtc: true, kind: true, patchJson: true } },
     },
   });
 
-  const seriesIds = rows.filter((row) => row.recurrenceFreq).map((row) => row.id);
-  const exceptions = seriesIds.length
-    ? await tx.eventException.findMany({ where: { seriesEventId: { in: seriesIds } } })
-    : [];
-  const exceptionsBySeries = new Map<string, { occurrenceStartUtc: Date; kind: string; patchJson: string }[]>();
-  for (const exception of exceptions) {
-    const list = exceptionsBySeries.get(exception.seriesEventId) ?? [];
-    list.push({
-      occurrenceStartUtc: exception.occurrenceStartUtc,
-      kind: exception.kind,
-      patchJson: exception.patchJson,
-    });
-    exceptionsBySeries.set(exception.seriesEventId, list);
-  }
-
-  const busy: BusyRow[] = [];
-  for (const row of rows) {
-    const spec = decodeRecurrence(row);
-    if (!spec) {
-      busy.push({ startUtc: row.startUtc, endUtc: row.endUtc, title: row.title, showAs: row.showAs });
-      continue;
-    }
-    if (row.recurrenceUntil) {
-      const rangeStartKey = dayKeyInZone(rangeStart, row.timeZone);
-      if (row.recurrenceUntil < rangeStartKey) continue;
-    }
-    const rowExceptions = exceptionsBySeries.get(row.id) ?? [];
-    const occurrences = expandSeries(
-      { startUtc: row.startUtc, endUtc: row.endUtc, timeZone: row.timeZone, recurrence: spec },
-      rangeStart,
-      rangeEnd,
-    );
-    for (const occurrence of occurrences) {
-      const exception = rowExceptions.find(
-        (candidate) => candidate.occurrenceStartUtc.getTime() === occurrence.startUtc.getTime(),
-      );
-      if (exception?.kind === "cancelled") continue;
-      const patch = exception ? JSON.parse(exception.patchJson) : {};
-      const start = patch.startUtc ? new Date(patch.startUtc) : occurrence.startUtc;
-      const end = patch.endUtc
-        ? new Date(patch.endUtc)
-        : new Date(occurrence.startUtc.getTime() + occurrence.durationMs);
-      if (start <= rangeEnd && end >= rangeStart) {
-        busy.push({ startUtc: start, endUtc: end, title: patch.title ?? row.title, showAs: row.showAs });
-      }
-    }
-  }
-  return busy;
+  return expandRows(rows, rows.flatMap((row) => row.exceptions), from, to)
+    .map((occurrence) => ({
+      ...busySpan(occurrence, options.dayZone ?? occurrence.row.timeZone),
+      eventId: occurrence.row.id,
+      occurrenceStartUtc: occurrence.occurrenceStartUtc,
+      title: occurrence.patch.title ?? occurrence.row.title,
+      isAllDay: occurrence.row.isAllDay,
+    }))
+    .filter((interval) => interval.startUtc < rangeEnd && interval.endUtc > rangeStart);
 }

@@ -1,19 +1,12 @@
 import type { Metadata } from "next";
-import { SecurityView } from "@/components/settings/security-view";
-import { SettingsSectionHeading } from "@/components/settings/section-heading";
+import { SecuritySettings } from "@/components/settings/account";
+import { signedInUser } from "@/lib/server/settings/page";
+import { listSessions, securityHistory, twoStepOn } from "@/lib/server/settings/security";
 
-export const metadata: Metadata = {
-  title: "Settings — Security",
-};
+export const metadata: Metadata = { title: "Security" };
 
-export default function SettingsSecurityPage() {
-  return (
-    <>
-      <SettingsSectionHeading
-        title="Security"
-        description="Sessions, sign-in controls, and the safety posture of your workspace."
-      />
-      <SecurityView />
-    </>
-  );
+export default async function SecuritySettingsPage() {
+  const user = await signedInUser();
+  const [twoStep, sessions, history] = await Promise.all([twoStepOn(user.id), listSessions(user.id), securityHistory(user.id)]);
+  return <SecuritySettings twoStep={twoStep} sessions={sessions} history={history} />;
 }

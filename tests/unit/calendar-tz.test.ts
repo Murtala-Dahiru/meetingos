@@ -147,4 +147,14 @@ describe("helpers", () => {
     expect(zones).toContain("America/New_York");
     expect(zones.some((zone) => zone === "UTC" || zone === "Etc/UTC")).toBe(true);
   });
+
+  it("the offset doesn't depend on the seconds of the instant", () => {
+    for (const time of ["12:00:29.999", "12:00:30.000", "12:59:59.999"]) {
+      const instant = new Date(`2027-06-01T${time}Z`);
+      expect(offsetLabel("Africa/Lagos", instant)).toBe("GMT+1");
+      expect(offsetLabel("Asia/Kolkata", instant)).toBe("GMT+5:30");
+      expect(offsetLabel(NY, instant)).toBe("GMT-4");
+      expect(addDaysInZone(instant, 0, NY).toISOString()).toBe("2027-06-01T04:00:00.000Z");
+    }
+  });
 });

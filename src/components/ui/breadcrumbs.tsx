@@ -19,7 +19,7 @@ export function Breadcrumbs({
 }) {
   return (
     <nav aria-label="Breadcrumb" className={cn("min-w-0", className)}>
-      <ol className="flex min-w-0 items-center gap-1.5 text-sm">
+      <ol className="flex min-w-0 items-center gap-1 text-caption">
         {items.map((item, index) => {
           const isLast = index === items.length - 1;
           return (
@@ -34,14 +34,14 @@ export function Breadcrumbs({
             >
               {index > 0 ? (
                 <ChevronRight
-                  className="size-3.5 shrink-0 text-border-strong"
+                  className="hidden size-3.5 shrink-0 text-border-strong sm:block"
                   aria-hidden="true"
                 />
               ) : null}
               {isLast || !item.href ? (
                 <span
                   aria-current={isLast ? "page" : undefined}
-                  className="truncate font-medium text-foreground"
+                  className="truncate text-muted-foreground"
                 >
                   {isLast && item.shortLabel ? (
                     <>

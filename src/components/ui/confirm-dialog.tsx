@@ -45,7 +45,7 @@ export function ConfirmDialog({
             className={cn(
               "flex size-10 shrink-0 items-center justify-center rounded-full border",
               tone === "danger"
-                ? "border-danger-100 bg-danger-50 text-danger-600"
+                ? "border-danger-100 bg-danger-50 text-danger-700"
                 : "border-brand-100 bg-brand-50 text-brand-600",
             )}
           >

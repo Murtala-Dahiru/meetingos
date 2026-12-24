@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { prisma } from "@/lib/server/db";
+import { findDeadlinePhrase, resolveDeadline } from "@/lib/server/inbox/deadlines";
 
 /**
  * Follow-up detection (Part 4.4) — deterministic detectors that propose, never
@@ -48,6 +49,12 @@ export interface DetectionInput {
   messages: DetectionMessage[]; // chronological
 }
 
+/** A due date only when the message itself states one. */
+function statedDeadline(message: DetectionMessage): Date | null {
+  const phrase = findDeadlinePhrase(message.bodyPlain);
+  return phrase ? resolveDeadline(phrase, message.sentAt) : null;
+}
+
 /** Pure detection — no I/O, unit-tested. */
 export function detectFollowUpSuggestions(input: DetectionInput): FollowUpSuggestion[] {
   const suggestions: FollowUpSuggestion[] = [];
@@ -68,7 +75,7 @@ export function detectFollowUpSuggestions(input: DetectionInput): FollowUpSugges
       suggestions.push({
         title: `Send what you promised: ${input.subject}`,
         detail: `You wrote: "${trimFragment(match[0])}"`,
-        dueAt: new Date(now + 2 * DAY_MS),
+        dueAt: statedDeadline(lastFromOwner),
         dedupeKey: hashKey([input.conversationId, "commitment", trimFragment(match[0], 40)]),
       });
     }
@@ -82,7 +89,7 @@ export function detectFollowUpSuggestions(input: DetectionInput): FollowUpSugges
         suggestions.push({
           title: `Reply to ${lastFromCounterparty.fromName}: ${input.subject}`,
           detail: `They asked: "${trimFragment(match[0])}"`,
-          dueAt: new Date(now + DAY_MS),
+          dueAt: statedDeadline(lastFromCounterparty),
           dedupeKey: hashKey([input.conversationId, "request", trimFragment(match[0], 40)]),
         });
         break;
@@ -98,10 +105,8 @@ export function detectFollowUpSuggestions(input: DetectionInput): FollowUpSugges
   ) {
     suggestions.push({
       title: `Follow up on your question: ${input.subject}`,
-      detail: `No reply from ${input.subject ? "the other side" : "them"} for ${Math.floor(
-        (now - lastMessage.sentAt.getTime()) / DAY_MS,
-      )} days`,
-      dueAt: new Date(now + DAY_MS),
+      detail: `No reply for ${Math.floor((now - lastMessage.sentAt.getTime()) / DAY_MS)} days`,
+      dueAt: null,
       dedupeKey: hashKey([input.conversationId, "awaiting", lastMessage.sentAt.toISOString()]),
     });
   }
@@ -110,39 +115,42 @@ export function detectFollowUpSuggestions(input: DetectionInput): FollowUpSugges
 }
 
 /**
- * Persists new suggestions for a conversation without touching dismissed,
- * done, or user-created items. Called by the sync engine.
+ * Stores the current suggestions for conversations that changed.
+ *
+ * Items the user confirmed, completed, snoozed or dismissed are never touched.
+ * An open suggestion that no longer applies (the user has replied, say) is
+ * withdrawn, so the list doesn't fill up with things already dealt with.
  */
-export async function upsertFollowUpSuggestions(
-  userId: string,
-  input: DetectionInput,
-): Promise<void> {
-  const suggestions = detectFollowUpSuggestions(input);
-  for (const suggestion of suggestions) {
-    const existing = await prisma.followUp.findUnique({
-      where: { userId_dedupeKey: { userId, dedupeKey: suggestion.dedupeKey } },
-    });
-    if (existing) {
-      // Keep dismissed/done items exactly as the user left them.
-      if (existing.status === "open") {
-        await prisma.followUp.update({
-          where: { id: existing.id },
-          data: { title: suggestion.title, detail: suggestion.detail, dueAt: suggestion.dueAt },
-        });
-      }
-      continue;
-    }
-    await prisma.followUp.create({
-      data: {
+export async function syncFollowUpSuggestions(userId: string, inputs: DetectionInput[]): Promise<void> {
+  if (inputs.length === 0) return;
+  const detected = inputs.flatMap((input) =>
+    detectFollowUpSuggestions(input).map((suggestion) => ({ ...suggestion, conversationId: input.conversationId })),
+  );
+  const keys = detected.map((item) => item.dedupeKey);
+
+  await prisma.$transaction([
+    prisma.followUp.updateMany({
+      where: {
         userId,
-        conversationId: input.conversationId,
         origin: "ai-suggested",
-        title: suggestion.title,
-        detail: suggestion.detail,
-        dueAt: suggestion.dueAt,
         status: "open",
-        dedupeKey: suggestion.dedupeKey,
+        conversationId: { in: inputs.map((input) => input.conversationId) },
+        dedupeKey: { notIn: keys },
       },
-    });
-  }
+      data: { status: "dismissed", completionNotes: "Withdrawn: a later message settled it." },
+    }),
+    prisma.followUp.createMany({
+      skipDuplicates: true, // the key is unique per user, so nothing is suggested twice
+      data: detected.map((item) => ({
+        userId,
+        conversationId: item.conversationId,
+        origin: "ai-suggested",
+        title: item.title.slice(0, 200),
+        detail: item.detail,
+        dueAt: item.dueAt,
+        status: "open",
+        dedupeKey: item.dedupeKey,
+      })),
+    }),
+  ]);
 }

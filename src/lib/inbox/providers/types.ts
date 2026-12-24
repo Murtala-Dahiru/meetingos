@@ -1,15 +1,13 @@
 import type { ProviderId } from "@/lib/inbox/model";
 
 /**
- * The provider-adapter contract (Part 3.1). Every email provider implements
- * this interface against its own API; the sync engine and operations layer
- * only ever talk to this contract. Both Gmail and Outlook target the same
- * normalized model — provider specifics never leak into the Inbox UI.
+ * The provider-adapter contract. Every email provider implements this
+ * interface against its own API; the sync engine and operations layer only
+ * talk to this contract, so provider specifics never leak into the Inbox UI.
  *
- * State semantics: read/star/archive are user actions stored locally in
- * InboxState. Adapters that can push state back to the provider (Gmail
- * labels, Graph isRead) implement `pushStateChange`; otherwise the state is
- * local-first and the UI documents it.
+ * State semantics: when `capabilities.pushState` is true the provider owns
+ * read/star/archive. Local changes are pushed with `modifyThread` and rolled
+ * back when the provider rejects them. Otherwise that state is local only.
  */
 
 export interface AdapterParticipant {
@@ -20,8 +18,11 @@ export interface AdapterParticipant {
 export interface AdapterAttachment {
   filename: string;
   mimeType: string;
-  /** Base64 content, written to server storage at ingest. */
-  contentBase64: string;
+  /** Base64 content, only inside the development mailbox's own store. */
+  contentBase64?: string;
+  /** Provider attachment id; content is fetched on request. */
+  externalId?: string;
+  sizeBytes?: number;
   isInline: boolean;
   contentId?: string;
 }
@@ -41,30 +42,46 @@ export interface AdapterMessage {
   snippet: string;
   signature?: string;
   attachments?: AdapterAttachment[];
+  /** Authored by the account owner (aliases included), when the provider says so. */
+  isFromOwner?: boolean;
+}
+
+export interface AdapterThreadState {
+  isRead: boolean;
+  isStarred: boolean;
+  isArchived: boolean;
 }
 
 export interface AdapterThread {
   externalId: string;
   subject: string;
-  /** "inbox" | "sent" — sent threads list their recipients as counterparty. */
+  /** "sent" when the thread holds only outgoing messages. */
   folder: "inbox" | "sent";
   /** Counterparty for list rows (sender, or first recipient when sent). */
   counterparty: AdapterParticipant;
+  /** Chronological. */
   messages: AdapterMessage[];
-  /** Monotonic version; changes whenever the thread changes remotely. */
+  /** Changes whenever the thread changes remotely. */
   version: string;
-  /** Revision number used by cursors (>= 1). */
-  revision: number;
+  /** Revision number used by the development mailbox's cursor. */
+  revision?: number;
+  /** Provider-owned triage state (pushState providers only). */
+  state?: AdapterThreadState;
 }
 
 export interface AdapterChangeBatch {
   threads: AdapterThread[];
   /** Threads the provider reports as deleted since the cursor. */
   removedExternalIds: string[];
+  /**
+   * Messages that left a folder (deleted or moved). The engine resolves them
+   * to threads and refreshes those, because only it knows the mapping.
+   */
+  removedMessageExternalIds?: string[];
   /** Continue pagination with this cursor; null when this run is complete. */
   nextCursor: string | null;
   hasMore: boolean;
-  /** The cursor the engine should persist for the next incremental run. */
+  /** The cursor to persist once the run is complete. */
   syncedCursor: string;
 }
 
@@ -74,13 +91,18 @@ export interface AdapterAccountContext {
   externalAccountId: string;
   emailAddress: string;
   displayName: string;
-  /** Decrypted provider credentials (absent for the development provider). */
-  credentials?: {
-    accessToken?: string;
-    refreshToken?: string;
-    expiresAt?: string;
-    scopes: string[];
-  };
+  /**
+   * Returns a valid access token, refreshing it when needed. Pass
+   * `forceRefresh` after the provider rejected a token that looked valid.
+   * Absent for the development provider.
+   */
+  getAccessToken?: (options?: { forceRefresh?: boolean }) => Promise<string>;
+}
+
+export interface OutgoingAttachment {
+  filename: string;
+  mimeType: string;
+  content: Buffer;
 }
 
 export interface AdapterSendInput {
@@ -89,9 +111,14 @@ export interface AdapterSendInput {
   bcc: AdapterParticipant[];
   subject: string;
   bodyPlain: string;
-  /** For reply threading when the provider supports it. */
+  attachments?: OutgoingAttachment[];
   threadExternalId?: string;
+  /** Provider id of the message being answered (Graph threads by message). */
+  replyToExternalId?: string;
   inReplyToHeader?: string;
+  references?: string[];
+  /** Stable RFC 5322 Message-ID derived from the draft's send key. */
+  messageIdHeader: string;
 }
 
 export interface AdapterSendResult {
@@ -104,13 +131,14 @@ export interface AdapterCapabilities {
   star: boolean;
   archive: boolean;
   snooze: boolean;
-  /** Provider can receive pushed read/star state changes. */
+  /** The provider owns read/star/archive and accepts changes. */
   pushState: boolean;
 }
 
-export interface AdapterSendError extends Error {
-  /** Retryable failures (network, 5xx, rate limit) vs permanent (invalid). */
-  retryable: boolean;
+export interface AdapterStateChange {
+  isRead?: boolean;
+  isStarred?: boolean;
+  isArchived?: boolean;
 }
 
 export interface EmailProviderAdapter {
@@ -118,23 +146,32 @@ export interface EmailProviderAdapter {
   readonly capabilities: AdapterCapabilities;
 
   /**
-   * Page through threads changed since the cursor. `cursor === null` means
-   * initial synchronization. Implementations must be idempotent — returning
-   * the same thread twice must be safe for the engine.
+   * Page through threads changed since the cursor. `cursor === null` means a
+   * full synchronization. Returning the same thread twice is safe.
+   * Throws ProviderError("cursor-expired") when a full run is required.
    */
   listThreads(account: AdapterAccountContext, cursor: string | null): Promise<AdapterChangeBatch>;
 
-  /** Send a message. Must be idempotent per the draft's send key where the
-   *  provider supports client-supplied ids; otherwise the engine guards. */
+  /** Current state of one thread, or null when it no longer exists (or is in the trash). */
+  getThread(account: AdapterAccountContext, threadExternalId: string): Promise<AdapterThread | null>;
+
   send(account: AdapterAccountContext, input: AdapterSendInput): Promise<AdapterSendResult>;
 
-  /** Delete a thread on the provider (used by explicit user deletes). */
+  /** Looks up a sent message by its Message-ID after an unclear send result. */
+  findSent(account: AdapterAccountContext, messageIdHeader: string): Promise<AdapterSendResult | null>;
+
+  /** Moves a thread to the provider's trash. Never a permanent delete. */
   removeThread(account: AdapterAccountContext, threadExternalId: string): Promise<void>;
 
-  /** Optional state push-back (Gmail labels, Graph isRead). */
-  pushStateChange?(
+  modifyThread?(
     account: AdapterAccountContext,
     threadExternalId: string,
-    change: { isRead?: boolean; isStarred?: boolean },
+    change: AdapterStateChange,
   ): Promise<void>;
+
+  fetchAttachment?(
+    account: AdapterAccountContext,
+    messageExternalId: string,
+    attachmentExternalId: string,
+  ): Promise<Buffer>;
 }

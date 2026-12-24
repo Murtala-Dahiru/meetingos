@@ -5,6 +5,8 @@ import { AuthNotice } from "@/components/auth/auth-notice";
 import { SignInForm } from "@/components/auth/sign-in-form";
 import { DemoSignInButton } from "@/components/auth/demo-sign-in-button";
 import { routes } from "@/lib/routes";
+import { safePath, withNext } from "@/lib/safe-next";
+import { signInState } from "@/lib/server/settings/sign-in-state";
 
 export const metadata: Metadata = {
   title: "Sign in",
@@ -18,7 +20,8 @@ export default async function SignInPage({
 }) {
   const { next, link } = await searchParams;
   const demoEnabled = process.env.DEMO_MODE_ENABLED === "true";
-  const safeNext = next && next.startsWith("/") && !next.startsWith("//") ? next : undefined;
+  const safeNext = safePath(next) ?? undefined;
+  const codeNeeded = (await signInState(safeNext)) === "code-needed";
 
   return (
     <AuthShell
@@ -28,8 +31,8 @@ export default async function SignInPage({
         <p>
           New to MeetingOS?{" "}
           <Link
-            href={routes.signUp}
-            className="font-medium text-brand-600 transition-colors hover:text-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
+            href={withNext(routes.signUp, safeNext)}
+            className="font-medium text-foreground underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:rounded-sm focus-visible:ring-brand-500/60"
           >
             Create an account
           </Link>
@@ -41,7 +44,12 @@ export default async function SignInPage({
           <AuthNotice message="That link has expired or was already used. Sign in, or request a new confirmation email." />
         </div>
       ) : null}
-      <SignInForm next={safeNext} />
+      {link === "browser" ? (
+        <div className="mb-5">
+          <AuthNotice message="You opened that link in a different browser from the one you signed up in. Your address should be confirmed now: sign in to continue." />
+        </div>
+      ) : null}
+      <SignInForm next={safeNext} codeNeeded={codeNeeded} />
       {demoEnabled ? <DemoSignInButton /> : null}
     </AuthShell>
   );

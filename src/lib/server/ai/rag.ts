@@ -14,10 +14,11 @@
  *    say so.
  */
 
+import { loadPerson } from "@/lib/server/people/person";
+import { briefText, getBrief } from "@/lib/server/people/profile";
 import { prisma } from "@/lib/server/db";
-import { ownedEventsWhere } from "@/lib/server/tenant";
 import { isActiveOrganizer } from "@/lib/server/tenant";
-import { aiAvailable, assertAiBudget, logAiUsage, runLlm, streamLlm } from "./gateway";
+import { AI_STATE_MESSAGE, aiState, assertAiBudget, logAiUsage, runLlm, streamLlm } from "./gateway";
 import {
   COPILOT_SYSTEM,
   PLAN_SYSTEM,
@@ -64,15 +65,18 @@ interface Prefs {
 
 /* ─── Memory freshness (bounded, never blocks long) ────────────────────────── */
 
+/** What happened since is found after this long at the latest. */
+const STALE_MS = 10 * 60_000;
+
 export async function ensureMemoryFresh(userId: string): Promise<void> {
   const prefs = await prisma.aiPreference.findUnique({ where: { userId }, select: { memoryEnabled: true } });
   if (prefs && !prefs.memoryEnabled) return; // master switch off — no indexing
-  const [total, pending] = await Promise.all([
-    prisma.aiMemoryDoc.count({ where: { ownerId: userId, status: "ok" } }),
+  const [latest, pending] = await Promise.all([
+    prisma.aiMemoryDoc.findFirst({ where: { ownerId: userId, status: "ok" }, orderBy: { indexedAt: "desc" }, select: { indexedAt: true } }),
     prisma.aiIndexJob.count({ where: { ownerId: userId, status: { in: ["pending", "running"] } } }),
   ]);
-  if (total === 0) {
-    // First use: build the index inline so the first answer is grounded.
+  if (!latest || Date.now() - latest.indexedAt.getTime() > STALE_MS) {
+    // Done before answering, so that the answer knows today's meetings and messages.
     await enqueueIndexJob(userId, "full");
     await drainIndexJobs(1, userId);
     return;
@@ -214,88 +218,27 @@ async function authorizedMeetingContext(
 }
 
 /**
- * People context (Phase 8): when the Copilot opens with a specific contact,
- * ownership is verified (contacts are user-owned) and a factual dossier is
- * assembled from authorized sources — identities, affiliations, upcoming
- * meeting, open commitments, recent activity. The dossier becomes a numbered
- * source like any other, so every claim about the person stays citable and
- * the evidence contract holds. Never a personality profile.
+ * People context: what the records say about one of the user's own contacts,
+ * the same brief the profile shows, with each meeting's own rules applied.
+ * It becomes a numbered source, so statements about the person can be cited.
  */
 async function authorizedContactContext(
   user: { id: string; email: string; name: string },
-  contextId: string,
+  contactId: string,
 ): Promise<{ contactId: string; name: string; dossier: string } | null> {
-  const contact = await prisma.contact.findFirst({
-    where: { id: contextId, userId: user.id, mergedIntoId: null },
-    include: {
-      identities: { where: { kind: "email" }, select: { value: true } },
-      affiliations: { include: { organization: { select: { name: true } } }, orderBy: [{ isPrimary: "desc" }] },
-    },
-  });
-  if (!contact) return null;
-
-  const emails = [...new Set([contact.emailAddress.toLowerCase(), ...contact.identities.map((i) => i.value)])];
-  const now = new Date();
-
-  const [nextEvent, openFollowUps, recentMessages, upcomingInvitations] = await Promise.all([
-    prisma.eventParticipant.findFirst({
-      where: {
-        OR: [{ contactId: contact.id }, { emailAddress: { in: emails } }],
-        event: { ...ownedEventsWhere(user.id), deletedAt: null, status: "confirmed", startUtc: { gte: now } },
-      },
-      orderBy: { event: { startUtc: "asc" } },
-      select: { event: { select: { title: true, startUtc: true } } },
-    }),
-    prisma.followUp.findMany({
-      where: { userId: user.id, contactId: contact.id, status: { in: ["open", "snoozed"] } },
-      orderBy: { dueAt: { sort: "asc", nulls: "last" } },
-      take: 4,
-    }),
-    prisma.message.findMany({
-      where: { conversation: { userId: user.id }, participants: { some: { emailAddress: { in: emails } } } },
-      orderBy: { sentAt: "desc" },
-      take: 3,
-      select: { sentAt: true, bodyPlain: true, conversation: { select: { subject: true } } },
-    }),
-    prisma.meetingInvitation.findMany({
-      where: { meetingRecord: { userId: user.id }, email: { in: emails }, status: "pending" },
-      select: { meetingRecord: { select: { title: true, scheduledStartUtc: true } } },
-      take: 3,
-    }),
-  ]);
-
-  const orgLines = contact.affiliations
-    .map((a) => `- ${a.organization.name}: ${a.title || "role not recorded"} (${a.endDate ? "former" : "current"}${a.isPrimary ? ", primary" : ""})`)
-    .slice(0, 4);
-
-  const lines = [
-    `CONTACT: ${contact.name}`,
-    `Emails: ${emails.join(", ")}`,
-    ...(orgLines.length ? ["Affiliations:", ...orgLines] : []),
-    ...(nextEvent
-      ? [`Next scheduled event together: "${nextEvent.event.title}" at ${nextEvent.event.startUtc.toISOString()} (confirmed calendar record)`]
-      : ["Next scheduled event together: none found in the calendar"]),
-    ...(openFollowUps.length
-      ? [
-          "Open follow-ups (the user's own records):",
-          ...openFollowUps.map((f) => `- ${f.title}${f.dueAt ? ` (due ${f.dueAt.toISOString().slice(0, 10)})` : ""}`),
-        ]
-      : ["Open follow-ups: none"]),
-    ...(recentMessages.length
-      ? [
-          "Most recent email exchanges (authorized from the user's inbox):",
-          ...recentMessages.map(
-            (m) => `- ${m.sentAt.toISOString().slice(0, 10)} "${m.conversation.subject}": ${m.bodyPlain.slice(0, 200).replace(/\s+/g, " ")}`,
-          ),
-        ]
-      : ["Recent email exchanges: none found"]),
-    ...(upcomingInvitations.length
-      ? ["Pending meeting invitations sent to this person:", ...upcomingInvitations.map((i) => `- "${i.meetingRecord.title}"${i.meetingRecord.scheduledStartUtc ? ` at ${i.meetingRecord.scheduledStartUtc.toISOString()}` : ""}`)]
-      : []),
-    "These are the confirmed facts about this contact from the user's own records.",
-  ];
-
-  return { contactId: contact.id, name: contact.name, dossier: lines.join("\n") };
+  const subject = await loadPerson(user, contactId);
+  if (!subject || subject.contact.mergedIntoId) return null;
+  const { name, emailAddress } = subject.contact;
+  const facts = briefText(name, await getBrief(user, subject));
+  return {
+    contactId,
+    name,
+    dossier: [
+      `Contact: ${name} <${emailAddress}>`,
+      ...facts.map((item) => `${item.title}:\n${item.excerpt}`),
+      facts.length === 0 ? "No meetings, messages or commitments with this person are on record." : "",
+    ].join("\n\n"),
+  };
 }
 
 /* ─── Query planning (only when lexical retrieval comes up thin) ───────────── */
@@ -335,11 +278,12 @@ export async function* copilotAnswer(
     return;
   }
 
-  if (!(await aiAvailable())) {
+  const state = await aiState();
+  if (state !== "ready") {
     yield {
       type: "error",
       code: "ai-unavailable",
-      message: "The AI provider is not configured on this server, so the Copilot cannot answer. Other features keep working.",
+      message: `${AI_STATE_MESSAGE[state]} The Copilot cannot answer. Other features keep working.`,
     };
     return;
   }
@@ -421,8 +365,9 @@ export async function* copilotAnswer(
   }
 
   // The contact dossier participates as a first-class source (people context).
+  let dossierHit: SourceHit | null = null;
   if (contactDossier) {
-    const dossierHit: SourceHit = {
+    dossierHit = {
       sourceType: "contact",
       sourceId: peopleContextContactId!,
       meetingRecordId: null,
@@ -458,7 +403,7 @@ export async function* copilotAnswer(
       label: SOURCE_LABELS[hit.sourceType] ?? hit.sourceType,
       title: hit.title,
       date: hit.dateIso ? hit.dateIso.slice(0, 10) : null,
-      excerpt: (await loadSourceContent(hit)) || hit.excerpt,
+      excerpt: (hit === dossierHit ? "" : await loadSourceContent(hit)) || hit.excerpt,
     })),
   );
 

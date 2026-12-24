@@ -12,11 +12,12 @@
  *    verified against glm-4-plus on this machine).
  *  - Daily per-user budget via AiUsageLog (AI_DAILY_BUDGET, default 200).
  *
- * The inbox AI engine (Phase 2) keeps its own guarded path — this gateway is
- * the Phase 6+ foundation and does not modify Phase 2 behavior.
+ * The inbox AI engine uses this path too.
  */
 
 import { prisma } from "@/lib/server/db";
+import { getTenantContext } from "@/lib/server/tenant";
+import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 
 export interface LlmResult {
   text: string;
@@ -38,6 +39,12 @@ export class AiUnavailableError extends Error {
   }
 }
 
+export class AiDisabledError extends Error {
+  constructor() {
+    super(AI_STATE_MESSAGE["organization-off"]);
+  }
+}
+
 type ZaiModule = typeof import("z-ai-web-dev-sdk").default;
 
 let sdkPromise: Promise<ZaiModule> | null = null;
@@ -49,24 +56,67 @@ async function loadSdk(): Promise<ZaiModule> {
   return sdkPromise;
 }
 
-export async function aiAvailable(): Promise<boolean> {
+export type AiState = "ready" | "not-configured" | "organization-off";
+export const AI_STATE_MESSAGE: Record<Exclude<AiState, "ready">, string> = {
+  "not-configured": "The AI provider is not configured on this server.",
+  "organization-off": "Your organization has switched AI off.",
+};
+
+/** Who asks, where there is a request. Background work has nobody. */
+const asker = () => getTenantContext().catch(() => null);
+
+/** The organization somebody is working in decides for them; they can't. */
+async function organizationAllows(): Promise<boolean> {
+  const tenant = await asker();
+  return !tenant || (await getOrgPolicy(tenant.organization.id)).aiEnabled;
+}
+
+/** The server has a provider to ask, whoever may use it. */
+export async function aiConfigured(): Promise<boolean> {
   try {
-    await loadSdk();
+    const ZAI = await loadSdk();
+    await ZAI.create(); // reads the local provider configuration; no request
     return true;
   } catch {
     return false;
   }
 }
 
+/** The organization's no comes first: it holds whether or not there is a provider. */
+export async function aiState(): Promise<AiState> {
+  if (!(await organizationAllows())) return "organization-off";
+  return (await aiConfigured()) ? "ready" : "not-configured";
+}
+
+/** The provider is configured (not merely its SDK installed) and the caller's organization allows AI. */
+export const aiAvailable = async (): Promise<boolean> => (await aiState()) === "ready";
+
+/** Languages the AI can be asked to write in. */
+export const AI_LANGUAGES: Record<string, string> = { en: "English", fr: "French", es: "Spanish", de: "German", pt: "Portuguese", it: "Italian", nl: "Dutch", ha: "Hausa", yo: "Yoruba", ig: "Igbo", sw: "Swahili", ar: "Arabic", hi: "Hindi", zh: "Chinese", ja: "Japanese" };
+
+/** The last check before anything leaves for the provider, and the person's language. */
+async function prepare(input: ChatInput): Promise<ChatInput> {
+  if (!(await organizationAllows())) throw new AiDisabledError();
+  if (input.keepLanguage) return input;
+  const tenant = await asker();
+  const preference = tenant && (await prisma.aiPreference.findUnique({ where: { userId: tenant.user.id }, select: { language: true } }));
+  const language = preference && preference.language !== "en" ? AI_LANGUAGES[preference.language] : undefined;
+  if (!language) return input;
+  return { ...input, system: `${input.system}\n\nWrite everything the person will read in ${language}. Leave JSON keys, fixed values from the instructions, names, citations and quoted text as they are.` };
+}
+
 interface ChatInput {
   system: string;
   user: string;
   timeoutMs?: number;
+  /** The task has a language of its own: a translation, or a reply in the tongue of a conversation. */
+  keepLanguage?: boolean;
 }
 
 /** One non-streaming completion. System prompt is ours (trusted); user content
  *  must already carry untrusted data inside delimiters. */
-export async function runLlm(input: ChatInput, signal?: AbortSignal): Promise<LlmResult> {
+export async function runLlm(asked: ChatInput, signal?: AbortSignal): Promise<LlmResult> {
+  const input = await prepare(asked);
   const started = Date.now();
   const timeoutMs = input.timeoutMs ?? 30_000;
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -83,6 +133,7 @@ export async function runLlm(input: ChatInput, signal?: AbortSignal): Promise<Ll
       thinking: { type: "disabled" },
     }),
     timeoutMs,
+    signal,
   );
   const text = completion.choices[0]?.message?.content ?? "";
   return {
@@ -100,9 +151,10 @@ export async function runLlm(input: ChatInput, signal?: AbortSignal): Promise<Ll
  *   data: {"choices":[{"delta":{"content":"…"}}]}  …  data: [DONE]
  */
 export async function* streamLlm(
-  input: ChatInput,
+  asked: ChatInput,
   signal?: AbortSignal,
 ): AsyncGenerator<string, void, unknown> {
+  const input = await prepare(asked);
   const ZAI = await loadSdk();
   const zai = await ZAI.create();
 
@@ -154,14 +206,20 @@ function parseSseLine(line: string): string | null {
   }
 }
 
-async function raceTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+async function raceTimeout<T>(promise: Promise<T>, ms: number, signal?: AbortSignal): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new LlmTimeoutError()), ms);
   });
   try {
-    return await Promise.race([promise, timeout]);
+    return await Promise.race([promise, timeout, aborted]);
   } finally {
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
     if (timer) clearTimeout(timer);
   }
 }

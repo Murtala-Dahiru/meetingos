@@ -8,6 +8,10 @@
 export const routes = {
   // Marketing
   home: "/",
+  privacy: "/privacy",
+  terms: "/terms",
+  cookies: "/cookies",
+  support: "/support",
   // Authentication
   signIn: "/sign-in",
   signUp: "/sign-up",
@@ -20,6 +24,7 @@ export const routes = {
   app: {
     home: "/home",
     inbox: "/inbox",
+    communicate: "/communicate",
     calendar: "/calendar",
     meetings: "/meetings",
     meetingWorkspace: (meetingId: string) => `/meetings/${meetingId}`,
@@ -33,11 +38,12 @@ export const routes = {
     profile: "/settings/profile",
     appearance: "/settings/appearance",
     notifications: "/settings/notifications",
+    meetings: "/settings/meetings",
     organization: "/settings/organization",
     members: "/settings/members",
     integrations: "/settings/integrations",
     security: "/settings/security",
-    scheduling: "/settings/scheduling",
+    scheduling: "/calendar/scheduling",
   },
 } as const;
 

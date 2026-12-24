@@ -1,56 +1,24 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/server/db";
-import {
-  resolveWorkspaceViewer,
-  resolveWorkspaceAccess,
-  WorkspaceAccessError,
-} from "@/lib/server/meetings/workspace-access";
+import { resolveWorkspaceAccess, resolveWorkspaceViewer, workspaceErrorResponse } from "@/lib/server/meetings/workspace-access";
+import { parseJson } from "@/lib/server/meetings/workspace-dto";
 
-/**
- * Canvas elements — the full board for one meeting. Guests may view/edit
- * the shared canvas (spec: guest experience), so access follows the
- * workspace rules rather than host-only gating.
- */
-function parseFiles(raw: string): Record<string, string> {
+/** GET — the whiteboard with its images. */
+export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    return JSON.parse(raw) as Record<string, string>;
-  } catch {
-    return {};
-  }
-}
-
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
-  try {
-    const viewer = await resolveWorkspaceViewer();
-    await resolveWorkspaceAccess(meetingRecordId, viewer);
-    const canvas = await prisma.meetingCanvas.findUnique({ where: { meetingRecordId } });
-    if (!canvas) {
-      return NextResponse.json({ ok: true, elements: [], version: 0, templateId: "blank", files: {} });
-    }
-    const rows = await prisma.meetingCanvasElement.findMany({
-      where: { canvasId: canvas.id, deletedAt: null },
+    const { id } = await params;
+    await resolveWorkspaceAccess(id, await resolveWorkspaceViewer());
+    const canvas = await prisma.meetingCanvas.findUnique({
+      where: { meetingRecordId: id },
+      include: { elements: { where: { deletedAt: null }, select: { dataJson: true } } },
     });
     return NextResponse.json({
       ok: true,
-      version: canvas.version,
-      templateId: canvas.templateId,
-      files: parseFiles(canvas.filesJson),
-      elements: rows.map((row) => ({
-        elementId: row.elementId,
-        version: row.version,
-        data: JSON.parse(row.dataJson) as unknown,
-      })),
+      templateId: canvas?.templateId ?? "blank",
+      files: parseJson<Record<string, string>>(canvas?.filesJson ?? "{}", {}),
+      elements: canvas?.elements.map((row) => parseJson<unknown>(row.dataJson, null)).filter(Boolean) ?? [],
     });
   } catch (error) {
-    if (error instanceof WorkspaceAccessError) {
-      const status = error.code === "not-found" ? 404 : 403;
-      return NextResponse.json({ ok: false, code: error.code }, { status });
-    }
-    console.error("canvas load failed", error);
-    return NextResponse.json({ ok: false, message: "Couldn't load the canvas." }, { status: 500 });
+    return workspaceErrorResponse(error);
   }
 }

@@ -1,0 +1,24 @@
+import type { Instrumentation } from "next";
+
+/** Runs once when the server starts: says what would hurt in production. */
+export async function register() {
+  if (process.env.NEXT_RUNTIME !== "nodejs" || process.env.NODE_ENV !== "production") return;
+  const { startupProblems } = await import("@/lib/server/startup-check");
+  for (const problem of startupProblems(process.env)) {
+    console.warn(JSON.stringify({ level: "warn", time: new Date().toISOString(), kind: "startup", message: problem }));
+  }
+}
+
+/** Every error a page, route or action didn't handle itself. */
+export const onRequestError: Instrumentation.onRequestError = async (error, request, context) => {
+  if (process.env.NEXT_RUNTIME !== "nodejs") return;
+  const { reportError } = await import("@/lib/server/report-error");
+  const id = request.headers["x-request-id"];
+  reportError(error, {
+    kind: "request",
+    where: context.routePath,
+    method: request.method,
+    digest: (error as { digest?: string } | null)?.digest,
+    requestId: typeof id === "string" ? id.slice(0, 100) : undefined,
+  });
+};

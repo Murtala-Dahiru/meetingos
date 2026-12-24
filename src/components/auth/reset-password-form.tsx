@@ -11,6 +11,7 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { useRouter } from "next/navigation";
 import { authGateway } from "@/lib/auth";
 import { routes } from "@/lib/routes";
+import { withNext } from "@/lib/safe-next";
 import {
   validatePassword,
   validatePasswordMatch,
@@ -61,13 +62,18 @@ export function ResetPasswordForm({ ready }: { ready: boolean }) {
       router.refresh();
       return;
     }
+    if (result.code === "mfa-required") {
+      // The account asks for a code first. After it, this page is back.
+      router.push(withNext(routes.signIn, routes.resetPassword));
+      return;
+    }
     setSubmitting(false);
     setFailure(result.message);
   }
 
   return (
     <form noValidate onSubmit={handleSubmit} className="space-y-5">
-      {failure ? <AuthNotice message={failure} /> : null}
+      {failure ? <AuthNotice tone="danger" message={failure} /> : null}
 
       <Field
         label="New password"

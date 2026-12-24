@@ -12,7 +12,10 @@ import { prisma } from "@/lib/server/db";
 import { writeAudit } from "@/lib/server/audit";
 import { ensureSchedulingPreference } from "@/lib/server/calendar/context";
 import { isTimeZone } from "@/lib/calendar/tz";
-import { MEETING_KINDS, VIDEO_PROVIDERS } from "@/lib/calendar/model";
+import { encryptSecret } from "@/lib/server/crypto";
+import { VIDEO_PROVIDERS } from "@/lib/calendar/model";
+import { mayPublishFor } from "@/lib/server/booking/organization";
+import { rulesOverlap } from "@/lib/calendar/hours";
 
 async function requireUserId(): Promise<string | null> {
   const user = await getSessionUser();
@@ -20,53 +23,85 @@ async function requireUserId(): Promise<string | null> {
 }
 
 function refresh() {
-  revalidatePath("/settings/scheduling");
-  revalidatePath("/calendar");
+  revalidatePath("/calendar/scheduling");
 }
 
-/* ─── Booking page (public identity) ─────────────────────────────────────── */
+/* ─── Booking page ───────────────────────────────────────────────────────── */
 
 const bookingPageSchema = z.object({
-  bookingTitle: z.string().trim().max(120).optional(),
-  bookingHeading: z.string().trim().min(1).max(120).optional(),
-  bookingBio: z.string().max(600).optional(),
+  bookingTitle: z.string().trim().max(120),
+  bookingHeading: z.string().trim().min(1, "Enter a heading").max(120),
+  bookingBio: z.string().trim().max(600),
+  bookingAvatarUrl: z.union([z.literal(""), z.url({ protocol: /^https$/, message: "Use a picture address that starts with https://" }).max(500)]),
   bookingSlug: z
     .string()
     .trim()
-    .min(2)
+    .min(2, "Use at least 2 characters for the address")
     .max(40)
-    .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, "Lowercase letters, numbers, and hyphens only")
-    .optional(),
-  timeZone: z.string().refine(isTimeZone, "Unknown time zone").optional(),
-  showOrganization: z.boolean().optional(),
+    .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, "Use lowercase letters, numbers and hyphens for the address"),
+  showOrganization: z.boolean(),
+  bookingUsePhoto: z.boolean().default(false),
 });
+
+const RESERVED_SLUGS = new Set(["manage"]);
 
 export async function saveBookingPageAction(input: unknown): Promise<{ ok: true } | { ok: false; message: string }> {
   const userId = await requireUserId();
   if (!userId) return { ok: false, message: "Sign in first." };
   const parsed = bookingPageSchema.safeParse(input);
-  if (!parsed.success) {
-    return { ok: false, message: parsed.error.issues[0]?.message ?? "Invalid settings." };
+  if (!parsed.success) return { ok: false, message: parsed.error.issues[0]?.message ?? "Invalid settings." };
+  const { bookingAvatarUrl, ...data } = parsed.data;
+  await ensureSchedulingPreference(userId);
+  const taken = { ok: false as const, message: "That address is taken. Try another." };
+  if (RESERVED_SLUGS.has(data.bookingSlug)) return taken;
+  try {
+    await prisma.schedulingPreference.update({ where: { userId }, data: { ...data, bookingAvatarUrl: bookingAvatarUrl || null } });
+  } catch (error) {
+    if ((error as { code?: string }).code === "P2002") return taken;
+    throw error;
   }
+  await writeAudit({ userId, action: "calendar.settings.booking-page", metadata: {} });
+  refresh();
+  return { ok: true };
+}
 
-  const preference = await ensureSchedulingPreference(userId);
-  if (parsed.data.bookingSlug && parsed.data.bookingSlug !== preference.bookingSlug) {
-    const taken = await prisma.schedulingPreference.findUnique({ where: { bookingSlug: parsed.data.bookingSlug } });
-    if (taken) return { ok: false, message: "That booking link is taken — try another." };
+/* ─── Calendar preferences ───────────────────────────────────────────────── */
+
+const minuteOfDay = z.number().int().min(0).max(1439);
+const preferencesSchema = z.object({
+  timeZone: z.string().refine(isTimeZone, "Unknown time zone"),
+  defaultDurationMinutes: z.number().int().min(5).max(480),
+  defaultReminders: z.array(z.number().int().min(0).max(40320)).max(5),
+  defaultCalendarId: z.string().max(60).nullable(),
+  quietHoursEnabled: z.boolean(),
+  quietStartMinute: minuteOfDay,
+  quietEndMinute: minuteOfDay,
+  shareFreeBusy: z.boolean(),
+  bookingEmails: z.boolean().default(true),
+});
+
+export async function savePreferencesAction(input: unknown): Promise<{ ok: true } | { ok: false; message: string }> {
+  const userId = await requireUserId();
+  if (!userId) return { ok: false, message: "Sign in first." };
+  const parsed = preferencesSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, message: parsed.error.issues[0]?.message ?? "Invalid settings." };
+  const { defaultReminders, ...data } = parsed.data;
+  if (data.quietHoursEnabled && data.quietStartMinute === data.quietEndMinute) {
+    return { ok: false, message: "Quiet hours need a different start and end." };
   }
-
+  if (data.defaultCalendarId) {
+    const calendar = await prisma.calendar.findFirst({
+      where: { id: data.defaultCalendarId, isWritable: true, account: { userId, status: { not: "disconnected" } } },
+      select: { id: true },
+    });
+    if (!calendar) return { ok: false, message: "That calendar can't be written to any more. Choose another." };
+  }
+  await ensureSchedulingPreference(userId);
   await prisma.schedulingPreference.update({
     where: { userId },
-    data: {
-      bookingTitle: parsed.data.bookingTitle ?? preference.bookingTitle,
-      bookingHeading: parsed.data.bookingHeading ?? preference.bookingHeading,
-      bookingBio: parsed.data.bookingBio ?? preference.bookingBio,
-      bookingSlug: parsed.data.bookingSlug ?? preference.bookingSlug,
-      timeZone: parsed.data.timeZone ?? preference.timeZone,
-      showOrganization: parsed.data.showOrganization ?? preference.showOrganization,
-    },
+    data: { ...data, defaultReminders: [...new Set(defaultReminders)].join(","), timeZoneSetAt: new Date() },
   });
-  await writeAudit({ userId, action: "calendar.settings.booking-page", metadata: {} });
+  await writeAudit({ userId, action: "calendar.settings.preferences", metadata: { shareFreeBusy: data.shareFreeBusy } });
   refresh();
   return { ok: true };
 }
@@ -82,12 +117,15 @@ const ruleSchema = z.object({
 const profileSchema = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().max(300).optional(),
-  timeZone: z.string().refine(isTimeZone, "Unknown time zone").optional(),
+  timeZone: z.string().refine(isTimeZone, "Unknown time zone").nullable().default(null),
   bufferBeforeMinutes: z.number().int().min(0).max(120).default(0),
   bufferAfterMinutes: z.number().int().min(0).max(120).default(0),
   minimumNoticeHours: z.number().int().min(0).max(168).default(2),
   maximumAdvanceDays: z.number().int().min(1).max(120).default(30),
   dailyBookingLimit: z.number().int().min(1).max(30).nullable().default(null),
+  slotStepMinutes: z.number().int().min(5).max(240).default(15),
+  preferredStartMinute: z.number().int().min(0).max(1439).nullable().default(null),
+  preferredEndMinute: z.number().int().min(1).max(1440).nullable().default(null),
   rules: z.array(ruleSchema).max(21).default([]),
   isDefault: z.boolean().default(false),
 });
@@ -104,62 +142,35 @@ export async function saveAvailabilityProfileAction(
   }
   const data = parsed.data;
 
-  if (data.isDefault) {
-    await prisma.availabilityProfile.updateMany({ where: { userId }, data: { isDefault: false } });
+  if (rulesOverlap(data.rules)) return { ok: false, message: "Some hours overlap. Adjust them so each day's times are separate." };
+  const { preferredStartMinute: from, preferredEndMinute: to } = data;
+  if ((from === null) !== (to === null) || (from !== null && to !== null && to <= from)) {
+    return { ok: false, message: "Preferred hours need a start before their end." };
   }
 
-  const existingCount = await prisma.availabilityProfile.count({ where: { userId } });
-  if (!profileId && existingCount >= 10) {
-    return { ok: false, message: "Availability profile limit reached (10)." };
-  }
-
-  const profile = profileId
-    ? await prisma.availabilityProfile.findFirst({ where: { id: profileId, userId } })
-    : null;
-  if (profileId && !profile) return { ok: false, message: "Profile not found." };
-
-  const saved = await prisma.availabilityProfile.upsert({
-    where: { id: profile?.id ?? "new" },
-    create: {
-      userId,
-      name: data.name,
-      description: data.description ?? "",
-      timeZone: data.timeZone,
-      bufferBeforeMinutes: data.bufferBeforeMinutes,
-      bufferAfterMinutes: data.bufferAfterMinutes,
-      minimumNoticeHours: data.minimumNoticeHours,
-      maximumAdvanceDays: data.maximumAdvanceDays,
-      dailyBookingLimit: data.dailyBookingLimit,
-      isDefault: data.isDefault,
-    },
-    update: {
-      name: data.name,
-      description: data.description ?? "",
-      timeZone: data.timeZone,
-      bufferBeforeMinutes: data.bufferBeforeMinutes,
-      bufferAfterMinutes: data.bufferAfterMinutes,
-      minimumNoticeHours: data.minimumNoticeHours,
-      maximumAdvanceDays: data.maximumAdvanceDays,
-      dailyBookingLimit: data.dailyBookingLimit,
-      isDefault: data.isDefault,
-    },
+  const { rules, description, isDefault, ...fields } = data;
+  const result = await prisma.$transaction(async (tx) => {
+    // One writer at a time, so there is always exactly one default.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"availability-default:" + userId}))`;
+    const profiles = await tx.availabilityProfile.findMany({ where: { userId }, select: { id: true, isDefault: true } });
+    const existing = profiles.find((item) => item.id === profileId);
+    if (profileId && !existing) return { ok: false as const, message: "These hours no longer exist." };
+    if (!profileId && profiles.length >= 10) return { ok: false as const, message: "You can have up to 10 sets of hours." };
+    const makeDefault = isDefault || existing?.isDefault === true || !profiles.some((item) => item.isDefault);
+    if (makeDefault) await tx.availabilityProfile.updateMany({ where: { userId, id: { not: profileId ?? "" } }, data: { isDefault: false } });
+    const values = { ...fields, description: description ?? "", isDefault: makeDefault };
+    const saved = existing
+      ? await tx.availabilityProfile.update({ where: { id: existing.id }, data: values })
+      : await tx.availabilityProfile.create({ data: { ...values, userId } });
+    await tx.availabilityRule.deleteMany({ where: { profileId: saved.id } });
+    if (rules.length) await tx.availabilityRule.createMany({ data: rules.map((rule) => ({ ...rule, profileId: saved.id })) });
+    return { ok: true as const, id: saved.id };
   });
+  if (!result.ok) return result;
 
-  await prisma.availabilityRule.deleteMany({ where: { profileId: saved.id } });
-  if (data.rules.length) {
-    await prisma.availabilityRule.createMany({
-      data: data.rules.map((rule) => ({
-        profileId: saved.id,
-        weekday: rule.weekday,
-        startMinute: rule.startMinute,
-        endMinute: rule.endMinute,
-      })),
-    });
-  }
-
-  await writeAudit({ userId, action: "calendar.settings.profile", targetId: saved.id, metadata: { rules: data.rules.length } });
+  await writeAudit({ userId, action: "calendar.settings.profile", targetId: result.id, metadata: { rules: rules.length } });
   refresh();
-  return { ok: true, id: saved.id };
+  return result;
 }
 
 export async function deleteAvailabilityProfileAction(
@@ -168,11 +179,13 @@ export async function deleteAvailabilityProfileAction(
   const userId = await requireUserId();
   if (!userId) return { ok: false, message: "Sign in first." };
   const profile = await prisma.availabilityProfile.findFirst({ where: { id: profileId, userId } });
-  if (!profile) return { ok: false, message: "Profile not found." };
+  if (!profile) return { ok: false, message: "These hours no longer exist." };
+
+  if (profile.isDefault) return { ok: false, message: "These are your default hours. Make another set the default first." };
 
   const inUse = await prisma.meetingType.count({ where: { availabilityProfileId: profileId } });
   if (inUse > 0) {
-    return { ok: false, message: "A meeting type still uses this profile — reassign it first." };
+    return { ok: false, message: "A meeting type still uses these hours. Change it first." };
   }
   await prisma.availabilityProfile.delete({ where: { id: profileId } });
   await writeAudit({ userId, action: "calendar.settings.profile-delete", targetId: profileId, metadata: {} });
@@ -239,20 +252,35 @@ const meetingTypeSchema = z.object({
     .trim()
     .min(2)
     .max(60)
-    .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, "Lowercase letters, numbers, and hyphens only"),
+    .regex(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/, "Use lowercase letters, numbers and hyphens for the address"),
   description: z.string().max(600).optional(),
   durationMinutes: z.number().int().min(5).max(480),
   location: z.string().max(300).optional(),
   videoProvider: z.enum(VIDEO_PROVIDERS).default("none"),
   colorToken: z.string().max(30).default("brand"),
   availabilityProfileId: z.string().nullable().optional(),
-  meetingKind: z.enum(MEETING_KINDS).default("custom"),
   questions: z.array(questionSchema).max(10).default([]),
   confirmationMessage: z.string().max(600).optional(),
   cancelNoticeMinutes: z.number().int().min(0).max(10080).default(60),
   rescheduleNoticeMinutes: z.number().int().min(0).max(10080).default(120),
   isActive: z.boolean().default(true),
   sortOrder: z.number().int().min(0).max(999).default(0),
+  visibility: z.enum(["public", "unlisted", "restricted"]).default("public"),
+  accessCode: z.string().trim().max(40).default(""),
+  requiresApproval: z.boolean().default(false),
+  expiresAt: z.iso.datetime().nullable().default(null),
+  bufferBeforeMinutes: z.number().int().min(0).max(120).nullable().default(null),
+  bufferAfterMinutes: z.number().int().min(0).max(120).nullable().default(null),
+  minimumNoticeHours: z.number().int().min(0).max(168).nullable().default(null),
+  maximumAdvanceDays: z.number().int().min(1).max(120).nullable().default(null),
+  dailyBookingLimit: z.number().int().min(1).max(30).nullable().default(null),
+  weeklyBookingLimit: z.number().int().min(1).max(100).nullable().default(null),
+  guestReminders: z.array(z.number().int().min(5).max(20160)).max(4).default([1440]),
+  followUpMessage: z.string().trim().max(1000).default(""),
+  waitingRoom: z.boolean().default(true),
+  guestCanReschedule: z.boolean().default(true),
+  guestCanCancel: z.boolean().default(true),
+  organizationId: z.string().max(60).nullable().default(null),
 });
 
 export async function saveMeetingTypeAction(
@@ -266,6 +294,8 @@ export async function saveMeetingTypeAction(
     return { ok: false, message: parsed.error.issues[0]?.message ?? "Invalid meeting type." };
   }
   const data = parsed.data;
+  // Short codes could be guessed even within the limit on attempts.
+  if (data.visibility === "restricted" && data.accessCode.length < 6) return { ok: false, message: "Use an access code of at least 6 characters." };
 
   if (data.availabilityProfileId) {
     const profile = await prisma.availabilityProfile.findFirst({
@@ -277,49 +307,33 @@ export async function saveMeetingTypeAction(
   const slugTaken = await prisma.meetingType.findFirst({
     where: { userId, slug: data.slug, id: typeId ? { not: typeId } : undefined },
   });
-  if (slugTaken) return { ok: false, message: "That meeting type link is already used." };
+  if (slugTaken) return { ok: false, message: "Another meeting type already uses that address." };
 
   const existing = typeId
     ? await prisma.meetingType.findFirst({ where: { id: typeId, userId } })
     : null;
   if (typeId && !existing) return { ok: false, message: "Meeting type not found." };
+  // Keeping a link where it is needs no permission; publishing one there does.
+  const publishes = data.organizationId !== (existing?.organizationId ?? null) || (data.isActive && !existing?.isActive);
+  if (data.organizationId && publishes && !(await mayPublishFor(userId, data.organizationId))) {
+    return { ok: false, message: "Only owners and admins can publish links for this organization." };
+  }
 
-  const saved = await prisma.meetingType.upsert({
-    where: { id: existing?.id ?? "new" },
-    create: {
-      userId,
-      slug: data.slug,
-      name: data.name,
-      description: data.description ?? "",
-      durationMinutes: data.durationMinutes,
-      location: data.location ?? "",
-      videoProvider: data.videoProvider,
-      colorToken: data.colorToken,
-      availabilityProfileId: data.availabilityProfileId ?? null,
-      questionsJson: JSON.stringify(data.questions),
-      confirmationMessage: data.confirmationMessage ?? "",
-      cancelNoticeMinutes: data.cancelNoticeMinutes,
-      rescheduleNoticeMinutes: data.rescheduleNoticeMinutes,
-      isActive: data.isActive,
-      sortOrder: data.sortOrder,
-    },
-    update: {
-      slug: data.slug,
-      name: data.name,
-      description: data.description ?? "",
-      durationMinutes: data.durationMinutes,
-      location: data.location ?? "",
-      videoProvider: data.videoProvider,
-      colorToken: data.colorToken,
-      availabilityProfileId: data.availabilityProfileId ?? null,
-      questionsJson: JSON.stringify(data.questions),
-      confirmationMessage: data.confirmationMessage ?? "",
-      cancelNoticeMinutes: data.cancelNoticeMinutes,
-      rescheduleNoticeMinutes: data.rescheduleNoticeMinutes,
-      isActive: data.isActive,
-      sortOrder: data.sortOrder,
-    },
-  });
+  const { questions, accessCode, guestReminders, expiresAt, ...plain } = data;
+  const values = {
+    ...plain,
+    description: data.description ?? "",
+    location: data.location ?? "",
+    availabilityProfileId: data.availabilityProfileId ?? null,
+    questionsJson: JSON.stringify(questions),
+    confirmationMessage: data.confirmationMessage ?? "",
+    accessCodeCipher: data.visibility === "restricted" ? encryptSecret(accessCode) : null,
+    guestReminders: [...new Set(guestReminders)].sort((a, b) => b - a).join(","),
+    expiresAt: expiresAt ? new Date(expiresAt) : null,
+  };
+  const saved = existing
+    ? await prisma.meetingType.update({ where: { id: existing.id }, data: values })
+    : await prisma.meetingType.create({ data: { ...values, userId } });
 
   await writeAudit({ userId, action: "calendar.settings.meeting-type", targetId: saved.id, metadata: { slug: data.slug } });
   refresh();
@@ -333,10 +347,14 @@ export async function deleteMeetingTypeAction(typeId: string): Promise<{ ok: tru
   if (!existing) return { ok: false, message: "Meeting type not found." };
 
   const futureBookings = await prisma.booking.count({
-    where: { meetingTypeId: typeId, status: "confirmed", eventStartUtc: { gte: new Date() } },
+    where: { meetingTypeId: typeId, status: { in: ["pending", "confirmed"] }, eventStartUtc: { gte: new Date() } },
   });
   if (futureBookings > 0) {
-    return { ok: false, message: `${futureBookings} future booking(s) still use this type — cancel them first.` };
+    return { ok: false, message: `${futureBookings} upcoming ${futureBookings === 1 ? "booking uses" : "bookings use"} this link. Archive it instead, or cancel them first.` };
+  }
+  // Past bookings are part of the meeting history and belong to their link.
+  if ((await prisma.booking.count({ where: { meetingTypeId: typeId } })) > 0) {
+    return { ok: false, message: "People have booked with this link, and deleting it would erase that history. Archive it instead." };
   }
   await prisma.meetingType.delete({ where: { id: typeId } });
   await writeAudit({ userId, action: "calendar.settings.meeting-type-delete", targetId: typeId, metadata: {} });

@@ -2,287 +2,154 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { Building2, CalendarClock, CheckCircle2, Copy, GitBranch, ListChecks, TrendingUp, UserPlus, Users } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { useRouter } from "next/navigation";
+import { CheckCircle2, Gavel, Search, UserPlus, Users } from "lucide-react";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
+import { Input } from "@/components/ui/input";
+import type { DirectoryCard, PeopleOverview } from "@/lib/server/people/directory";
 import { cn } from "@/lib/utils";
-import type { PeopleOverview } from "@/lib/server/people/directory";
-import { ContactAvatar, formatDateTime, relativeDay } from "./shared";
+import { ContactFormDialog } from "./contact-form-dialog";
+import { FollowUpRow } from "./follow-ups";
+import { Day, linkClass, PersonMark, Quiet, Section, TextLink } from "./shared";
 
-/**
- * People Overview — real signals only: recent contacts, upcoming relationship
- * meetings, pending follow-ups, important activity, recently added people,
- * frequently contacted (where message counts make it reliable). No invented
- * relationship scores.
- */
-export function PeopleOverview({
-  overview,
-  onAddContact,
-}: {
-  overview: PeopleOverview;
-  onAddContact: () => void;
-}) {
-  return (
-    <div className="space-y-6">
-      {/* Stat strip — counts only, no vanity metrics */}
-      <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-        <StatCard icon={Users} label="People" value={overview.totalPeople} href="/people?tab=directory" />
-        <StatCard icon={Building2} label="Organizations" value={overview.organizations} href="/people?tab=organizations" />
-        <StatCard icon={ListChecks} label="Open follow-ups" value={overview.openFollowUps} href="/people?tab=follow-ups" />
-        <StatCard
-          icon={Copy}
-          label="Duplicates to review"
-          value={overview.duplicates}
-          href="/people?tab=duplicates"
-          accent={overview.duplicates > 0 ? "amber" : undefined}
+/** What is next with the people you know, then who they are. */
+export function PeopleOverviewView({ overview }: { overview: PeopleOverview }) {
+  const router = useRouter();
+  const [query, setQuery] = React.useState("");
+  const [adding, setAdding] = React.useState(false);
+
+  if (overview.totalPeople === 0) {
+    return (
+      <>
+        <EmptyState
+          size="lg"
+          icon={Users}
+          title="No people yet"
+          description="People you exchange mail with or invite to meetings appear here. You can also add someone yourself, or import a list."
+          actions={
+            <>
+              <Button size="sm" onClick={() => setAdding(true)}><UserPlus aria-hidden="true" /> New person</Button>
+              <Link href="/people/import" className={buttonVariants({ variant: "outline", size: "sm" })}>Import from CSV</Link>
+            </>
+          }
         />
-      </div>
+        {adding ? <ContactFormDialog onClose={() => setAdding(false)} onSaved={(id) => router.push(`/people/${id}`)} /> : null}
+      </>
+    );
+  }
 
-      <div className="grid gap-6 lg:grid-cols-2">
-        {/* Upcoming meetings */}
-        <Card>
-          <CardContent className="pt-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <CalendarClock className="size-4 text-muted-foreground" aria-hidden="true" />
-              Upcoming meetings with people
-            </h2>
-            <ul className="mt-3 space-y-3">
-              {overview.upcomingMeetings.length === 0 ? (
-                <li className="text-sm text-muted-foreground">Nothing scheduled — meetings with your contacts will appear here.</li>
-              ) : (
-                overview.upcomingMeetings.map((meeting) => (
-                  <li key={meeting.id} className="flex items-center gap-3">
-                    <span className="w-16 shrink-0 text-xs font-medium text-brand-700">{relativeDay(meeting.startUtc)}</span>
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-foreground">{meeting.title}</p>
-                      <p className="truncate text-xs text-subtle-foreground">
-                        {formatDateTime(meeting.startUtc)}
-                        {meeting.contactName ? ` · with ${meeting.contactName}` : ""}
-                      </p>
-                    </div>
-                  </li>
-                ))
-              )}
-            </ul>
-          </CardContent>
-        </Card>
+  return (
+    <div className="grid gap-x-12 gap-y-9 lg:grid-cols-[minmax(0,1fr)_20rem]">
+      <div className="min-w-0 space-y-9">
+        <form
+          role="search"
+          onSubmit={(event) => {
+            event.preventDefault();
+            router.push(`/people?tab=directory${query.trim() ? `&q=${encodeURIComponent(query.trim())}` : ""}`);
+          }}
+        >
+          <Input type="search" aria-label="Search people" placeholder={`Search ${overview.totalPeople.toLocaleString()} ${overview.totalPeople === 1 ? "person" : "people"}`} leadingIcon={<Search />} value={query} onChange={(event) => setQuery(event.target.value)} />
+        </form>
 
-        {/* Pending follow-ups */}
-        <Card>
-          <CardContent className="pt-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <ListChecks className="size-4 text-muted-foreground" aria-hidden="true" />
-              Pending follow-ups
-            </h2>
-            <ul className="mt-3 space-y-3">
-              {overview.pendingFollowUps.length === 0 ? (
-                <li className="text-sm text-muted-foreground">
-                  No open follow-ups. Add one from any contact profile — it flows into Home too.
-                </li>
-              ) : (
-                overview.pendingFollowUps.map((followUp) => {
-                  const overdue = followUp.dueAt != null && new Date(followUp.dueAt) < new Date();
-                  return (
-                    <li key={followUp.id} className="flex items-center gap-3">
-                      <CheckCircle2 className={cn("size-4 shrink-0", overdue ? "text-danger-500" : "text-muted-foreground")} aria-hidden="true" />
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-medium text-foreground">{followUp.title}</p>
-                        <p className="truncate text-xs text-subtle-foreground">
-                          {followUp.contactName ? `${followUp.contactName} · ` : ""}
-                          {followUp.dueAt ? (overdue ? `overdue, was ${relativeDay(followUp.dueAt)}` : `due ${relativeDay(followUp.dueAt)}`) : "no due date"}
-                        </p>
-                      </div>
-                      {followUp.contactId ? (
-                        <Link
-                          href={`/people/${followUp.contactId}?tab=commitments`}
-                          className="shrink-0 text-xs font-medium text-brand-700 hover:underline"
-                        >
-                          Open
-                        </Link>
-                      ) : null}
-                    </li>
-                  );
-                })
-              )}
-            </ul>
-          </CardContent>
-        </Card>
-      </div>
-
-      <div className="grid gap-6 lg:grid-cols-3">
-        {/* Recently contacted */}
-        <Card>
-          <CardContent className="pt-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <TrendingUp className="size-4 text-muted-foreground" aria-hidden="true" />
-              Recently contacted
-            </h2>
-            <MiniContactList contacts={overview.recentlyContacted} emptyLabel="No recorded interactions yet." />
-          </CardContent>
-        </Card>
-
-        {/* Recently added */}
-        <Card>
-          <CardContent className="pt-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <UserPlus className="size-4 text-muted-foreground" aria-hidden="true" />
-              Recently added
-            </h2>
-            <MiniContactList contacts={overview.recentlyAdded} emptyLabel="Contacts appear here as they are added." />
-          </CardContent>
-        </Card>
-
-        {/* Frequently contacted — only where counts are real */}
-        <Card>
-          <CardContent className="pt-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-              <GitBranch className="size-4 text-muted-foreground" aria-hidden="true" />
-              Frequently contacted
-            </h2>
-            {overview.frequentlyContacted.length === 0 ? (
-              <p className="mt-3 text-sm text-muted-foreground">
-                Based on real message volume (last 90 days) — appears once there is enough history.
-              </p>
-            ) : (
-              <ul className="mt-3 space-y-2.5">
-                {overview.frequentlyContacted.map((entry) => (
-                  <li key={entry.contactId} className="flex items-center justify-between gap-2 text-sm">
-                    <Link href={`/people/${entry.contactId}`} className="truncate font-medium text-foreground hover:text-brand-700">
-                      {entry.name}
-                    </Link>
-                    <span className="shrink-0 text-xs text-subtle-foreground">{entry.count} messages</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Recent relationship activity */}
-      <Card>
-        <CardContent className="pt-5">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-            <GitBranch className="size-4 text-muted-foreground" aria-hidden="true" />
-            Recent relationship activity
-          </h2>
-          {overview.recentActivity.length === 0 ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              Decisions and actions from your recent meetings will surface here as they involve people you know.
-            </p>
+        <Section title="Upcoming meetings" action={<TextLink href="/calendar" className="text-muted-foreground">Calendar</TextLink>}>
+          {overview.upcoming.length === 0 ? (
+            <Quiet>No meetings with people you know in the coming weeks.</Quiet>
           ) : (
-            <ul className="mt-3 divide-y">
-              {overview.recentActivity.map((entry, index) => (
-                <li key={`${entry.meetingId}-${entry.kind}-${index}`} className="flex items-center gap-3 py-2.5">
-                  <span
-                    className={cn(
-                      "inline-flex shrink-0 rounded-full border px-2 py-0 text-2xs font-medium",
-                      entry.kind === "decision"
-                        ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                        : "border-brand-100 bg-brand-50 text-brand-700",
-                    )}
-                  >
-                    {entry.kind === "decision" ? "Decision" : "Action"}
+            <ul className="divide-y">
+              {overview.upcoming.map((meeting) => (
+                <li key={meeting.key} className="flex flex-wrap items-baseline gap-x-4 gap-y-0.5 py-3 sm:flex-nowrap">
+                  <Day iso={meeting.startUtc} time className="w-full shrink-0 text-[13px] tabular-nums text-muted-foreground sm:w-44" />
+                  <Link href={meeting.href} className={cn("min-w-0 truncate text-body sm:flex-1", linkClass)}>{meeting.title}</Link>
+                  <span className="max-w-full shrink-0 truncate text-[13px] text-muted-foreground sm:max-w-56">
+                    {meeting.people.slice(0, 2).map((person) => person.name).join(", ")}
+                    {meeting.people.length > 2 ? ` and ${meeting.people.length - 2} more` : ""}
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-sm text-foreground">{entry.title}</p>
-                    <p className="truncate text-xs text-subtle-foreground">
-                      {entry.meetingTitle}
-                      {entry.contactName ? ` · ${entry.contactName}` : ""} · {relativeDay(entry.at)}
-                    </p>
-                  </div>
-                  <Link href={`/meetings/${entry.meetingId}`} className="shrink-0 text-xs font-medium text-brand-700 hover:underline">
-                    Open
-                  </Link>
                 </li>
               ))}
             </ul>
           )}
-        </CardContent>
-      </Card>
+        </Section>
 
-      {overview.totalPeople === 0 && (
-        <EmptyState
-          icon={Users}
-          title="Start building your network"
-          description="People appear automatically as you exchange emails and schedule meetings — or add someone yourself."
-          actions={
-            <Button size="sm" onClick={onAddContact}>
-              <UserPlus aria-hidden="true" />
-              Add a contact
-            </Button>
-          }
-        />
-      )}
+        <Section title="Follow-ups" action={overview.openFollowUps > overview.followUps.length ? <TextLink href="/people?tab=follow-ups" className="text-muted-foreground">All {overview.openFollowUps}</TextLink> : null}>
+          {overview.followUps.length === 0 ? <Quiet>Nothing open. Add a follow-up from anyone&rsquo;s profile.</Quiet> : <ul className="divide-y">{overview.followUps.map((item) => <FollowUpRow key={item.id} item={item} />)}</ul>}
+        </Section>
+
+        {overview.activity.length > 0 ? (
+          <Section title="Decided and done">
+            <ul className="divide-y">
+              {overview.activity.map((item) => {
+                const Icon = item.kind === "decision" ? Gavel : CheckCircle2;
+                return (
+                  <li key={item.key} className="flex items-start gap-3 py-3">
+                    <Icon className="mt-0.5 size-4 shrink-0 text-subtle-foreground" aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-body text-foreground"><span className="sr-only">{item.kind === "decision" ? "Decision: " : "Completed: "}</span>{item.title}</p>
+                      <p className="mt-0.5 truncate text-caption text-muted-foreground">
+                        <Link href={`/meetings/${item.meetingId}?tab=${item.kind === "decision" ? "decisions" : "actions"}`} className={linkClass}>{item.meetingTitle}</Link>
+                        {" with "}
+                        {item.people.slice(0, 2).map((person) => person.name).join(", ")}
+                        {item.people.length > 2 ? ` and ${item.people.length - 2} more` : ""}
+                      </p>
+                    </div>
+                    <Day iso={item.at} className="shrink-0 text-caption text-muted-foreground" />
+                  </li>
+                );
+              })}
+            </ul>
+          </Section>
+        ) : null}
+      </div>
+
+      <div className="min-w-0 space-y-9">
+        {overview.duplicates > 0 ? (
+          <Link href="/people/duplicates" className="block rounded-lg border bg-surface px-4 py-3 text-[13px] leading-5 text-muted-foreground transition-colors hover:border-border-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">
+            <span className="font-medium text-foreground">{overview.duplicates === 1 ? "Two records may be one person" : `${overview.duplicates} pairs may be the same person`}</span>
+            <br />Compare and decide
+          </Link>
+        ) : null}
+        <PeopleList title="Recent contact" people={overview.recentlyContacted} detail={(person) => person.lastInteractionAt} empty="Nobody yet. This follows your mail and meetings." />
+        {overview.frequent.length > 0 ? (
+          <Section title="Most conversations, last 90 days">
+            <ul className="pt-1">
+              {overview.frequent.map((person) => (
+                <li key={person.id}>
+                  <PersonLink id={person.id} name={person.name} token={person.avatarToken} end={<span className="tabular-nums">{person.conversations}</span>} />
+                </li>
+              ))}
+            </ul>
+          </Section>
+        ) : null}
+        <PeopleList title="Recently added" people={overview.recentlyAdded} detail={(person) => person.createdAt} empty="" />
+      </div>
     </div>
   );
 }
 
-function StatCard({
-  icon: Icon,
-  label,
-  value,
-  href,
-  accent,
-}: {
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  value: number;
-  href?: string;
-  accent?: "amber";
-}) {
-  const body = (
-    <CardContent className="pt-5">
-      <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-        <Icon className="size-3.5" aria-hidden="true" />
-        {label}
-      </div>
-      <p className={cn("mt-1.5 text-2xl font-semibold tabular-nums", accent === "amber" && value > 0 ? "text-amber-700" : "text-foreground")}>
-        {value}
-      </p>
-    </CardContent>
-  );
-  return href ? (
-    <Link href={href} className="rounded-xl transition-colors hover:border-brand-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 [&>div]:h-full">
-      <Card className="h-full">{body}</Card>
+function PersonLink({ id, name, token, detail, end }: { id: string; name: string; token: string; detail?: string | null; end?: React.ReactNode }) {
+  return (
+    <Link href={`/people/${id}`} className="-mx-2 flex items-center gap-2.5 rounded-lg px-2 py-2 transition-colors hover:bg-surface-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">
+      <PersonMark name={name} token={token} size="sm" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[13px] font-medium text-foreground">{name}</span>
+        {detail ? <span className="block truncate text-caption text-muted-foreground">{detail}</span> : null}
+      </span>
+      <span className="shrink-0 text-caption text-muted-foreground">{end}</span>
     </Link>
-  ) : (
-    <Card>{body}</Card>
   );
 }
 
-function MiniContactList({
-  contacts,
-  emptyLabel,
-}: {
-  contacts: PeopleOverview["recentlyContacted"];
-  emptyLabel: string;
-}) {
-  if (contacts.length === 0) {
-    return <p className="mt-3 text-sm text-muted-foreground">{emptyLabel}</p>;
-  }
+function PeopleList({ title, people, detail, empty }: { title: string; people: DirectoryCard[]; detail: (person: DirectoryCard) => string | null; empty: string }) {
   return (
-    <ul className="mt-3 space-y-2.5">
-      {contacts.map((contact) => (
-        <li key={contact.id}>
-          <Link
-            href={`/people/${contact.id}`}
-            className="flex items-center gap-2.5 rounded-lg p-1 -mx-1 transition-colors hover:bg-surface-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
-          >
-            <ContactAvatar name={contact.name} token={contact.avatarToken} size="sm" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm font-medium text-foreground">{contact.name}</span>
-              <span className="block truncate text-xs text-subtle-foreground">
-                {contact.organization ?? contact.emailAddress}
-              </span>
-            </span>
-            {contact.lastInteractionAt ? (
-              <span className="shrink-0 text-xs text-subtle-foreground">{relativeDay(contact.lastInteractionAt)}</span>
-            ) : null}
-          </Link>
-        </li>
-      ))}
-    </ul>
+    <Section title={title}>
+      {people.length === 0 ? <Quiet>{empty}</Quiet> : (
+        <ul className="pt-1">
+          {people.map((person) => {
+            const at = detail(person);
+            return <li key={person.id}><PersonLink id={person.id} name={person.name} token={person.avatarToken} detail={person.organization ?? person.emailAddress} end={at ? <Day iso={at} /> : null} /></li>;
+          })}
+        </ul>
+      )}
+    </Section>
   );
 }

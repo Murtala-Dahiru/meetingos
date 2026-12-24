@@ -167,6 +167,8 @@ describe("public booking flow", () => {
     expect(booked.ok).toBe(true);
     if (!booked.ok) return;
     expect(booked.data.manageToken).toBeTruthy();
+    // The sample mailbox reaches nobody, so the guest is never told "sent".
+    expect(booked.data.guestEmailStatus).toBe("sample");
 
     // The manage token resolves the booking (hash-only storage).
     const byToken = await getBookingByToken(booked.data.manageToken);

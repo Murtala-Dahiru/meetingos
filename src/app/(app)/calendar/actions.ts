@@ -1,64 +1,58 @@
 "use server";
 
-/**
- * Calendar server actions — the mutation surface for the calendar UI.
- * Each action authorizes through the session and returns plain results the
- * client can render (Phase 2 conventions).
- */
-
-import { revalidatePath } from "next/cache";
-import { getSessionUser } from "@/lib/server/session";
-import type { CalendarEventView } from "@/lib/calendar/model";
+import { z } from "zod";
+import { isTimeZone } from "@/lib/calendar/tz";
+import { writeAudit } from "@/lib/server/audit";
+import { generateAgendaForEvent, meetingPrepSummary } from "@/lib/server/calendar/ai";
+import {
+  conflictOptions,
+  planFromRequest,
+  type AssistantPlan,
+  type ConflictOption,
+} from "@/lib/server/calendar/assistant";
+import { connectDevCalendarAccount, disconnectCalendarAccount } from "@/lib/server/calendar/connections";
+import { ensureSchedulingPreference } from "@/lib/server/calendar/context";
 import {
   cancelEvent,
   createEvent,
   deleteEvent,
   duplicateEvent,
-  moveEvent,
   setRsvp,
   updateEvent,
   type EventScope,
 } from "@/lib/server/calendar/operations";
-import {
-  connectDevCalendarAccount,
-  disconnectCalendarAccount,
-  getSyncIssues,
-  retrySyncIssue,
-  syncCalendarAccount,
-} from "@/lib/server/calendar/sync";
-import {
-  conflictResolutions,
-  generateAgendaForEvent,
-  meetingPrepSummary,
-  parseSchedulingRequest,
-  suggestTimes,
-} from "@/lib/server/calendar/ai";
-import { getCalendarList, getConflicts, getEventDetail } from "@/lib/server/calendar/queries";
-import { deliverDueReminders } from "@/lib/server/calendar/reminders";
+import { dismissSyncIssue, retrySyncIssue } from "@/lib/server/calendar/push";
+import { suggestTimes, type SuggestTimesResult } from "@/lib/server/calendar/suggest";
+import { syncCalendarAccount } from "@/lib/server/calendar/sync";
 import { prisma } from "@/lib/server/db";
-import { writeAudit } from "@/lib/server/audit";
+import { rateLimit } from "@/lib/server/rate-limit";
+import { getSessionUser } from "@/lib/server/session";
 
-async function requireUserId(): Promise<string | null> {
-  const user = await getSessionUser();
-  return user?.id ?? null;
-}
+/**
+ * Calendar mutations and lookups for the signed-in user. Every action checks
+ * the session itself; ids from the client are re-checked for ownership in the
+ * service it calls. Nothing is revalidated here: every page that shows events
+ * renders per request, and the calendar reloads its own feed.
+ */
 
-function refresh() {
-  revalidatePath("/calendar");
-  revalidatePath("/home");
-}
+export type ActionResult<T = object> = ({ ok: true } & T) | { ok: false; message: string };
 
-export async function createEventAction(input: unknown): Promise<
-  { ok: true; eventId: string; warnings: string[] } | { ok: false; message: string }
-> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in to create events." };
-  const result = await createEvent(userId, input);
-  if (result.ok) {
-    refresh();
-    return { ok: true, eventId: result.data.eventId, warnings: result.data.warnings.map((w) => w.message) };
-  }
-  return result;
+const SIGN_IN = { ok: false as const, message: "Your session has ended. Sign in again." };
+const userId = async () => (await getSessionUser())?.id ?? null;
+const text = (warnings: { message: string }[]) => warnings.map((warning) => warning.message);
+const failure = (result: { message: string }) => ({ ok: false as const, message: result.message });
+
+/* ─── Events ──────────────────────────────────────────────────────────────── */
+
+export async function createEventAction(
+  input: unknown,
+): Promise<ActionResult<{ eventId: string; warnings: string[]; invitationsSent: number }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await createEvent(id, input);
+  if (!result.ok) return failure(result);
+  const { eventId, warnings, invitationsSent } = result.data;
+  return { ok: true, eventId, invitationsSent, warnings: text(warnings) };
 }
 
 export async function updateEventAction(
@@ -66,280 +60,224 @@ export async function updateEventAction(
   occurrenceStartUtc: string | null,
   scope: EventScope,
   patch: unknown,
-  options: { notifyParticipants?: boolean; sendInvitations?: boolean } = {},
-): Promise<{ ok: true; warnings: string[] } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in to edit events." };
-  const result = await updateEvent(userId, eventId, occurrenceStartUtc, scope, patch, options);
-  if (result.ok) {
-    refresh();
-    return { ok: true, warnings: result.data.warnings.map((w) => w.message) };
-  }
-  return result;
+  options: { sendInvitations?: boolean } = {},
+): Promise<ActionResult<{ eventId: string; warnings: string[]; invitationsSent: number }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await updateEvent(id, eventId, occurrenceStartUtc, scope, patch, options);
+  if (!result.ok) return failure(result);
+  const { warnings, invitationsSent } = result.data;
+  return { ok: true, eventId: result.data.eventId, invitationsSent, warnings: text(warnings) };
 }
 
-export async function moveEventAction(
-  eventId: string,
-  occurrenceStartUtc: string | null,
-  newStartUtc: string,
-  newEndUtc: string,
-): Promise<{ ok: true; warnings: string[] } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in to move events." };
-  const result = await moveEvent(userId, eventId, occurrenceStartUtc, newStartUtc, newEndUtc);
-  if (result.ok) {
-    refresh();
-    return { ok: true, warnings: result.data.warnings.map((w) => w.message) };
-  }
-  return result;
-}
-
-export async function cancelEventAction(
+export async function endEventAction(
+  mode: "cancel" | "delete",
   eventId: string,
   occurrenceStartUtc: string | null,
   scope: EventScope,
   notifyParticipants: boolean,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-  const result = await cancelEvent(userId, eventId, occurrenceStartUtc, scope, { notifyParticipants });
-  refresh();
-  return result.ok ? { ok: true } : result;
-}
-
-export async function deleteEventAction(
-  eventId: string,
-  occurrenceStartUtc: string | null,
-  scope: EventScope,
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-  const result = await deleteEvent(userId, eventId, occurrenceStartUtc, scope);
-  refresh();
-  return result.ok ? { ok: true } : result;
+): Promise<ActionResult<{ warnings: string[] }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const run = mode === "cancel" ? cancelEvent : deleteEvent;
+  const result = await run(id, eventId, occurrenceStartUtc, scope, { notifyParticipants });
+  if (!result.ok) return failure(result);
+  return { ok: true, warnings: text(result.data.warnings) };
 }
 
 export async function duplicateEventAction(
   eventId: string,
-): Promise<{ ok: true; eventId: string } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-  const result = await duplicateEvent(userId, eventId);
-  if (result.ok) refresh();
-  return result.ok ? { ok: true, eventId: result.data.eventId } : result;
+  occurrenceStartUtc: string | null,
+): Promise<ActionResult<{ eventId: string }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await duplicateEvent(id, eventId, { occurrenceStartUtc });
+  if (!result.ok) return failure(result);
+  return { ok: true, eventId: result.data.eventId };
 }
 
 export async function setRsvpAction(
   eventId: string,
   response: "accepted" | "declined" | "tentative",
-): Promise<{ ok: true } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-  const result = await setRsvp(userId, eventId, response);
-  refresh();
-  return result.ok ? { ok: true } : result;
+): Promise<ActionResult> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await setRsvp(id, eventId, z.enum(["accepted", "declined", "tentative"]).parse(response));
+  if (!result.ok) return failure(result);
+  return { ok: true };
 }
 
-/* ─── Intelligence ────────────────────────────────────────────────────────── */
+/* ─── Finding times ───────────────────────────────────────────────────────── */
 
-export async function suggestTimesAction(input: {
-  durationMinutes: number;
-  days?: number;
-  timeZone?: string;
-  participantEmails?: string[];
-  preferPartOfDay?: "morning" | "afternoon" | "evening";
-}) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await suggestTimes(userId, input);
-  return { ok: true as const, ...result };
+const suggestSchema = z.object({
+  durationMinutes: z.number().min(5).max(1440),
+  fromDay: z.iso.date().optional(),
+  toDay: z.iso.date().optional(),
+  timeZone: z.string().refine(isTimeZone).optional(),
+  participants: z.array(z.object({ emailAddress: z.email(), optional: z.boolean().optional() })).max(50).optional(),
+  excludeEventIds: z.array(z.string()).max(5).optional(),
+  limit: z.number().int().min(1).max(12).optional(),
+});
+
+export async function suggestTimesAction(input: z.input<typeof suggestSchema>): Promise<ActionResult<{ result: SuggestTimesResult }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const parsed = suggestSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, message: "Check the length and the guests' addresses first." };
+  return { ok: true, result: await suggestTimes(id, parsed.data) };
 }
 
-export async function assistantParseAction(
-  text: string,
-): Promise<
-  | { ok: true; intent: Awaited<ReturnType<typeof parseSchedulingRequest>>; suggestions: Awaited<ReturnType<typeof suggestTimes>> }
-  | { ok: false; message: string }
-> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-  if (text.trim().length < 4) return { ok: false, message: "Describe the meeting you want to schedule." };
-
-  const intent = await parseSchedulingRequest(userId, text);
-
-  // Resolve participant names against real contacts and members — never invented.
-  if (intent.participantNames.length > 0 && intent.participantEmails.length === 0) {
-    const contacts = await prisma.contact.findMany({ where: { userId } });
-    for (const name of intent.participantNames) {
-      const contact = contacts.find(
-        (candidate) => candidate.name.toLowerCase().includes(name.toLowerCase()),
-      );
-      if (contact) intent.participantEmails.push(contact.emailAddress);
-    }
+export async function assistantAction(
+  request: string,
+  chosen: { emailAddress: string; name: string }[] = [],
+): Promise<ActionResult<{ plan: AssistantPlan }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const value = String(request).trim();
+  if (value.length < 4) return { ok: false, message: "Describe the meeting you want to schedule." };
+  if (!rateLimit(`calendar-assistant:${id}`, 30, 60_000).allowed) {
+    return { ok: false, message: "That was a lot of requests. Try again in a minute." };
   }
-
-  const suggestions = await suggestTimes(userId, {
-    durationMinutes: intent.durationMinutes ?? 30,
-    days: 7,
-    timeZone: intent.timeZone ?? undefined,
-    participantEmails: intent.participantEmails,
-    preferPartOfDay: intent.dateHint.partOfDay ?? undefined,
-  });
-
-  await writeAudit({
-    userId,
-    action: "calendar.assistant.parse",
-    metadata: { engine: intent.engine, emails: intent.participantEmails.length },
-  });
-  return { ok: true, intent, suggestions };
+  return { ok: true, plan: await planFromRequest(id, value, { chosen }) };
 }
 
-export async function generateAgendaAction(eventId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await generateAgendaForEvent(userId, eventId);
-  refresh();
-  return result;
+const refSchema = z.object({ eventId: z.string(), occurrenceStartUtc: z.iso.datetime() });
+
+export async function conflictOptionsAction(
+  a: z.infer<typeof refSchema>,
+  b: z.infer<typeof refSchema>,
+): Promise<ActionResult<{ options: ConflictOption[] }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  return { ok: true, options: await conflictOptions(id, [refSchema.parse(a), refSchema.parse(b)]) };
+}
+
+/* ─── Preparation ─────────────────────────────────────────────────────────── */
+
+export async function draftAgendaAction(eventId: string): Promise<ActionResult<{ agenda: string[]; engine: "llm" | "template" }>> {
+  const id = await userId();
+  return id ? generateAgendaForEvent(id, eventId) : SIGN_IN;
 }
 
 export async function prepSummaryAction(eventId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  return meetingPrepSummary(userId, eventId);
+  const id = await userId();
+  return id ? meetingPrepSummary(id, eventId) : SIGN_IN;
 }
 
-export async function conflictResolutionsAction(eventAId: string, eventBId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  return { ok: true as const, resolutions: await conflictResolutions(userId, eventAId, eventBId) };
+/* ─── Connected calendars ─────────────────────────────────────────────────── */
+
+export async function connectDevCalendarAction(): Promise<ActionResult<{ synced: number }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await connectDevCalendarAccount(id);
+  return result.ok ? { ok: true, synced: result.synced } : failure(result);
 }
 
-export async function todaysConflictsAction() {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, conflicts: [] };
-  const now = new Date();
-  const dayStart = new Date(now);
-  dayStart.setHours(0, 0, 0, 0);
-  const dayEnd = new Date(dayStart.getTime() + 86_400_000);
-  return { ok: true as const, conflicts: await getConflicts(userId, dayStart, dayEnd) };
+export async function disconnectCalendarAction(accountId: string): Promise<ActionResult> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await disconnectCalendarAccount(id, accountId);
+  return result.ok ? { ok: true } : failure(result);
 }
 
-/* ─── Accounts & sync ─────────────────────────────────────────────────────── */
-
-export async function connectDevCalendarAction() {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await connectDevCalendarAccount(userId);
-  refresh();
-  return result.ok
-    ? { ok: true as const, synced: result.synced }
-    : { ok: false as const, message: result.message };
+export async function syncCalendarNowAction(accountId: string): Promise<ActionResult<{ upserted: number; removed: number }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const result = await syncCalendarAccount(id, accountId);
+  return result.ok ? { ok: true, upserted: result.data.upserted, removed: result.data.removed } : failure(result);
 }
 
-export async function disconnectCalendarAction(accountId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await disconnectCalendarAccount(userId, accountId);
-  refresh();
-  return result.ok ? { ok: true as const } : { ok: false as const, message: result.message };
+export async function resolveSyncIssueAction(eventId: string, choice: "retry" | "dismiss"): Promise<ActionResult> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  if (choice === "dismiss") {
+    await dismissSyncIssue(id, eventId);
+    return { ok: true };
+  }
+  const result = await retrySyncIssue(id, eventId);
+  return result.ok ? { ok: true } : failure(result);
 }
 
-export async function syncCalendarNowAction(accountId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await syncCalendarAccount(userId, accountId, "incremental");
-  refresh();
-  return result.ok
-    ? { ok: true as const, ...result.data }
-    : { ok: false as const, message: result.message };
+const COLOR = z.enum(["brand", "chart-1", "chart-2", "chart-3", "chart-4", "chart-5", "chart-6"]);
+
+export async function updateCalendarAction(
+  calendarId: string,
+  patch: { isHidden?: boolean; colorToken?: string },
+): Promise<ActionResult> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  const parsed = z.object({ isHidden: z.boolean().optional(), colorToken: COLOR.optional() }).safeParse(patch);
+  if (!parsed.success) return { ok: false, message: "That color isn't available." };
+  await prisma.calendar.updateMany({ where: { id: calendarId, account: { userId: id } }, data: parsed.data });
+  return { ok: true };
 }
 
-export async function retrySyncIssueAction(eventId: string) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, message: "Sign in first." };
-  const result = await retrySyncIssue(userId, eventId);
-  refresh();
-  return result.ok ? { ok: true as const } : { ok: false as const, message: result.message };
-}
-
-export async function toggleCalendarVisibilityAction(calendarId: string, isHidden: boolean) {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const };
-  await prisma.calendar.updateMany({
-    where: { id: calendarId, account: { userId } },
-    data: { isHidden },
+/** Adopts the browser's zone once, for people who never chose one. */
+export async function adoptTimeZoneAction(timeZone: string): Promise<ActionResult> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
+  if (!isTimeZone(timeZone)) return { ok: false, message: "Unknown time zone." };
+  await ensureSchedulingPreference(id);
+  await prisma.schedulingPreference.updateMany({
+    where: { userId: id, timeZoneSetAt: null },
+    data: { timeZone, timeZoneSetAt: new Date() },
   });
-  refresh();
-  return { ok: true as const };
+  return { ok: true };
 }
 
-export async function refreshCalendarMetaAction() {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false as const, calendars: [], syncIssues: [] };
-  await deliverDueReminders(userId);
-  return {
-    ok: true as const,
-    calendars: await getCalendarList(userId),
-    syncIssues: await getSyncIssues(userId),
-  };
-}
+/* ─── From a conversation ─────────────────────────────────────────────────── */
 
-/* ─── Cross-module: inbox → meeting draft ────────────────────────────────── */
-
-/**
- * Activates the Phase 2 calendarContract seam: a suggestion prepared in the
- * Inbox becomes a real tentative event linked to its source conversation.
- */
+/** Turns a reviewed suggestion from the Inbox into a tentative event. */
 export async function createMeetingDraftFromConversationAction(input: {
   conversationId: string;
   title: string;
   participantEmails: string[];
   agendaItems: string[];
-}): Promise<{ ok: true; eventId: string } | { ok: false; message: string }> {
-  const userId = await requireUserId();
-  if (!userId) return { ok: false, message: "Sign in first." };
-
+  /** Chosen in the review step; without it the draft gets a placeholder slot. */
+  startUtc?: string;
+  durationMinutes?: number;
+  timeZone?: string;
+}): Promise<ActionResult<{ eventId: string }>> {
+  const id = await userId();
+  if (!id) return SIGN_IN;
   const conversation = await prisma.conversation.findFirst({
-    where: { id: input.conversationId, userId },
+    where: { id: input.conversationId, userId: id },
+    select: { subject: true },
   });
   if (!conversation) return { ok: false, message: "Conversation not found." };
 
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user) return { ok: false, message: "Account not found." };
-
-  // Draft lands next week at a stable morning slot — the user edits before confirming.
-  const start = new Date(Date.now() + 7 * 86_400_000);
-  start.setUTCHours(15, 0, 0, 0);
-  const result = await createEvent(userId, {
-    title: input.title,
-    description: `Draft meeting prepared from “${conversation.subject}”. Edit the time and details, then send invitations.`,
-    meetingKind: "custom",
-    startUtc: start.toISOString(),
-    endUtc: new Date(start.getTime() + 30 * 60_000).toISOString(),
-    timeZone: "UTC",
-    participants: input.participantEmails.map((email) => ({ emailAddress: email, role: "required" as const })),
-    agenda: input.agendaItems,
-    conversationId: input.conversationId,
-  });
-  if (!result.ok) return result;
-
-  await prisma.calendarEvent.update({
-    where: { id: result.data.eventId },
-    data: { status: "tentative", source: "inbox" },
-  });
+  const preference = await ensureSchedulingPreference(id);
+  const timeZone = input.timeZone && isTimeZone(input.timeZone) ? input.timeZone : preference.timeZone;
+  const minutes = Math.min(480, Math.max(15, Math.round(input.durationMinutes ?? preference.defaultDurationMinutes)));
+  let start = input.startUtc ? new Date(input.startUtc) : null;
+  if (start && !(start.getTime() > Date.now())) return { ok: false, message: "Choose a start time in the future." };
+  if (!start) {
+    const open = (await suggestTimes(id, { durationMinutes: minutes, timeZone, limit: 1 })).slots[0];
+    if (!open) return { ok: false, message: "There's no open time in the next week. Choose one yourself." };
+    start = new Date(open.startUtc);
+  }
+  const result = await createEvent(
+    id,
+    {
+      title: input.title,
+      description: `From the conversation “${conversation.subject}”.`,
+      startUtc: start.toISOString(),
+      endUtc: new Date(start.getTime() + minutes * 60_000).toISOString(),
+      timeZone,
+      status: "tentative",
+      participants: input.participantEmails.map((emailAddress) => ({ emailAddress })),
+      agenda: input.agendaItems,
+      conversationId: input.conversationId,
+    },
+    { source: "inbox" },
+  );
+  if (!result.ok) return failure(result);
   await writeAudit({
-    userId,
+    userId: id,
     action: "calendar.meeting-draft.create",
     targetType: "calendarEvent",
     targetId: result.data.eventId,
     metadata: { conversationId: input.conversationId },
   });
-  refresh();
   return { ok: true, eventId: result.data.eventId };
-}
-
-export async function getEventDetailAction(eventId: string): Promise<CalendarEventView | null> {
-  const userId = await requireUserId();
-  if (!userId) return null;
-  return getEventDetail(userId, eventId);
 }

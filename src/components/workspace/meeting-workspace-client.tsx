@@ -16,25 +16,27 @@
 
 import * as React from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   AlertTriangle,
-  ArrowRight,
   BookOpenCheck,
   CheckCircle2,
+  Circle,
   ClipboardCheck,
-  Clock,
-  History,
   ListTodo,
   Mail,
+  Pencil,
   Send,
-  Users,
   Video,
 } from "lucide-react";
+import { Avatar } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { buttonVariants } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { useRunningMeeting } from "@/lib/meetings/running";
 import { cn } from "@/lib/utils";
 import {
   MeetingWorkspaceProvider,
+  WorkspaceGate,
   useWorkspace,
 } from "@/components/workspace/workspace-provider";
 import {
@@ -42,6 +44,9 @@ import {
   WorkspaceChatPanel,
   type WorkspaceTabId,
 } from "@/components/workspace/workspace-panels";
+import { useNow } from "@/components/workspace/panel-primitives";
+import { showTime } from "@/lib/display-clock";
+
 interface PassportData {
   meeting: {
     title: string;
@@ -73,6 +78,8 @@ interface PassportData {
   carriedParking: { id: string; text: string }[];
 }
 
+const LINKABLE: readonly WorkspaceTabId[] = ["agenda", "notes", "documents", "decisions", "actions", "polls", "questions", "parking"];
+
 export function MeetingWorkspaceClient({
   meetingId,
   isLive,
@@ -83,8 +90,10 @@ export function MeetingWorkspaceClient({
   sideSlot?: React.ReactNode;
 }) {
   return (
-    <MeetingWorkspaceProvider meetingId={meetingId} initial={null}>
-      <WorkspaceBody meetingId={meetingId} isLive={isLive} sideSlot={sideSlot} />
+    <MeetingWorkspaceProvider meetingId={meetingId}>
+      <WorkspaceGate>
+        <WorkspaceBody meetingId={meetingId} isLive={isLive} sideSlot={sideSlot} />
+      </WorkspaceGate>
     </MeetingWorkspaceProvider>
   );
 }
@@ -98,8 +107,11 @@ function WorkspaceBody({
   isLive: boolean;
   sideSlot?: React.ReactNode;
 }) {
-  const { state, refresh } = useWorkspace();
-  const [tab, setTab] = React.useState<WorkspaceTabId | "chat">("agenda");
+  const inside = useRunningMeeting()?.meetingId === meetingId;
+  const { state } = useWorkspace();
+  // Links from Home, People and Intelligence open the panel they are about.
+  const asked = useSearchParams().get("tab");
+  const [tab, setTab] = React.useState<WorkspaceTabId>(LINKABLE.find((id) => id === asked) ?? "agenda");
   const [passport, setPassport] = React.useState<PassportData | null>(null);
 
   React.useEffect(() => {
@@ -122,35 +134,37 @@ function WorkspaceBody({
   const meetingOver = state.meeting.state === "ended";
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
-      {/* ---------------- main column ---------------- */}
-      <div className="min-w-0 space-y-4">
-        {isLive ? (
-          <div className="flex flex-wrap items-center gap-3 rounded-xl border border-brand-200 bg-brand-50 px-4 py-3">
-            <span className="flex items-center gap-2 text-sm font-semibold text-brand-800">
-              <span className="relative flex size-2.5">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-brand-500 opacity-60" />
-                <span className="relative inline-flex size-2.5 rounded-full bg-brand-600" />
-              </span>
-              This meeting is live
+    <div className="grid flex-1 lg:grid-cols-[minmax(0,1fr)_380px]">
+      {/* ---------------- work surface ---------------- */}
+      <div className="flex min-w-0 flex-col lg:border-r">
+        {!isLive && state.meeting.state === "live" && !inside ? (
+          <div className="flex flex-wrap items-center gap-3 border-b bg-live-50 px-4 py-2.5 sm:px-6 lg:px-8">
+            <span className="flex items-center gap-2 text-[13px] font-semibold text-live-700">
+              <span className="size-2 animate-live-pulse rounded-full bg-live-600" aria-hidden="true" />
+              Live now
             </span>
-            <p className="flex-1 text-xs text-brand-700/80">Jump back in — the workspace stays in sync with the room.</p>
-            <Link href={`/meetings/join/${meetingId}`} className={cn(buttonVariants({ variant: "primary", size: "sm" }), "gap-1.5")}>
-              <Video className="size-4" aria-hidden="true" /> Join live room
+            <p className="flex-1 text-caption text-muted-foreground">The meeting has started.</p>
+            <Link href={`/meetings/join/${meetingId}`} className={cn(buttonVariants({ variant: "live", size: "sm" }))}>
+              <Video aria-hidden="true" /> Join
             </Link>
           </div>
         ) : null}
 
+        {meetingOver ? (
+          <div className="border-b px-4 py-7 sm:px-6 lg:px-10">
+            <OutcomesSection />
+          </div>
+        ) : null}
+
         {/* the workspace panels (same components as the live room) */}
-        <div className="flex h-[42rem] min-h-[32rem] flex-col overflow-hidden rounded-xl border bg-background shadow-xs">
-          <WorkspacePanels activeTab={tab} onTabChange={setTab} chatSlot={<WorkspaceChatPanel meetingId={meetingId} />} />
+        <div className="flex h-[min(46rem,calc(100svh-13rem))] min-h-[30rem] flex-col">
+          <WorkspacePanels layout="rail" activeTab={tab} onTabChange={setTab} chatSlot={<WorkspaceChatPanel meetingId={meetingId} visible={tab === "chat"} />} />
         </div>
 
-        {meetingOver ? <OutcomesSection onFollowUpDone={() => void refresh()} /> : null}
       </div>
 
-      {/* ---------------- side column ---------------- */}
-      <aside className="space-y-6">
+      {/* ---------------- Passport column ---------------- */}
+      <aside aria-label="Meeting Passport" className="min-w-0 border-t bg-surface/40 lg:border-t-0">
         {passport ? <PassportSection passport={passport} /> : null}
         {sideSlot}
       </aside>
@@ -159,11 +173,11 @@ function WorkspaceBody({
 }
 
 // ---------------------------------------------------------------------------
-// Passport strip — the persistent context of this meeting (and its series)
+// Passport — the persistent context of this meeting (and its series)
 // ---------------------------------------------------------------------------
 
 function PassportSection({ passport }: { passport: PassportData }) {
-  const [open, setOpen] = React.useState(false);
+  const now = useNow();
   const series = passport.meeting.seriesId !== null;
   const hasContext =
     passport.previousOccurrences.length > 0 ||
@@ -172,123 +186,116 @@ function PassportSection({ passport }: { passport: PassportData }) {
     passport.carriedParking.length > 0;
 
   return (
-    <section aria-labelledby="passport" className="space-y-3 rounded-xl border bg-background p-4 shadow-xs">
-      <h2 id="passport" className="flex items-center gap-2 text-sm font-semibold">
-        <BookOpenCheck className="size-4 text-brand-600" aria-hidden="true" />
-        Meeting Passport
+    <section aria-labelledby="passport" className="px-5 py-4">
+      <h2 id="passport" className="flex items-center gap-1.5 text-[13px] font-semibold text-foreground">
+        <BookOpenCheck className="size-3.5 text-brand-600" aria-hidden="true" />
+        Passport
         {series && passport.meeting.occurrenceIndex ? (
-          <Badge variant="brand">#{passport.meeting.occurrenceIndex} in series</Badge>
+          <span className="ml-auto text-caption font-normal text-muted-foreground">
+            Meeting {passport.meeting.occurrenceIndex} in this series
+          </span>
         ) : null}
       </h2>
 
-      {passport.meeting.purpose ? (
-        <p className="text-sm leading-relaxed text-muted-foreground">{passport.meeting.purpose}</p>
-      ) : null}
+      <dl className="mt-3 space-y-4 text-[13px]">
+        {!hasContext ? (
+          <div>
+            <dt className="eyebrow">Carried forward</dt>
+            <dd className="mt-1 leading-5 text-muted-foreground">
+              Nothing yet. Decisions, open commitments and unresolved questions from this meeting will be
+              carried into the next one in its series.
+            </dd>
+          </div>
+        ) : null}
 
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Users className="size-3.5" aria-hidden="true" />
-        {passport.participants.length > 0
-          ? passport.participants.map((participant) => participant.name).join(", ").slice(0, 120)
-          : "No participants yet"}
-      </div>
-
-      {!hasContext ? (
-        <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-          A clean slate — no previous context to carry into this meeting.
-        </p>
-      ) : (
-        <>
-          <button
-            type="button"
-            onClick={() => setOpen((value) => !value)}
-            className="flex w-full items-center justify-between rounded-lg bg-brand-50 px-3 py-2 text-xs font-semibold text-brand-800 hover:bg-brand-100"
-            aria-expanded={open}
-          >
-            <span className="flex items-center gap-1.5">
-              <History className="size-3.5" aria-hidden="true" />
-              {passport.previousOccurrences.length > 0
-                ? `Last meeting + open commitments`
-                : "Open commitments"}
-            </span>
-            <ArrowRight className={cn("size-3.5 transition-transform", open && "rotate-90")} aria-hidden="true" />
-          </button>
-
-          {open ? (
-            <div className="space-y-3 text-xs">
-              {passport.previousOccurrences.length > 0 ? (
-                <div className="space-y-1.5">
-                  {passport.previousOccurrences.slice(0, 2).map((occurrence) => (
-                    <div key={occurrence.id} className="rounded-lg border p-2.5">
-                      <p className="font-semibold">
-                        {new Date(occurrence.occurredAt).toLocaleDateString([], { month: "short", day: "numeric" })} — {occurrence.title}
-                      </p>
-                      {occurrence.summary ? (
-                        <p className="mt-1 line-clamp-3 leading-relaxed text-muted-foreground">{occurrence.summary}</p>
-                      ) : (
-                        <p className="mt-1 italic text-muted-foreground">No summary recorded.</p>
-                      )}
-                      {occurrence.decisions.length > 0 ? (
-                        <p className="mt-1 text-muted-foreground">
-                          Decisions: {occurrence.decisions.map((decision) => decision.title).join("; ")}
-                        </p>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              {passport.openCommitments.length > 0 ? (
-                <div>
-                  <p className="mb-1 font-semibold text-muted-foreground">Open commitments carried forward</p>
-                  <ul className="space-y-1">
-                    {passport.openCommitments.slice(0, 6).map((commitment) => {
-                      const overdue =
-                        commitment.dueAt !== null && new Date(commitment.dueAt).getTime() < Date.now();
-                      return (
-                        <li key={commitment.id} className="flex items-start gap-1.5">
-                          <ListTodo className="mt-0.5 size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
-                          <span className={overdue ? "font-medium text-rose-600" : ""}>
-                            {commitment.title}
-                            <span className="text-muted-foreground">
-                              {" "}
-                              · {commitment.ownerName || "unowned"}
-                              {commitment.dueAt
-                                ? ` · due ${new Date(commitment.dueAt).toLocaleDateString([], { month: "short", day: "numeric" })}`
-                                : ""}
-                            </span>
-                          </span>
+        {passport.previousOccurrences.length > 0 ? (
+          <div>
+            <dt className="eyebrow">Last time</dt>
+            <dd className="mt-1.5 space-y-3">
+              {passport.previousOccurrences.slice(0, 2).map((occurrence) => (
+                <div key={occurrence.id} className="border-l-2 border-border-strong pl-3">
+                  <p className="font-medium text-foreground">
+                    {occurrence.title}
+                    <span className="font-normal text-muted-foreground">
+                      {" · "}
+                      {showTime(occurrence.occurredAt, { month: "short", day: "numeric" })}
+                    </span>
+                  </p>
+                  {occurrence.summary ? (
+                    <p className="mt-1 line-clamp-4 leading-5 text-muted-foreground">{occurrence.summary}</p>
+                  ) : (
+                    <p className="mt-1 text-muted-foreground">No summary recorded.</p>
+                  )}
+                  {occurrence.decisions.length > 0 ? (
+                    <ul className="mt-1.5 space-y-0.5">
+                      {occurrence.decisions.map((decision) => (
+                        <li key={decision.title} className="flex gap-1.5 text-foreground">
+                          <span className="text-success-700" aria-hidden="true">✓</span>
+                          <span className="sr-only">Decision: </span>
+                          {decision.title}
                         </li>
-                      );
-                    })}
-                  </ul>
+                      ))}
+                    </ul>
+                  ) : null}
                 </div>
-              ) : null}
+              ))}
+            </dd>
+          </div>
+        ) : null}
 
-              {passport.unresolvedQuestions.length > 0 ? (
-                <div>
-                  <p className="mb-1 font-semibold text-muted-foreground">Unresolved from last time</p>
-                  <ul className="space-y-1 text-muted-foreground">
-                    {passport.unresolvedQuestions.map((question) => (
-                      <li key={question.id}>? {question.text}</li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
+        {passport.openCommitments.length > 0 ? (
+          <div>
+            <dt className="eyebrow">Open commitments</dt>
+            <dd className="mt-1.5">
+              <ul className="space-y-1.5">
+                {passport.openCommitments.slice(0, 6).map((commitment) => {
+                  const overdue = commitment.dueAt !== null && new Date(commitment.dueAt).getTime() < now;
+                  return (
+                    <li key={commitment.id} className="flex items-start gap-2">
+                      <ListTodo className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <span className="min-w-0">
+                        <span className="text-foreground">{commitment.title}</span>
+                        <span className={cn("block text-caption", overdue ? "text-danger-700" : "text-muted-foreground")}>
+                          {commitment.ownerName || "Unassigned"}
+                          {commitment.dueAt
+                            ? ` · ${overdue ? "overdue since" : "due"} ${showTime(commitment.dueAt, { month: "short", day: "numeric" })}`
+                            : ""}
+                        </span>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </dd>
+          </div>
+        ) : null}
 
-              {passport.carriedParking.length > 0 ? (
-                <div>
-                  <p className="mb-1 font-semibold text-muted-foreground">Still parked</p>
-                  <ul className="space-y-1 text-muted-foreground">
-                    {passport.carriedParking.map((item) => (
-                      <li key={item.id}>P {item.text}</li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </>
-      )}
+        {passport.unresolvedQuestions.length > 0 ? (
+          <div>
+            <dt className="eyebrow">Unresolved last time</dt>
+            <dd className="mt-1.5">
+              <ul className="list-disc space-y-1 pl-4 text-foreground marker:text-subtle-foreground">
+                {passport.unresolvedQuestions.map((question) => (
+                  <li key={question.id}>{question.text}</li>
+                ))}
+              </ul>
+            </dd>
+          </div>
+        ) : null}
+
+        {passport.carriedParking.length > 0 ? (
+          <div>
+            <dt className="eyebrow">Still parked</dt>
+            <dd className="mt-1.5">
+              <ul className="list-disc space-y-1 pl-4 text-foreground marker:text-subtle-foreground">
+                {passport.carriedParking.map((item) => (
+                  <li key={item.id}>{item.text}</li>
+                ))}
+              </ul>
+            </dd>
+          </div>
+        ) : null}
+      </dl>
     </section>
   );
 }
@@ -297,17 +304,21 @@ function PassportSection({ passport }: { passport: PassportData }) {
 // Outcomes — the structured post-meeting experience
 // ---------------------------------------------------------------------------
 
-export function OutcomesSection({ onFollowUpDone }: { onFollowUpDone: () => void }) {
+export function OutcomesSection() {
   const { state, mutate } = useWorkspace();
   const { permissions } = state;
-  const [summary, setSummary] = React.useState(state.outcome?.summary ?? "");
-  const [reviewed, setReviewed] = React.useState(Boolean(state.outcome?.reviewedAt));
+  const { outcome } = state;
+  /** What is typed but not saved; until then the saved summary shows. */
+  const [draft, setDraft] = React.useState<string | null>(null);
+  const summary = draft ?? outcome?.summary ?? "";
+  const reviewed = Boolean(outcome?.reviewedAt);
+  const drafted = outcome?.followUpStatus === "drafted" || outcome?.followUpStatus === "sent";
+  const now = useNow();
+  const [editing, setEditing] = React.useState(!outcome?.summary);
   const [drafting, setDrafting] = React.useState(false);
-  const [drafted, setDrafted] = React.useState(state.outcome?.followUpStatus === "drafted" || state.outcome?.followUpStatus === "sent");
-
-  React.useEffect(() => {
-    if (state.outcome?.summary && !summary) setSummary(state.outcome.summary);
-  }, [state.outcome?.summary, summary]);
+  /** Without a connected mailbox the recap is shown here to copy. */
+  const [recap, setRecap] = React.useState<{ subject: string; text: string } | null>(null);
+  const [copied, setCopied] = React.useState(false);
 
   // The end-of-meeting review checklist (host-facing, advisory, never blocking).
   const pendingApprovals = state.decisions.filter((decision) => decision.status === "pending-approval").length;
@@ -318,91 +329,143 @@ export function OutcomesSection({ onFollowUpDone }: { onFollowUpDone: () => void
   const openAgenda = state.agenda.filter((item) => item.status === "planned" || item.status === "active").length;
   const parked = state.parking.filter((item) => item.status === "parked").length;
   const checklist = [
-    { label: "Decisions awaiting approval", count: pendingApprovals, tone: "amber" as const },
-    { label: "Actions without an owner", count: unownedActions, tone: "amber" as const },
-    { label: "Actions without a due date", count: undatedActions, tone: "neutral" as const },
-    { label: "Agenda items not completed", count: openAgenda, tone: "neutral" as const },
-    { label: "Topics still in the parking lot", count: parked, tone: "neutral" as const },
+    { label: "Decisions awaiting approval", count: pendingApprovals },
+    { label: "Actions without an owner", count: unownedActions },
+    { label: "Actions without a due date", count: undatedActions },
+    { label: "Agenda items not completed", count: openAgenda },
+    { label: "Topics still in the parking lot", count: parked },
   ].filter((entry) => entry.count > 0);
 
   async function completeReview() {
-    const outcome = await mutate({
+    const saved = await mutate({
       type: "outcome.review",
       summary: summary.trim(),
       reviewJson: JSON.stringify({ checklist: checklist.map((entry) => entry.label) }),
     });
-    if (outcome.ok) setReviewed(true);
+    if (saved.ok) {
+      setDraft(null);
+      if (summary.trim() && !drafting) setEditing(false);
+    }
   }
 
   async function draftFollowUp() {
     setDrafting(true);
-    const outcome = await mutate({ type: "outcome.followUp", recipients: [] });
+    // The recap quotes the summary, so what is typed is saved first.
+    if (draft !== null) await completeReview();
+    const made = await mutate({ type: "outcome.followUp", recipients: [] });
     setDrafting(false);
-    if (outcome.ok) {
-      setDrafted(true);
-      onFollowUpDone();
-    }
+    if (made.ok) setRecap(made.result.drafted ? null : (made.result as { subject: string; text: string }));
   }
 
+  const decisions = state.decisions.filter((decision) => decision.status === "approved");
+  const actions = state.actions.filter((action) => action.status !== "cancelled");
+  const openActions = actions.filter((action) => action.status !== "completed").length;
+
   return (
-    <section aria-labelledby="outcomes" className="space-y-4 rounded-xl border bg-background p-5 shadow-xs">
+    <section aria-labelledby="outcomes" className="max-w-4xl">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 id="outcomes" className="flex items-center gap-2 text-sm font-semibold">
-          <ClipboardCheck className="size-4 text-brand-600" aria-hidden="true" />
-          Meeting outcomes
+        <h2 id="outcomes" className="text-[19px] font-semibold tracking-[-0.016em] text-foreground">
+          What came out of it
         </h2>
-        {reviewed ? (
-          <Badge variant="success" className="gap-1">
-            <CheckCircle2 className="size-3" aria-hidden="true" /> Review completed
-          </Badge>
-        ) : null}
+        <span className="flex items-center gap-2">
+          {reviewed ? (
+            <Badge variant="success" className="gap-1">
+              <CheckCircle2 className="size-3" aria-hidden="true" /> Reviewed
+            </Badge>
+          ) : null}
+          {permissions.isHost && !editing ? (
+            <Button variant="ghost" size="xs" onClick={() => setEditing(true)}>
+              <Pencil aria-hidden="true" /> Edit and share
+            </Button>
+          ) : null}
+        </span>
       </div>
 
-      {/* outcome summary strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {[
-          { label: "Decisions", value: state.decisions.filter((d) => d.status === "approved").length, tone: "text-emerald-600" },
-          { label: "Actions", value: state.actions.filter((a) => a.status !== "cancelled").length, tone: "text-brand-600" },
-          { label: "Open questions", value: state.questions.filter((q) => q.status === "open").length, tone: "text-sky-600" },
-          { label: "Parked topics", value: state.parking.filter((p) => p.status === "parked").length, tone: "text-amber-600" },
-        ].map((entry) => (
-          <div key={entry.label} className="rounded-lg bg-slate-50 px-3 py-2.5">
-            <p className={cn("text-xl font-bold tabular-nums", entry.tone)}>{entry.value}</p>
-            <p className="text-[11px] font-medium text-muted-foreground">{entry.label}</p>
-          </div>
-        ))}
+      {summary && !editing ? <p className="mt-3 max-w-[68ch] whitespace-pre-wrap text-[17px] leading-7 text-foreground">{summary}</p> : null}
+      {!summary && !permissions.isHost ? <p className="mt-3 text-body text-muted-foreground">The host hasn&apos;t written a summary yet.</p> : null}
+
+      <div className="mt-6 grid gap-x-12 gap-y-8 xl:grid-cols-2">
+        <div>
+          <h3 className="border-b pb-2 text-[13px] font-semibold text-foreground">
+            Decisions <span className="ml-1 font-normal tabular-nums text-muted-foreground">{decisions.length}</span>
+          </h3>
+          {decisions.length > 0 ? (
+            <ul className="divide-y">
+              {decisions.map((decision) => (
+                <li key={decision.id} className="flex gap-3 py-3">
+                  <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success-600" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <p className="text-body font-medium text-foreground">{decision.title}</p>
+                    {decision.rationale ? <p className="mt-0.5 text-[13px] leading-5 text-muted-foreground">{decision.rationale}</p> : null}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="py-3 text-body text-muted-foreground">No decisions were approved.</p>
+          )}
+        </div>
+        <div>
+          <h3 className="border-b pb-2 text-[13px] font-semibold text-foreground">
+            Actions{" "}
+            <span className="ml-1 font-normal tabular-nums text-muted-foreground">{actions.length > 0 ? `${openActions} of ${actions.length} open` : 0}</span>
+          </h3>
+          {actions.length > 0 ? (
+            <ul className="divide-y">
+              {actions.map((action) => {
+                const done = action.status === "completed";
+                const late = !done && action.dueAt !== null && new Date(action.dueAt).getTime() < now;
+                return (
+                  <li key={action.id} className="flex items-center gap-3 py-2.5">
+                    {done ? (
+                      <CheckCircle2 className="size-4 shrink-0 text-success-600" aria-label="Done" />
+                    ) : (
+                      <Circle className="size-4 shrink-0 text-subtle-foreground" aria-label="Open" />
+                    )}
+                    <p className={cn("min-w-0 flex-1 text-body font-medium", done ? "text-muted-foreground" : "text-foreground")}>{action.title}</p>
+                    <span className={cn("shrink-0 text-caption tabular-nums", late ? "font-medium text-danger-700" : "text-muted-foreground")}>
+                      {done ? "Done" : action.dueAt ? showTime(action.dueAt, { month: "short", day: "numeric" }) : "No date"}
+                    </span>
+                    {action.ownerName ? <Avatar name={action.ownerName} size="xs" title={action.ownerName} /> : <span className="text-caption text-warning-700">No owner</span>}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="py-3 text-body text-muted-foreground">No actions were agreed.</p>
+          )}
+        </div>
       </div>
 
       {permissions.isHost ? (
-        <>
-          {/* review checklist */}
+        <div className="mt-6 space-y-5">
           {checklist.length > 0 ? (
-            <div className="space-y-1.5 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
-              <p className="flex items-center gap-1.5 text-xs font-semibold text-amber-800">
+            <div className="rounded-lg bg-warning-50 px-4 py-3 text-[13px] leading-5 text-warning-700">
+              <p className="flex items-center gap-1.5 font-semibold">
                 <AlertTriangle className="size-3.5" aria-hidden="true" />
-                Before you close out — review checklist
+                Still loose
               </p>
-              <ul className="space-y-0.5 text-xs text-amber-800/90">
+              <ul className="mt-1 flex flex-wrap gap-x-5">
                 {checklist.map((entry) => (
-                  <li key={entry.label} className="flex items-center gap-1.5">
-                    <Clock className="size-3 shrink-0" aria-hidden="true" />
-                    {entry.count}× {entry.label.toLowerCase()}
+                  <li key={entry.label}>
+                    {entry.label}: <span className="font-medium tabular-nums">{entry.count}</span>
                   </li>
                 ))}
               </ul>
             </div>
           ) : null}
 
+          {editing ? (
           <div className="space-y-2">
             <label htmlFor="outcome-summary" className="text-xs font-medium text-muted-foreground">
-              Outcome summary — what happened, what it means
+              Summary for everyone in the meeting
             </label>
             <textarea
               id="outcome-summary"
               rows={3}
               value={summary}
-              onChange={(event) => setSummary(event.target.value)}
-              placeholder="Two or three honest sentences beat a wall of text…"
+              onChange={(event) => setDraft(event.target.value)}
+              placeholder="What was decided, and what happens next?"
               className="w-full resize-none rounded-lg border bg-background px-3 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-brand-500/40"
               maxLength={8000}
             />
@@ -410,7 +473,7 @@ export function OutcomesSection({ onFollowUpDone }: { onFollowUpDone: () => void
               <button
                 type="button"
                 onClick={() => void completeReview()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-brand-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-brand-500"
+                className={buttonVariants({ size: "sm" })}
               >
                 <ClipboardCheck className="size-3.5" aria-hidden="true" />
                 {reviewed ? "Update review" : "Complete review"}
@@ -419,7 +482,7 @@ export function OutcomesSection({ onFollowUpDone }: { onFollowUpDone: () => void
                 type="button"
                 onClick={() => void draftFollowUp()}
                 disabled={drafting}
-                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-muted disabled:opacity-50"
+                className={buttonVariants({ variant: "outline", size: "sm" })}
               >
                 <Mail className="size-3.5" aria-hidden="true" />
                 {drafting ? "Drafting…" : drafted ? "Draft again in Inbox" : "Draft follow-up recap"}
@@ -430,11 +493,25 @@ export function OutcomesSection({ onFollowUpDone }: { onFollowUpDone: () => void
                 </Link>
               ) : null}
             </div>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              The recap lands as a draft in your Inbox — nothing is ever sent externally without your approval.
+            <p className="text-caption text-muted-foreground">
+              Nothing is sent. The recap becomes a draft in your Inbox, or text to copy if no mailbox is connected.
             </p>
+            {recap ? (
+              <div className="space-y-2 rounded-lg border p-3">
+                <p className="text-[13px] font-semibold">{recap.subject}</p>
+                <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap font-sans text-[13px] leading-5 text-foreground">{recap.text}</pre>
+                <button
+                  type="button"
+                  onClick={() => void navigator.clipboard.writeText(`${recap.subject}\n\n${recap.text}`).then(() => setCopied(true))}
+                  className="rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-surface-strong"
+                >
+                  {copied ? "Copied" : "Copy the recap"}
+                </button>
+              </div>
+            ) : null}
           </div>
-        </>
+          ) : null}
+        </div>
       ) : null}
     </section>
   );

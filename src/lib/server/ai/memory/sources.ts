@@ -431,9 +431,10 @@ async function transcriptDocs(meetingIds: string[], allowedFor: (m: string) => b
     const rows = await prisma.meetingTranscript.findMany({
       where: { meetingRoomId: latest.meetingRoomId },
       orderBy: { offsetMs: "asc" },
+      include: { participant: { select: { name: true } } },
     });
     if (rows.length === 0) continue;
-    const text = rows.map((t) => t.text).join(" ");
+    const text = rows.map((t) => (t.participant ? `${t.participant.name}: ${t.text}` : t.text)).join(" ");
     docs.push({
       sourceType: "transcript",
       sourceId: room.meetingRecordId,
@@ -441,7 +442,7 @@ async function transcriptDocs(meetingIds: string[], allowedFor: (m: string) => b
       title: "Meeting transcript",
       excerpt: excerptOf(text),
       searchText: norm(text),
-      // Transcripts are plain ASR text — no speaker attribution is claimed.
+      // A speaker is named only where the text came from that person's own microphone.
       meta: { segments: rows.length, ownerUserId: null },
       sourceUpdatedAt: latest.createdAt,
       contentHash: hashDoc([room.meetingRecordId, String(rows.length), String(latest.createdAt.getTime())], text.slice(0, 2000)),
@@ -564,10 +565,10 @@ export async function enumerateUserSources(user: { id: string; email: string }):
     });
   }
 
-  // 5) Contacts (own).
-  const contacts = await prisma.contact.findMany({ where: { userId: user.id }, take: 400 });
+  // 5) Contacts (own). Notes about people are left out on purpose.
+  const contacts = await prisma.contact.findMany({ where: { userId: user.id, mergedIntoId: null }, take: 400 });
   for (const c of contacts) {
-    const text = [c.name, c.emailAddress, c.organization, c.title, c.notes, c.isStarred ? "starred contact" : null]
+    const text = [c.name, c.emailAddress, c.organization, c.title, c.isStarred ? "starred contact" : null]
       .filter(Boolean)
       .join("\n");
     docs.push({
@@ -579,7 +580,7 @@ export async function enumerateUserSources(user: { id: string; email: string }):
       searchText: norm(text),
       meta: { email: c.emailAddress, organization: c.organization, title: c.title, ownerUserId: user.id },
       sourceUpdatedAt: c.updatedAt,
-      contentHash: hashDoc([c.id, c.name, c.organization ?? "", c.notes ?? ""], text),
+      contentHash: hashDoc([c.id, c.name, c.organization ?? ""], text),
     });
   }
 

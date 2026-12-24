@@ -143,7 +143,7 @@ export const SUGGESTED_QUESTIONS = [
   "What meetings do I have tomorrow?",
   "What decisions did we approve?",
   "Which actions are overdue?",
-  "Summarize my last meeting with Northwind.",
+  "Summarize my last meeting.",
   "Prepare me for my next meeting.",
   "What is still unresolved?",
 ];

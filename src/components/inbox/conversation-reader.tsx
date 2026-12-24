@@ -2,27 +2,29 @@
 
 import * as React from "react";
 import {
+  AlarmClock,
   Archive,
   ArchiveRestore,
   ArrowLeft,
-  Ban,
-  BellOff,
-  CalendarClock,
-  ChevronRight,
-  FileDown,
-  Flame,
+  Download,
+  Flag,
+  FlagOff,
   Forward,
-  ImageOff,
-  MailCheck,
+  Mail,
+  MailQuestion,
   MoreHorizontal,
   Reply,
   ReplyAll,
+  RotateCcw,
   Sparkles,
   Star,
   Trash2,
 } from "lucide-react";
+import { MessageBody } from "@/components/inbox/message-body";
+import { SampleTag, shortDateTime, timePresets } from "@/components/inbox/shared";
+import { PersonTrigger } from "@/components/people/person-popover";
+import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
-import { Tooltip } from "@/components/ui/tooltip";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,524 +33,376 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { useToast } from "@/components/ui/toast";
-import { cn, getInitials } from "@/lib/utils";
-import {
-  formatBytes,
-  type ConversationDetail,
-  type ConversationListItem,
-  type MessageView,
-} from "@/lib/inbox/model";
-import {
-  deleteConversationAction,
-  priorityOverrideAction,
-  snoozeAction,
-} from "@/app/(app)/inbox/actions";
+import { EmptyState } from "@/components/ui/empty-state";
+import { Kbd } from "@/components/ui/kbd";
+import { LocalTime } from "@/components/ui/local-time";
+import { Tooltip } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
+import { formatBytes, type ComposeKind, type ConversationDetail, type MessageView } from "@/lib/inbox/model";
 
-/**
- * Area D — the conversation reader: sticky actions, threaded messages,
- * sanitized HTML bodies with image consent, attachments, and the explainable
- * priority line. Marks the conversation read on open.
- */
-
-function pseudoItem(conversation: ConversationDetail): Pick<ConversationListItem, "id" | "isStarred" | "isRead"> {
-  return { id: conversation.id, isStarred: conversation.isStarred, isRead: conversation.isRead };
+export interface ReaderActions {
+  onBack: () => void;
+  onStar: () => void;
+  onUnread: () => void;
+  onArchive: () => void;
+  onSnooze: (untilIso: string | null) => void;
+  onPriority: (override: "boost" | "mute" | null) => void;
+  onDelete: () => void;
+  onCompose: (kind: Exclude<ComposeKind, "to">, messageId?: string) => void;
+  onTogglePanel: () => void;
 }
 
 export function ConversationReader({
   conversation,
-  requestedId,
-  onBack,
-  onToggleStar,
-  onMarkRead,
-  onArchive,
-  onCompose,
-  onAiPanelToggle,
-  aiPanelOpen,
+  missing,
+  panelOpen,
+  actions,
 }: {
   conversation: ConversationDetail | null;
-  requestedId: string | null;
-  onBack: () => void;
-  onToggleStar: (item: Pick<ConversationListItem, "id" | "isStarred">) => void;
-  onMarkRead: (ids: string[], read: boolean) => void;
-  onArchive: (ids: string[], archived: boolean) => void;
-  onCompose: (kind: "reply" | "reply-all" | "forward") => void;
-  onAiPanelToggle: () => void;
-  aiPanelOpen: boolean;
+  /** A conversation was requested but isn't available to this user. */
+  missing: boolean;
+  panelOpen: boolean;
+  actions: ReaderActions;
 }) {
-  const { toast } = useToast();
-  const [confirmDelete, setConfirmDelete] = React.useState(false);
-  const [deleting, setDeleting] = React.useState(false);
-
-  // Mark read on open (once per conversation).
-  React.useEffect(() => {
-    if (conversation && !conversation.isRead) {
-      onMarkRead([conversation.id], true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- run once per conversation id
-  }, [conversation?.id]);
-
-  if (requestedId && !conversation) {
-    return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-3 bg-background px-6 text-center">
-        <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-muted-foreground">
-          <Ban className="size-5" aria-hidden="true" />
-        </span>
-        <div>
-          <p className="text-sm font-medium text-foreground">This conversation isn&apos;t available</p>
-          <p className="mt-1 max-w-xs text-xs text-muted-foreground">
-            It may have been deleted on the provider, or it belongs to a different account.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={onBack}>
-          <ArrowLeft aria-hidden="true" />
-          Back to the list
-        </Button>
-      </div>
-    );
-  }
-
   if (!conversation) {
     return (
-      <div className="hidden flex-1 flex-col items-center justify-center gap-3 bg-background px-6 text-center md:flex">
-        <span className="flex size-10 items-center justify-center rounded-xl border border-border bg-surface text-brand-600">
-          <Reply className="size-5" aria-hidden="true" />
-        </span>
-        <div>
-          <p className="text-sm font-medium text-foreground">Select a conversation</p>
-          <p className="mt-1 max-w-xs text-xs leading-relaxed text-muted-foreground">
-            Move with <kbd className="rounded border border-border bg-surface px-1 font-sans text-2xs">j</kbd>{" "}
-            /{" "}
-            <kbd className="rounded border border-border bg-surface px-1 font-sans text-2xs">k</kbd>, open with{" "}
-            <kbd className="rounded border border-border bg-surface px-1 font-sans text-2xs">Enter</kbd> — replies are one keypress away.
-          </p>
-        </div>
+      <div className="flex flex-1 items-center justify-center">
+        {missing ? (
+          <EmptyState
+            icon={MailQuestion}
+            title="This conversation isn't available"
+            description="It may have been deleted or moved, or its account was disconnected."
+            actions={
+              <Button variant="outline" size="sm" onClick={actions.onBack}>
+                Back to the list
+              </Button>
+            }
+          />
+        ) : (
+          <div className="text-center">
+            <p className="text-body text-muted-foreground">Select a conversation to read it</p>
+            <p className="mt-3 flex items-center justify-center gap-1.5 text-caption text-subtle-foreground">
+              <Kbd>J</Kbd>
+              <Kbd>K</Kbd> to move, <Kbd>Enter</Kbd> to open, <Kbd>?</Kbd> for all shortcuts
+            </p>
+          </div>
+        )}
       </div>
     );
   }
+  return <Reader conversation={conversation} panelOpen={panelOpen} actions={actions} />;
+}
 
-  const participantsLine = conversation.messages[0]
-    ? `${conversation.messages[0]!.from.name} → ${conversation.messages[0]!.to.map((participant) => participant.name).join(", ") || "you"}`
-    : "";
-
-  async function handleDelete() {
-    setDeleting(true);
-    const result = await deleteConversationAction(conversation!.id);
-    setDeleting(false);
-    setConfirmDelete(false);
-    toast({
-      title: result.ok ? "Conversation deleted" : "Delete failed",
-      description: result.message,
-      variant: result.ok ? "success" : "danger",
-    });
-    if (result.ok) onBack();
-  }
+function Reader({
+  conversation,
+  panelOpen,
+  actions,
+}: {
+  conversation: ConversationDetail;
+  panelOpen: boolean;
+  actions: ReaderActions;
+}) {
+  const { messages } = conversation;
+  const last = messages[messages.length - 1];
+  const canReplyAll = last ? last.to.length + last.cc.length > 1 : false;
+  const muted = conversation.priorityOverride === "mute";
+  const pinned = conversation.priorityOverride === "boost";
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col bg-background">
-      {/* Sticky toolbar */}
-      <div className="sticky top-0 z-10 flex h-12 shrink-0 items-center gap-0.5 border-b border-border bg-background/95 px-2 backdrop-blur sm:px-3">
-        <Button variant="ghost" size="icon-sm" aria-label="Back to list" className="md:hidden" onClick={onBack}>
+    <section aria-label={conversation.subject || "Conversation"} className="flex min-w-0 flex-1 flex-col">
+      <div className="flex h-12 shrink-0 items-center gap-0.5 border-b border-border px-2 sm:px-4" role="toolbar" aria-label="Conversation actions">
+        <Button variant="ghost" size="icon" className="md:hidden" aria-label="Back to the list" onClick={actions.onBack}>
           <ArrowLeft aria-hidden="true" />
         </Button>
-        <Tooltip content={conversation.isStarred ? "Remove star (s)" : "Star (s)"}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={conversation.isStarred ? "Remove star" : "Star"}
-            aria-pressed={conversation.isStarred}
-            className={conversation.isStarred ? "text-warning-600" : undefined}
-            onClick={() => onToggleStar(pseudoItem(conversation))}
-          >
-            <Star className={cn(conversation.isStarred && "fill-current")} aria-hidden="true" />
-          </Button>
-        </Tooltip>
-        <SnoozeMenu onSnooze={async (iso) => {
-          const result = await snoozeAction(conversation.id, iso);
-          toast({ title: result.ok ? "Snoozed" : "Couldn't snooze", description: result.message, variant: result.ok ? "success" : "danger" });
-          if (result.ok) onBack();
-        }} />
-        <Tooltip content={conversation.isArchived ? "Restore (e)" : "Archive (e)"}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label={conversation.isArchived ? "Restore conversation" : "Archive conversation"}
-            onClick={() => {
-              onArchive([conversation.id], !conversation.isArchived);
-              if (!conversation.isArchived) onBack();
-            }}
-          >
-            {conversation.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
-          </Button>
-        </Tooltip>
-        <Tooltip content="Mark unread (u)">
-          <Button
-            variant="ghost"
-            size="sm"
-            aria-label="Mark unread"
-            onClick={() => {
-              onMarkRead([conversation.id], false);
-              onBack();
-            }}
-          >
-            <MailCheck aria-hidden="true" />
-            <span className="hidden text-2xs font-medium sm:inline">Unread</span>
-          </Button>
-        </Tooltip>
-
-        <span className="ml-auto" />
-
-        <Button variant="outline" size="sm" onClick={() => onCompose("reply")}>
-          <Reply aria-hidden="true" />
-          Reply
-        </Button>
-        {((conversation.messages[conversation.messages.length - 1]?.to.length ?? 0) > 1) ? (
-          <Button variant="ghost" size="sm" onClick={() => onCompose("reply-all")} className="hidden lg:inline-flex">
-            <ReplyAll aria-hidden="true" />
-            Reply all
-          </Button>
-        ) : null}
-        <Button variant="ghost" size="icon-sm" aria-label="Forward (f)" onClick={() => onCompose("forward")}>
-          <Forward aria-hidden="true" />
-        </Button>
-
+        <ToolbarButton label={conversation.isArchived ? "Move to inbox" : "Archive"} shortcut="E" onClick={actions.onArchive}>
+          {conversation.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
+        </ToolbarButton>
+        <SnoozeMenu snoozedUntil={conversation.snoozedUntil} onSnooze={actions.onSnooze} />
+        <ToolbarButton label="Mark as unread" shortcut="U" onClick={actions.onUnread}>
+          <Mail aria-hidden="true" />
+        </ToolbarButton>
+        <ToolbarButton label={conversation.isStarred ? "Remove star" : "Star"} shortcut="S" pressed={conversation.isStarred} onClick={actions.onStar}>
+          <Star className={cn(conversation.isStarred && "fill-current text-warning-600")} aria-hidden="true" />
+        </ToolbarButton>
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon-sm" aria-label="More actions">
+            <Button variant="ghost" size="icon-sm" className="max-md:size-10" aria-label="More actions">
               <MoreHorizontal aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-60">
-            <DropdownMenuLabel>Priority</DropdownMenuLabel>
-            <DropdownMenuItem onClick={async () => {
-              await priorityOverrideAction(conversation.id, "boost");
-              toast({ title: "Pinned to Priority", variant: "success" });
-            }}>
-              <Flame aria-hidden="true" />
-              Always prioritize
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={async () => {
-              await priorityOverrideAction(conversation.id, "mute");
-              toast({ title: "Muted for priority", description: "It stays in All Inbox.", variant: "success" });
-            }}>
-              <BellOff aria-hidden="true" />
-              Never prioritize
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={async () => {
-              await priorityOverrideAction(conversation.id, null);
-              toast({ title: "Priority reset to automatic", variant: "success" });
-            }}>
-              Reset to automatic
+          <DropdownMenuContent align="start" className="w-60">
+            <DropdownMenuItem onSelect={() => actions.onCompose("forward")}>
+              <Forward aria-hidden="true" />
+              Forward
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel>Danger zone</DropdownMenuLabel>
-            <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}>
+            <DropdownMenuLabel>Priority</DropdownMenuLabel>
+            {pinned ? null : (
+              <DropdownMenuItem onSelect={() => actions.onPriority("boost")}>
+                <Flag aria-hidden="true" />
+                Always show in Priority
+              </DropdownMenuItem>
+            )}
+            {muted ? null : (
+              <DropdownMenuItem onSelect={() => actions.onPriority("mute")}>
+                <FlagOff aria-hidden="true" />
+                Keep out of Priority
+              </DropdownMenuItem>
+            )}
+            {pinned || muted ? (
+              <DropdownMenuItem onSelect={() => actions.onPriority(null)}>
+                <RotateCcw aria-hidden="true" />
+                Decide automatically
+              </DropdownMenuItem>
+            ) : null}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onSelect={actions.onDelete}>
               <Trash2 aria-hidden="true" />
-              Delete everywhere…
+              Delete
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
 
-        <Tooltip content={aiPanelOpen ? "Hide intelligence panel" : "Show intelligence panel"}>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            aria-label="Toggle intelligence panel"
-            className="xl:hidden"
-            onClick={onAiPanelToggle}
-          >
-            <Sparkles aria-hidden="true" />
-          </Button>
-        </Tooltip>
+        <span className="flex-1" />
+        <Button
+          variant={panelOpen ? "secondary" : "ghost"}
+          size="sm"
+          className="max-md:h-10"
+          aria-pressed={panelOpen}
+          onClick={actions.onTogglePanel}
+        >
+          <Sparkles className={cn(panelOpen && "text-brand-600")} aria-hidden="true" />
+          Insights
+        </Button>
       </div>
 
-      {/* Subject + explainable priority */}
-      <div className="shrink-0 border-b border-border px-4 py-4 sm:px-6">
-        <div className="flex flex-wrap items-center gap-2">
-          {conversation.isDevelopment ? (
-            <span className="rounded border border-warning-200 bg-warning-50 px-1.5 py-px text-[10px] font-semibold uppercase tracking-wide text-warning-700">
-              Dev
-            </span>
-          ) : null}
-          <span className="text-2xs font-medium uppercase tracking-wide text-subtle-foreground">
-            {conversation.accountEmailAddress}
-          </span>
-          {conversation.folder === "sent" ? (
-            <span className="text-2xs text-subtle-foreground">· Sent</span>
-          ) : null}
-        </div>
-        <h2 className="mt-1 text-lg font-semibold tracking-tight text-foreground">
-          {conversation.subject || "(no subject)"}
-        </h2>
-        {conversation.priorityReasons.length > 0 ? (
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {conversation.priorityOverride !== "mute" ? (
-              conversation.priorityReasons.slice(0, 3).map((reason) => (
-                <span
-                  key={reason.kind}
-                  className="inline-flex items-center gap-1 rounded-full border border-warning-200 bg-warning-50 px-2 py-0.5 text-2xs text-warning-700"
-                >
-                  <Flame className="size-2.5" aria-hidden="true" />
-                  {reason.detail}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-3xl px-4 pb-10 pt-5 sm:px-8 sm:pt-6">
+          <header>
+            <h1 className="text-balance break-words text-title-3 font-semibold tracking-tight text-foreground">
+              {conversation.subject || "(no subject)"}
+            </h1>
+            <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-caption text-subtle-foreground">
+              {conversation.isDevelopment ? <SampleTag /> : null}
+              <span className="min-w-0 truncate">{conversation.accountEmailAddress}</span>
+              {conversation.isArchived ? <span>Archived</span> : null}
+              {conversation.snoozedUntil ? (
+                <span>
+                  Snoozed until{" "}
+                  <LocalTime iso={conversation.snoozedUntil} options={{ weekday: "short", hour: "numeric", minute: "2-digit" }} />
                 </span>
-              ))
-            ) : (
-              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-surface px-2 py-0.5 text-2xs text-muted-foreground">
-                <BellOff className="size-2.5" aria-hidden="true" />
-                Muted — stays out of Priority
-              </span>
-            )}
+              ) : null}
+            </p>
+            <PriorityNote conversation={conversation} />
+          </header>
+
+          <ol className="mt-5 border-t border-border">
+            {messages.map((message, index) => (
+              <Message
+                key={message.id}
+                message={message}
+                ownerEmail={conversation.accountEmailAddress}
+                initiallyOpen={index === messages.length - 1}
+                onCompose={actions.onCompose}
+              />
+            ))}
+          </ol>
+
+          <div className="mt-6 flex flex-wrap gap-2">
+            <Button variant="outline" className="max-md:h-11 max-md:flex-1" onClick={() => actions.onCompose("reply")}>
+              <Reply aria-hidden="true" />
+              Reply
+            </Button>
+            {canReplyAll ? (
+              <Button variant="outline" className="max-md:h-11 max-md:flex-1" onClick={() => actions.onCompose("reply-all")}>
+                <ReplyAll aria-hidden="true" />
+                Reply all
+              </Button>
+            ) : null}
+            <Button variant="outline" className="max-md:h-11 max-md:flex-1" onClick={() => actions.onCompose("forward")}>
+              <Forward aria-hidden="true" />
+              Forward
+            </Button>
           </div>
-        ) : null}
+        </div>
       </div>
-
-      {/* Thread */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
-        <ol className="mx-auto max-w-3xl space-y-5">
-          {conversation.messages.map((message, index) => (
-            <MessageCard
-              key={message.id}
-              message={message}
-              isLast={index === conversation.messages.length - 1}
-              participantsLine={index === 0 ? participantsLine : undefined}
-            />
-          ))}
-        </ol>
-        <p className="mx-auto mt-6 max-w-3xl text-center text-2xs text-subtle-foreground">
-          {conversation.messages.length} message{conversation.messages.length === 1 ? "" : "s"}
-          {conversation.lastSyncAt
-            ? ` · synced ${new Date(conversation.lastSyncAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`
-            : ""}
-        </p>
-      </div>
-
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        tone="danger"
-        title="Delete this conversation?"
-        description="The conversation and its messages are removed from MeetingOS and from the connected account. This cannot be undone."
-        confirmLabel="Delete everywhere"
-        loading={deleting}
-        onConfirm={handleDelete}
-      />
-    </div>
+    </section>
   );
 }
 
-/* ─── Snooze ──────────────────────────────────────────────────────────────── */
-
-/* Snooze dates are computed at click time — render stays pure. */
-function snoozeLaterToday(): Date {
-  return new Date(Date.now() + 3 * 60 * 60 * 1000);
+/** Says why a conversation is in Priority, in the words of the rules that fired. */
+function PriorityNote({ conversation }: { conversation: ConversationDetail }) {
+  const { priorityOverride, priorityReasons } = conversation;
+  if (priorityOverride === "mute") {
+    return <p className="mt-2 text-caption text-muted-foreground">You keep this conversation out of Priority.</p>;
+  }
+  const text = [
+    ...(priorityOverride === "boost" ? ["You always show this in Priority"] : []),
+    ...priorityReasons.slice(0, 3).map((reason) => reason.detail),
+  ].join(" · ");
+  if (!text) return null;
+  return (
+    <p className="mt-2 flex items-start gap-1.5 text-caption text-warning-700">
+      <Flag className="mt-px size-3.5 shrink-0" aria-label="Priority:" />
+      {text}
+    </p>
+  );
 }
-function snoozeTomorrowAt9(): Date {
-  const tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  tomorrow.setHours(9, 0, 0, 0);
-  return tomorrow;
-}
-function snoozeNextMondayAt9(): Date {
-  const nextWeek = new Date();
-  nextWeek.setDate(nextWeek.getDate() + ((8 - nextWeek.getDay()) % 7 || 7));
-  nextWeek.setHours(9, 0, 0, 0);
-  return nextWeek;
+
+function ToolbarButton({
+  label,
+  shortcut,
+  pressed,
+  onClick,
+  children,
+}: {
+  label: string;
+  shortcut: string;
+  pressed?: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <Tooltip content={`${label} (${shortcut})`} side="bottom">
+      <Button variant="ghost" size="icon-sm" className="max-md:size-10" aria-label={label} aria-pressed={pressed} onClick={onClick}>
+        {children}
+      </Button>
+    </Tooltip>
+  );
 }
 
-function SnoozeMenu({ onSnooze }: { onSnooze: (iso: string | null) => void }) {
-  const options: { label: string; at: () => Date }[] = [
-    { label: "Later today", at: snoozeLaterToday },
-    { label: "Tomorrow, 9:00", at: snoozeTomorrowAt9 },
-    { label: "Next week, Monday 9:00", at: snoozeNextMondayAt9 },
-  ];
-
+function SnoozeMenu({ snoozedUntil, onSnooze }: { snoozedUntil: string | null; onSnooze: (untilIso: string | null) => void }) {
   return (
     <DropdownMenu>
-      <Tooltip content="Snooze">
-        <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon-sm" aria-label="Snooze conversation">
-            <CalendarClock aria-hidden="true" />
-          </Button>
-        </DropdownMenuTrigger>
-      </Tooltip>
-      <DropdownMenuContent align="start">
-        <DropdownMenuLabel>Snooze until</DropdownMenuLabel>
-        {options.map((option) => (
-          <DropdownMenuItem key={option.label} onClick={() => onSnooze(option.at().toISOString())}>
-            {option.label}
-            <span className="ml-auto text-2xs text-subtle-foreground">
-              {option.at().toLocaleDateString("en-US", { month: "short", day: "numeric" })}
-            </span>
-          </DropdownMenuItem>
-        ))}
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" size="icon-sm" className="max-md:size-10" aria-label="Snooze" title="Snooze">
+          <AlarmClock aria-hidden="true" />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-80 [&_[role=menuitem]]:whitespace-nowrap">
+        <DropdownMenuLabel>Bring back to the inbox</DropdownMenuLabel>
+        <SnoozeOptions onSnooze={onSnooze} />
+        {snoozedUntil ? (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onSelect={() => onSnooze(null)}>Return to the inbox now</DropdownMenuItem>
+          </>
+        ) : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );
 }
 
-/* ─── One message ─────────────────────────────────────────────────────────── */
+/** Mounted only while the menu is open, so the times are always current. */
+function SnoozeOptions({ onSnooze }: { onSnooze: (untilIso: string) => void }) {
+  const [presets] = React.useState(() => timePresets());
+  return presets.map(({ label, at }) => (
+    <DropdownMenuItem key={label} onSelect={() => onSnooze(at.toISOString())}>
+      {label}
+      <span className="ml-auto pl-4 text-caption text-subtle-foreground">{shortDateTime(at)}</span>
+    </DropdownMenuItem>
+  ));
+}
 
-function MessageCard({
+function Message({
   message,
-  isLast,
-  participantsLine,
+  ownerEmail,
+  initiallyOpen,
+  onCompose,
 }: {
   message: MessageView;
-  isLast: boolean;
-  participantsLine?: string;
+  ownerEmail: string;
+  initiallyOpen: boolean;
+  onCompose: ReaderActions["onCompose"];
 }) {
-  const [showQuoted, setShowQuoted] = React.useState(true);
-  const [imagesAllowed, setImagesAllowed] = React.useState(false);
-  const quotedLines = message.bodyPlain.split("\n").filter((line) => line.trimStart().startsWith(">"));
-  const hasQuoted = quotedLines.length > 0;
+  const [open, setOpen] = React.useState(initiallyOpen);
+  const contentId = `message-body-${message.id}`;
+  const sender = message.isFromOwner ? "You" : message.from.name || message.from.email;
+  const nameOf = (person: { name: string; email: string }) =>
+    person.email.toLowerCase() === ownerEmail.toLowerCase() ? "you" : person.name || person.email;
+  const files = message.attachments.filter((attachment) => !attachment.isInline);
+
+  // Insights link to the message a quote comes from.
+  React.useEffect(() => {
+    const reveal = (event: Event) => {
+      if ((event as CustomEvent<string>).detail === message.id) setOpen(true);
+    };
+    window.addEventListener("inbox:reveal-message", reveal);
+    return () => window.removeEventListener("inbox:reveal-message", reveal);
+  }, [message.id]);
 
   return (
-    <li className={cn("rounded-xl border bg-background", isLast ? "border-brand-200 shadow-xs" : "border-border")}>
-      <div className="flex items-start gap-3 px-4 pt-4">
-        <span
-          aria-hidden="true"
-          className={cn(
-            "flex size-8 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold",
-            message.isFromOwner ? "bg-brand-600 text-white" : "bg-surface-strong text-muted-foreground",
-          )}
-        >
-          {getInitials(message.from.name) || "?"}
-        </span>
+    <li id={`message-${message.id}`} className="scroll-mt-2 border-b border-border">
+      <div className="group/message relative flex items-start gap-3 py-3.5">
+        <PersonTrigger person={message.from.email} name={message.from.name || message.from.email} className="relative z-10 shrink-0 rounded-full"><Avatar name={message.from.name || message.from.email} aria-hidden="true" /></PersonTrigger>
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-baseline gap-x-2">
-            <p className="text-[13px] font-semibold text-foreground">{message.from.name}</p>
-            <span className="truncate text-2xs text-subtle-foreground">{message.from.email}</span>
-            <span className="ml-auto shrink-0 text-2xs tabular-nums text-subtle-foreground">
-              {new Date(message.sentAt).toLocaleString("en-US", {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-                hour: "numeric",
-                minute: "2-digit",
-              })}
-            </span>
+          <div className="flex items-baseline gap-2">
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-controls={contentId}
+              onClick={() => setOpen(!open)}
+              className="min-w-0 truncate text-left text-body font-semibold text-foreground outline-none after:absolute after:inset-0 after:rounded-lg focus-visible:after:ring-2 focus-visible:after:ring-brand-500/60"
+            >
+              {sender}
+            </button>
+            {open && !message.isFromOwner ? (
+              <span className="hidden min-w-0 truncate text-caption text-subtle-foreground sm:block">{message.from.email}</span>
+            ) : null}
+            <LocalTime
+              iso={message.sentAt}
+              options={{ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }}
+              className="ml-auto shrink-0 text-caption text-subtle-foreground"
+            />
           </div>
-          <p className="truncate text-2xs text-subtle-foreground">
-            {participantsLine ??
-              `to ${message.to.map((participant) => participant.name).join(", ") || "you"}${
-                message.cc.length > 0 ? ` · cc ${message.cc.map((participant) => participant.name).join(", ")}` : ""
-              }`}
+          <p className="truncate text-caption text-muted-foreground">
+            {open ? (
+              <>
+                to {message.to.length ? <Recipients people={message.to} nameOf={nameOf} /> : "undisclosed recipients"}
+                {message.cc.length ? <>, cc <Recipients people={message.cc} nameOf={nameOf} /></> : null}
+              </>
+            ) : message.snippet}
           </p>
         </div>
       </div>
-
-      <div className="px-4 pb-4 pt-3">
-        {message.bodyHtmlSanitized ? (
-          <MessageHtml
-            html={message.bodyHtmlSanitized}
-            attachments={message.attachments}
-            imagesAllowed={imagesAllowed}
-            onAllowImages={() => setImagesAllowed(true)}
-          />
-        ) : (
-          <>
-            <div className={cn("whitespace-pre-wrap text-[13px] leading-relaxed text-foreground", !showQuoted && "max-h-40 overflow-hidden")}>
-              {message.bodyPlain.split("\n").map((line, index) =>
-                line.trimStart().startsWith(">") ? (
-                  <span key={index} className="border-l-2 border-border pl-2 text-muted-foreground">
-                    {line.replace(/^\s*>\s?/, "")}
-                    {"\n"}
-                  </span>
-                ) : (
-                  <span key={index}>{line}</span>
-                ),
-              )}
-            </div>
-            {hasQuoted ? (
-              <button
-                type="button"
-                onClick={() => setShowQuoted((current) => !current)}
-                className="mt-2 inline-flex items-center gap-1 text-2xs font-medium text-brand-600 hover:text-brand-700"
-                aria-expanded={showQuoted}
-              >
-                <ChevronRight className={cn("size-3 transition-transform", showQuoted && "rotate-90")} aria-hidden="true" />
-                {showQuoted ? "Hide quoted history" : `Show quoted history (${quotedLines.length} lines)`}
-              </button>
-            ) : null}
-          </>
-        )}
-
-        {message.attachments.filter((attachment) => !attachment.isInline).length > 0 ? (
-          <ul className="mt-3 flex flex-wrap gap-2">
-            {message.attachments
-              .filter((attachment) => !attachment.isInline)
-              .map((attachment) => (
-                <li key={attachment.id}>
+      {open ? (
+        <div id={contentId} className="pb-6 sm:pl-11">
+          <MessageBody message={message} />
+          {files.length > 0 ? (
+            <ul aria-label="Attachments" className="mt-4 flex flex-wrap gap-2">
+              {files.map((file) => (
+                <li key={file.id}>
                   <a
-                    href={`/api/inbox/attachments/${attachment.id}`}
-                    className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-brand-300 hover:bg-brand-50"
+                    href={`/api/inbox/attachments/${file.id}`}
+                    download={file.filename}
+                    className="flex h-10 max-w-72 items-center gap-2.5 rounded-lg border border-border px-3 text-[13px] text-foreground transition-colors hover:border-border-strong hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
                   >
-                    <FileDown className="size-3.5 shrink-0 text-subtle-foreground" aria-hidden="true" />
-                    <span className="max-w-40 truncate">{attachment.filename}</span>
-                    <span className="text-2xs text-subtle-foreground">{formatBytes(attachment.sizeBytes)}</span>
+                    <Download className="size-4 shrink-0 text-subtle-foreground" aria-hidden="true" />
+                    <span className="min-w-0 truncate font-medium">{file.filename}</span>
+                    <span className="shrink-0 text-caption text-subtle-foreground">{formatBytes(file.sizeBytes)}</span>
                   </a>
                 </li>
               ))}
-          </ul>
-        ) : null}
-      </div>
+            </ul>
+          ) : null}
+          {initiallyOpen ? null : (
+            <Button variant="ghost" size="xs" className="mt-3" onClick={() => onCompose("reply", message.id)}>
+              <Reply aria-hidden="true" />
+              Reply to this message
+            </Button>
+          )}
+        </div>
+      ) : null}
     </li>
   );
 }
 
-/* ─── Sanitized HTML rendering with image consent ─────────────────────────── */
-
-function MessageHtml({
-  html,
-  attachments,
-  imagesAllowed,
-  onAllowImages,
-}: {
-  html: string;
-  attachments: MessageView["attachments"];
-  imagesAllowed: boolean;
-  onAllowImages: () => void;
-}) {
-  const externalImages = countExternalImages(html);
-
-  const rendered = React.useMemo(() => {
-    let output = html;
-    // cid: inline references resolve to the authorized attachment route.
-    for (const attachment of attachments) {
-      if (attachment.isInline && attachment.contentId) {
-        output = output.split(`src="cid:${attachment.contentId}"`).join(`src="/api/inbox/attachments/${attachment.id}?inline=1"`);
-      }
-    }
-    // External images are blocked until the reader allows them (tracking-pixel defense).
-    if (!imagesAllowed) {
-      output = output.replace(/(<img\s[^>]*?)src="(https?:[^"]*)"/g, '$1data-blocked-src="$2" src=""');
-    }
-    return output;
-  }, [html, attachments, imagesAllowed]);
-
-  return (
-    <div>
-      {externalImages > 0 && !imagesAllowed ? (
-        <button
-          type="button"
-          onClick={onAllowImages}
-          className="mb-3 inline-flex items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-2xs font-medium text-muted-foreground transition-colors hover:bg-surface-strong"
-        >
-          <ImageOff className="size-3.5" aria-hidden="true" />
-          {externalImages} external image{externalImages === 1 ? "" : "s"} blocked for privacy — load them
-        </button>
-      ) : null}
-      {/* content sanitized at ingest (server); scoped styles below neutralize layout tricks */}
-      <div
-        className="prose-inbox text-[13px] leading-relaxed text-foreground [&_a]:text-brand-600 [&_a]:underline [&_a]:underline-offset-2 [&_blockquote]:border-l-2 [&_blockquote]:border-border [&_blockquote]:pl-3 [&_blockquote]:text-muted-foreground [&_img]:max-w-full [&_img]:rounded-md [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-border [&_td]:p-1.5 [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-surface [&_pre]:p-3"
-        dangerouslySetInnerHTML={{ __html: rendered }}
-      />
-    </div>
-  );
-}
-
-function countExternalImages(html: string): number {
-  const matches = html.match(/<img\s[^>]*src="(https?:[^"]*)"/g);
-  return matches?.length ?? 0;
+/** Above the button that covers the header, so each name opens its own profile. */
+function Recipients({ people, nameOf }: { people: { name: string; email: string }[]; nameOf: (person: { name: string; email: string }) => string }) {
+  return people.map((person, index) => (
+    <React.Fragment key={`${person.email}-${index}`}>
+      {index > 0 ? ", " : null}
+      <PersonTrigger person={person.email} name={person.name || person.email} className="relative z-10 rounded underline-offset-2 hover:text-foreground hover:underline">{nameOf(person)}</PersonTrigger>
+    </React.Fragment>
+  ));
 }

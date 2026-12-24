@@ -1,34 +1,27 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
+import { loadPerson } from "@/lib/server/people/person";
+import { refuse, signedIn } from "@/lib/server/people/http";
+import { TIMELINE_EVENT_TYPES } from "@/lib/server/people/model";
 import { getRelationshipTimeline } from "@/lib/server/people/timeline";
-import { TIMELINE_EVENT_TYPES, type TimelineEventType } from "@/lib/server/people/model";
 
-/** Relationship timeline with event-type filters, date range and cursor pagination. */
+const dateOf = (value: string | null) => {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date : null;
+};
+
+/** History with one person: ?types=email,meeting&from=&to=&cursor= */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-timeline:${user.id}`, 60, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-  const { id } = await params;
-
-  const url = new URL(request.url);
-  const typesParam = (url.searchParams.get("types") ?? "")
-    .split(",")
-    .map((t) => t.trim())
-    .filter((t): t is TimelineEventType => (TIMELINE_EVENT_TYPES as readonly string[]).includes(t));
-  const fromParam = url.searchParams.get("from");
-  const toParam = url.searchParams.get("to");
-  const before = url.searchParams.get("before");
-  const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "30", 10) || 30;
-
-  const page = await getRelationshipTimeline(user, id, {
-    types: typesParam.length ? typesParam : undefined,
-    from: fromParam ? new Date(fromParam) : null,
-    to: toParam ? new Date(toParam) : null,
-    before,
-    limit: limitParam,
+  const { user, denied } = await signedIn("people-timeline", 90);
+  if (denied) return denied;
+  const subject = await loadPerson(user, decodeURIComponent((await params).id));
+  if (!subject) return refuse(404, "Contact not found.", "not-found");
+  const query = new URL(request.url).searchParams;
+  const asked = (query.get("types") ?? "").split(",");
+  const page = await getRelationshipTimeline(user, subject, {
+    types: TIMELINE_EVENT_TYPES.filter((type) => asked.includes(type)),
+    from: dateOf(query.get("from")),
+    to: dateOf(query.get("to")),
+    cursor: query.get("cursor"),
   });
-  if (!page) return NextResponse.json({ ok: false, message: "Contact not found." }, { status: 404 });
   return NextResponse.json({ ok: true, ...page });
 }

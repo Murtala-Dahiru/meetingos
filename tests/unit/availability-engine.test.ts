@@ -77,7 +77,6 @@ describe("computeSlots", () => {
         {
           startUtc: new Date("2027-03-08T15:00:00Z"),
           endUtc: new Date("2027-03-08T15:30:00Z"),
-          title: "Team standup",
         },
       ],
       durationMinutes: 30,
@@ -118,8 +117,20 @@ describe("computeSlots", () => {
       nowUtc: NOW,
       days: 1,
     });
-    // One booking exists today → only one more slot is offered.
-    expect(slots).toHaveLength(1);
+    // One of two bookings is taken: the day stays open, with every free start.
+    expect(slots.length).toBeGreaterThan(1);
+
+    const full = computeSlots({
+      profile: { ...baseProfile, dailyBookingLimit: 2 },
+      rules: WEEKDAYS_9_TO_17,
+      exceptions: [],
+      busy: [],
+      existingBookingStarts: [new Date("2027-03-08T15:00:00Z"), new Date("2027-03-08T18:00:00Z")],
+      durationMinutes: 30,
+      nowUtc: NOW,
+      days: 1,
+    });
+    expect(full).toHaveLength(0);
   });
 
   it("supports overnight windows crossing midnight", () => {
@@ -227,11 +238,11 @@ describe("isSlotAvailable", () => {
       { startUtc: new Date("2027-03-08T15:00:00Z"), endUtc: new Date("2027-03-08T15:30:00Z") },
       {
         ...shared,
-        busy: [{ startUtc: new Date("2027-03-08T15:00:00Z"), endUtc: new Date("2027-03-08T15:30:00Z"), title: "Client call" }],
+        busy: [{ startUtc: new Date("2027-03-08T15:00:00Z"), endUtc: new Date("2027-03-08T15:30:00Z") }],
       },
     );
     expect(conflicted).toMatchObject({ ok: false });
-    if (!conflicted.ok) expect(conflicted.reason).toContain("Client call");
+    if (!conflicted.ok) expect(conflicted.code).toBe("busy");
 
     const outside = isSlotAvailable(
       { startUtc: new Date("2027-03-08T12:00:00Z"), endUtc: new Date("2027-03-08T12:30:00Z") }, // 07:00 local

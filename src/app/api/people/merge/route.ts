@@ -1,64 +1,32 @@
-import { NextResponse } from "next/server";
 import { z } from "zod";
-import { prisma } from "@/lib/server/db";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
-import { findDuplicateSuggestions, listMergeHistory } from "@/lib/server/people/duplicates";
+import { dismissDuplicate, executeMerge, previewMerge, revertMerge } from "@/lib/server/people/duplicates";
+import { readBody, reply, signedIn } from "@/lib/server/people/http";
 
-/**
- * Duplicate detection + merge preview/execute/revert + history. Merging is
- * always manual and confirmed; every merge is snapshotted and reversible.
- */
-
-const mergeSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("preview"), survivorId: z.string(), mergedId: z.string() }),
-  z.object({ action: z.literal("execute"), survivorId: z.string(), mergedId: z.string() }),
-  z.object({ action: z.literal("revert"), mergeRecordId: z.string() }),
+const id = z.string().min(1).max(64);
+const pair = { survivorId: id, mergedId: id };
+const side = z.enum(["survivor", "merged"]).optional();
+const schema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("preview"), ...pair }),
+  z.object({ action: z.literal("execute"), ...pair, choices: z.object({ name: side, title: side, phone: side, location: side, website: side }).default({}) }),
+  z.object({ action: z.literal("dismiss"), ...pair }),
+  z.object({ action: z.literal("revert"), mergeId: id }),
 ]);
 
-export async function GET() {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const [suggestions, history] = await Promise.all([
-    findDuplicateSuggestions(user.id),
-    listMergeHistory(user.id),
-  ]);
-  return NextResponse.json({ ok: true, suggestions, history });
-}
-
+/** Looks at, makes or undoes a merge. Nothing here runs without a person asking. */
 export async function POST(request: Request) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-merge:${user.id}`, 20, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-
-  const parsed = mergeSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) return NextResponse.json({ ok: false, message: "Invalid request." }, { status: 400 });
-
-  if (parsed.data.action === "revert") {
-    const { revertMerge } = await import("@/lib/server/people/duplicates");
-    const result = await revertMerge(user.id, parsed.data.mergeRecordId);
-    if (!result.ok) return NextResponse.json(result, { status: result.code === "not-found" ? 404 : 400 });
-    return NextResponse.json({ ok: true });
+  const { user, denied } = await signedIn("people-merge", 40);
+  if (denied) return denied;
+  const body = await readBody(request, schema);
+  if (body.denied) return body.denied;
+  const input = body.data;
+  switch (input.action) {
+    case "preview":
+      return reply(await previewMerge(user.id, input.survivorId, input.mergedId));
+    case "execute":
+      return reply(await executeMerge(user.id, input.survivorId, input.mergedId, input.choices));
+    case "dismiss":
+      return reply(await dismissDuplicate(user.id, input.survivorId, input.mergedId));
+    case "revert":
+      return reply(await revertMerge(user.id, input.mergeId));
   }
-
-  const { survivorId, mergedId } = parsed.data;
-  // Both contacts must belong to the user.
-  const contacts = await prisma.contact.findMany({
-    where: { id: { in: [survivorId, mergedId] }, userId: user.id },
-    select: { id: true },
-  });
-  if (contacts.length !== 2) return NextResponse.json({ ok: false, message: "Contacts not found." }, { status: 404 });
-
-  if (parsed.data.action === "preview") {
-    const { previewMerge } = await import("@/lib/server/people/duplicates");
-    const preview = await previewMerge(user.id, survivorId, mergedId);
-    if (!preview) return NextResponse.json({ ok: false, message: "Preview unavailable." }, { status: 400 });
-    return NextResponse.json({ ok: true, preview });
-  }
-
-  const { executeMerge } = await import("@/lib/server/people/duplicates");
-  const result = await executeMerge(user.id, survivorId, mergedId);
-  if (!result.ok) return NextResponse.json(result, { status: result.code === "not-found" ? 404 : 400 });
-  return NextResponse.json({ ok: true, mergeRecordId: result.mergeRecordId });
 }

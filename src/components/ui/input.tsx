@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
  * stays accessible and single-sourced.
  */
 export const inputControlClass =
-  "w-full rounded-lg border border-border-strong bg-background text-sm text-foreground shadow-xs transition-[border-color,box-shadow] duration-150 placeholder:text-subtle-foreground hover:border-muted-foreground/40 focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand-500/15 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface disabled:text-subtle-foreground aria-[invalid=true]:border-danger-600 aria-[invalid=true]:focus-visible:border-danger-600 aria-[invalid=true]:focus-visible:ring-danger-500/15";
+  "w-full rounded-lg border border-border-strong bg-background text-sm text-foreground transition-[border-color,box-shadow] duration-150 placeholder:text-subtle-foreground hover:border-subtle-foreground/50 focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-brand-500/20 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface disabled:text-subtle-foreground aria-[invalid=true]:border-danger-600 aria-[invalid=true]:focus-visible:border-danger-600 aria-[invalid=true]:focus-visible:ring-danger-500/15";
 
 interface InputProps extends React.ComponentPropsWithRef<"input"> {
   leadingIcon?: React.ReactNode;

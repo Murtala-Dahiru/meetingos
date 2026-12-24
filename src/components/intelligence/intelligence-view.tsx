@@ -1,30 +1,34 @@
 "use client";
 
+import { AiPreferenceSettings } from "@/components/settings/ai-preferences";
+import { SettingsStatus } from "@/components/settings/ui";
 import * as React from "react";
 import {
   Activity,
-  Brain,
   Database,
   FileText,
   Plug,
   RefreshCw,
   Search,
-  Settings2,
   ShieldCheck,
   Sparkles,
   Trash2,
   TriangleAlert,
+  History,
+  MessageSquareText,
+  Search as SearchIcon,
+  SlidersHorizontal,
 } from "lucide-react";
-import { PageContainer, PageHeader } from "@/components/app/page-header";
+import { PersonTrigger } from "@/components/people/person-popover";
+import { personOfHref } from "@/lib/people/identity";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
-import { SegmentedControl } from "@/components/ui/segmented";
-import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { LocalTime } from "@/components/ui/local-time";
 import { useToast } from "@/components/ui/toast";
 import { CopilotChat } from "@/components/intelligence/copilot-chat";
 import {
@@ -32,6 +36,7 @@ import {
   formatDateLabel,
   type SearchHit,
 } from "@/lib/ai/client";
+import { showTime } from "@/lib/display-clock";
 import { cn } from "@/lib/utils";
 
 /**
@@ -54,41 +59,60 @@ interface PreferencesData {
   memoryEnabled: boolean;
 }
 
+const INTEL_TOOLS = [
+  { value: "ask", label: "Ask", icon: MessageSquareText },
+  { value: "search", label: "Search records", icon: SearchIcon },
+  { value: "memory", label: "Connected memory", icon: Database },
+  { value: "activity", label: "Activity", icon: History },
+  { value: "settings", label: "Preferences", icon: SlidersHorizontal },
+] as const;
+
+/**
+ * Intelligence — a research workspace, not a chat page. Left: the tools
+ * (ask, search, memory, activity, preferences). Centre: the work. For Ask, a
+ * right-hand grounding panel shows exactly what answers can draw on, from the
+ * live memory index — so trust is visible, not claimed.
+ */
 export function IntelligenceView() {
   return (
-    <PageContainer>
-      <PageHeader
-        title="Intelligence"
-        description="Ask MeetingOS anything about your work — answers are grounded in your authorized records, with citations."
-      />
-      <div className="mt-6 flex flex-1 flex-col overflow-hidden">
-        <Tabs defaultValue="ask" className="flex min-h-0 flex-1 flex-col">
-          <TabsList>
-            <TabsTrigger value="ask">Ask MeetingOS</TabsTrigger>
-            <TabsTrigger value="search">Search</TabsTrigger>
-            <TabsTrigger value="memory">Connected memory</TabsTrigger>
-            <TabsTrigger value="activity">Activity</TabsTrigger>
-            <TabsTrigger value="settings">Settings</TabsTrigger>
-          </TabsList>
+    <Tabs defaultValue="ask" orientation="vertical" className="flex min-h-[calc(100svh-var(--chrome-h)-3.5rem)] flex-col md:min-h-[calc(100svh-var(--chrome-h))] lg:flex-row">
+      <aside className="shrink-0 border-b px-4 pb-3 pt-5 lg:w-60 lg:border-b-0 lg:border-r lg:px-3">
+        <div className="px-2.5">
+          <h1 className="text-title-3 font-semibold text-foreground">Intelligence</h1>
+          <p className="mt-0.5 text-caption text-muted-foreground">Grounded in records you can access.</p>
+        </div>
+        <TabsList className="mt-4 flex w-full flex-row items-stretch gap-0.5 overflow-x-auto border-b-0 [scrollbar-width:none] lg:flex-col lg:overflow-visible">
+          {INTEL_TOOLS.map((tool) => (
+            <TabsTrigger
+              key={tool.value}
+              value={tool.value}
+              className="h-8 shrink-0 justify-start gap-2.5 rounded-md px-2.5 py-0 text-[13px] after:hidden data-[state=active]:bg-surface-strong data-[state=active]:text-foreground [&_svg]:text-subtle-foreground data-[state=active]:[&_svg]:text-brand-600"
+            >
+              <tool.icon aria-hidden="true" />
+              {tool.label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </aside>
 
-          <TabsContent value="ask" className="min-h-0 flex-1">
-            <AskPanel />
-          </TabsContent>
-          <TabsContent value="search" className="min-h-0 flex-1">
-            <SearchPanel />
-          </TabsContent>
-          <TabsContent value="memory" className="min-h-0 flex-1">
-            <MemoryPanel />
-          </TabsContent>
-          <TabsContent value="activity" className="min-h-0 flex-1">
-            <ActivityPanel />
-          </TabsContent>
-          <TabsContent value="settings" className="min-h-0 flex-1">
-            <SettingsPanel />
-          </TabsContent>
-        </Tabs>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <TabsContent value="ask" className="mt-0 flex min-h-0 flex-1">
+          <AskPanel />
+        </TabsContent>
+        <TabsContent value="search" className="mt-0 min-h-0 flex-1 px-4 py-5 sm:px-6 lg:px-8">
+          <SearchPanel />
+        </TabsContent>
+        <TabsContent value="memory" className="mt-0 min-h-0 flex-1 px-4 py-5 sm:px-6 lg:px-8">
+          <MemoryPanel />
+        </TabsContent>
+        <TabsContent value="activity" className="mt-0 min-h-0 flex-1 px-4 py-5 sm:px-6 lg:px-8">
+          <ActivityPanel />
+        </TabsContent>
+        <TabsContent value="settings" className="mt-0 min-h-0 flex-1 px-4 py-5 sm:px-6 lg:px-8">
+          <SettingsPanel />
+        </TabsContent>
       </div>
-    </PageContainer>
+    </Tabs>
   );
 }
 
@@ -96,14 +120,85 @@ export function IntelligenceView() {
 
 function AskPanel() {
   const [conversationId, setConversationId] = React.useState<string | null>(null);
+  const [status, setStatus] = React.useState<MemoryStatusData | null>(null);
+  const [memoryEnabled, setMemoryEnabled] = React.useState<boolean | null>(null);
+  const [providerAvailable, setProviderAvailable] = React.useState<boolean | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    void fetch("/api/ai/memory")
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!active || !data?.ok) return;
+        setStatus(data.status);
+        setMemoryEnabled(data.memoryEnabled);
+        setProviderAvailable(data.providerAvailable);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const sources = status ? Object.entries(status.bySource).sort((a, b) => b[1] - a[1]) : [];
+
   return (
-    <Card className="flex h-[calc(100svh-16rem)] min-h-[28rem] flex-col overflow-hidden p-0">
-      <CopilotChat
-        context={{ contextType: "global", contextId: null, label: "all your records" }}
-        conversationId={conversationId}
-        onConversationIdChange={setConversationId}
-      />
-    </Card>
+    <div className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] xl:grid-cols-[minmax(0,1fr)_300px]">
+      <div className="flex h-[calc(100svh-var(--chrome-h)-8rem)] min-h-[20rem] max-md:h-[calc(100svh-var(--chrome-h)-11.5rem)] flex-col lg:h-[calc(100svh-var(--chrome-h)-1px)] lg:min-h-[28rem]">
+        <CopilotChat
+          context={{ contextType: "global", contextId: null, label: "all your records" }}
+          conversationId={conversationId}
+          onConversationIdChange={setConversationId}
+        />
+      </div>
+
+      <aside aria-label="What answers are grounded in" className="hidden border-l px-5 py-5 xl:block">
+        <h2 className="text-[13px] font-semibold text-foreground">Grounding</h2>
+        <p className="mt-1 text-caption text-muted-foreground">
+          Answers cite these records. Anything outside them is reported as unknown.
+        </p>
+
+        <div className="mt-4 space-y-1">
+          {status === null ? (
+            <div className="space-y-2" role="status" aria-label="Loading sources">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="h-5 animate-pulse rounded bg-surface-strong/70" />
+              ))}
+            </div>
+          ) : sources.length === 0 ? (
+            <p className="text-[13px] text-muted-foreground">
+              Nothing indexed yet. The index builds automatically the first time you ask.
+            </p>
+          ) : (
+            <dl className="space-y-1">{sources.map(([type, count]) => (
+              <div key={type} className="flex items-center justify-between gap-3 py-1 text-[13px]">
+                <dt className="text-foreground">{labelFor(type)}</dt>
+                <dd className="tabular-nums text-muted-foreground">{count}</dd>
+              </div>
+            ))}</dl>
+          )}
+        </div>
+
+        <div className="mt-5 space-y-2 border-t pt-4 text-caption text-muted-foreground">
+          <p className="flex items-center gap-2">
+            <span className={cn("size-1.5 rounded-full", memoryEnabled === false ? "bg-warning-500" : "bg-success-500")} aria-hidden="true" />
+            {memoryEnabled === false ? "Memory is off — answers use live records only" : "Memory on"}
+          </p>
+          {providerAvailable === false ? (
+            <p className="flex items-center gap-2">
+              <span className="size-1.5 rounded-full bg-warning-500" aria-hidden="true" />
+              AI provider not configured on this server
+            </p>
+          ) : null}
+          {status?.lastIndexedAt ? (
+            <p>
+              Last indexed{" "}
+              <LocalTime iso={status.lastIndexedAt} options={{ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }} />
+            </p>
+          ) : null}
+        </div>
+      </aside>
+    </div>
   );
 }
 
@@ -250,12 +345,13 @@ function SearchPanel() {
                         <span className="text-xs text-subtle-foreground">{formatDateLabel(hit.dateIso)}</span>
                       )}
                     </div>
-                    <a
-                      href={hit.url}
-                      className="mt-1.5 block text-sm font-medium text-foreground hover:text-brand-700 hover:underline"
-                    >
-                      {hit.title}
-                    </a>
+                    {personOfHref(hit.url) ? (
+                      <PersonTrigger person={personOfHref(hit.url)!} name={hit.title} className="mt-1.5 block text-sm font-medium text-foreground hover:text-brand-700 hover:underline">{hit.title}</PersonTrigger>
+                    ) : (
+                      <a href={hit.url} className="mt-1.5 block text-sm font-medium text-foreground hover:text-brand-700 hover:underline">
+                        {hit.title}
+                      </a>
+                    )}
                     {hit.excerpt && (
                       <p className="mt-1 line-clamp-3 text-sm leading-relaxed text-muted-foreground">
                         {hit.excerpt}
@@ -415,7 +511,7 @@ function MemoryPanel() {
                   <RefreshCw className={busy ? "animate-spin" : ""} aria-hidden="true" />
                   Rebuild index
                 </Button>
-                <Button variant="ghost" size="sm" className="text-danger-600" onClick={() => setConfirmWipe(true)} disabled={busy || status.total === 0}>
+                <Button variant="ghost" size="sm" className="text-danger-700" onClick={() => setConfirmWipe(true)} disabled={busy || status.total === 0}>
                   <Trash2 aria-hidden="true" />
                   Clear memory
                 </Button>
@@ -534,7 +630,7 @@ function ActivityPanel() {
                       )}
                     </p>
                     <p className="mt-0.5 text-xs text-subtle-foreground">
-                      {new Date(item.createdAt).toLocaleString()}
+                      {showTime(item.createdAt, { dateStyle: "medium", timeStyle: "short" })}
                     </p>
                   </div>
                 </li>
@@ -571,134 +667,16 @@ function actionLabel(action: string): string {
 
 /* ─── Settings ─────────────────────────────────────────────────────────────── */
 
+/** The same controls as in Settings, on the same record. */
 function SettingsPanel() {
   const [prefs, setPrefs] = React.useState<PreferencesData | null>(null);
-  const [busy, setBusy] = React.useState(false);
-  const { toast } = useToast();
-
-  const load = React.useCallback(async () => {
-    const response = await fetch("/api/ai/preferences").catch(() => null);
-    if (!response?.ok) return;
-    const data = await response.json();
-    if (data.ok) setPrefs(data.preferences);
-  }, []);
-
+  const [failed, setFailed] = React.useState(false);
   React.useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- fetch-on-mount data loading
-    void load();
-  }, [load]);
-
-  const update = async (patch: Partial<PreferencesData>) => {
-    if (!prefs || busy) return;
-    setBusy(true);
-    try {
-      const response = await fetch("/api/ai/preferences", {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-      const data = await response.json();
-      if (data.ok) setPrefs(data.preferences);
-      else toast({ title: "Could not save", description: data.message, variant: "danger" });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!prefs) {
-    return <p className="text-sm text-muted-foreground">Loading…</p>;
-  }
-
-  return (
-    <div className="grid max-w-3xl gap-4 lg:grid-cols-2">
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Settings2 className="size-4 text-brand-500" aria-hidden="true" />
-            Response style
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-5">
-          <div>
-            <p className="text-sm font-medium text-foreground">Answer length</p>
-            <p className="mb-2 text-xs text-muted-foreground">How detailed Copilot answers should be.</p>
-            <SegmentedControl
-              value={prefs.responseLength}
-              onValueChange={(value) => update({ responseLength: value })}
-              options={[
-                { value: "concise", label: "Concise" },
-                { value: "standard", label: "Standard" },
-                { value: "detailed", label: "Detailed" },
-              ]}
-            />
-          </div>
-          <div>
-            <p className="text-sm font-medium text-foreground">Briefing style</p>
-            <p className="mb-2 text-xs text-muted-foreground">How meeting briefs and summaries are formatted.</p>
-            <SegmentedControl
-              value={prefs.briefingStyle}
-              onValueChange={(value) => update({ briefingStyle: value })}
-              options={[
-                { value: "bullets", label: "Bullets" },
-                { value: "hybrid", label: "Hybrid" },
-                { value: "narrative", label: "Narrative" },
-              ]}
-            />
-          </div>
-          <div>
-            <p className="text-sm font-medium text-foreground">Language</p>
-            <p className="mb-2 text-xs text-muted-foreground">Copilot writes in this language.</p>
-            <SegmentedControl
-              value={prefs.language}
-              onValueChange={(value) => update({ language: value })}
-              options={[
-                { value: "en", label: "English" },
-                { value: "de", label: "Deutsch" },
-                { value: "fr", label: "Français" },
-                { value: "es", label: "Español" },
-                { value: "zh", label: "中文" },
-              ]}
-            />
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Brain className="size-4 text-brand-500" aria-hidden="true" />
-            Memory
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-4">
-          <label className="flex items-start justify-between gap-4">
-            <span>
-              <span className="block text-sm font-medium text-foreground">Connected memory</span>
-              <span className="block text-xs leading-relaxed text-muted-foreground">
-                When off, nothing is indexed and the Copilot cannot retrieve your records —
-                it will say what is missing instead of searching.
-              </span>
-            </span>
-            <Switch
-              checked={prefs.memoryEnabled}
-              onCheckedChange={(checked) => update({ memoryEnabled: checked })}
-              aria-label="Toggle connected memory"
-            />
-          </label>
-          <div className="rounded-lg border bg-surface px-3 py-2.5 text-xs leading-relaxed text-muted-foreground">
-            <p className="font-medium text-foreground">Data handling</p>
-            <p className="mt-1">
-              AI requests carry only the retrieved excerpts needed to answer — never your whole
-              workspace. Requests run server-side through the configured provider gateway; provider
-              keys never reach the browser.
-            </p>
-          </div>
-          <p className="text-xs text-subtle-foreground">
-            Preferences are explicit settings only — MeetingOS does not infer personal
-            characteristics, and one organization&apos;s data never personalizes another&apos;s experience.
-          </p>
-        </CardContent>
-      </Card>
-    </div>
-  );
+    void fetch("/api/ai/preferences")
+      .then((response) => response.json())
+      .then((data: { ok: boolean; preferences: PreferencesData }) => (data.ok ? setPrefs(data.preferences) : setFailed(true)))
+      .catch(() => setFailed(true));
+  }, []);
+  if (!prefs) return <p className="text-sm text-muted-foreground">{failed ? "Your preferences can't be loaded. Try again in a moment." : "Loading…"}</p>;
+  return <div className="max-w-3xl space-y-10"><AiPreferenceSettings initial={prefs} /><SettingsStatus /></div>;
 }

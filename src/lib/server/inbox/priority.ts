@@ -1,5 +1,6 @@
 import { prisma } from "@/lib/server/db";
 import { PRIORITY_THRESHOLD, type PrioritySignalKind } from "@/lib/inbox/model";
+import { findDeadlinePhrase } from "@/lib/server/inbox/deadlines";
 
 /**
  * Explainable priority engine (Part 4.2) — deterministic rules, no model
@@ -46,12 +47,6 @@ const WEIGHTS: Record<PrioritySignalKind, number> = {
   "user-mute": 0,
 };
 
-/* Bounded date-phrase detectors — documented heuristics, unit-tested. */
-const WEEKDAY_DEADLINE = /\bby (monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b/i;
-const MONTH_DAY_DEADLINE = /\bby (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s?\d{1,2}\b/i;
-const RELATIVE_DEADLINE = /\bby (noon|tomorrow|end of (?:day|week|month)|eod|eow)\b/i;
-const DUE_PHRASE = /\b(?:due|deadline) (?:is )?(?:on )?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|the \d{1,2}(?:st|nd|rd|th)?)\b/i;
-
 const REQUEST_PATTERNS = [
   /\b(?:could you|can you|would you|please)\b[^\n.!?]{0,120}?\b(send|share|confirm|complete|review|fill|return|provide|sign|update|let me know)\b/i,
   /\b(?:send|share|confirm|complete|review|fill|return|provide|sign|update)\b[^\n.!?]{0,80}?\b(?:this week|by \w+|today|asap)\b/i,
@@ -67,14 +62,6 @@ function daysBetween(a: Date, b: Date): number {
 function trimFragment(text: string, maxLength = 90): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
   return collapsed.length <= maxLength ? collapsed : `${collapsed.slice(0, maxLength - 1)}…`;
-}
-
-function extractDeadlinePhrase(body: string): string | null {
-  for (const pattern of [WEEKDAY_DEADLINE, MONTH_DAY_DEADLINE, RELATIVE_DEADLINE, DUE_PHRASE]) {
-    const match = body.match(pattern);
-    if (match) return match[0];
-  }
-  return null;
 }
 
 /** Deterministic analysis of one conversation. Pure — no I/O, unit-tested. */
@@ -108,7 +95,7 @@ export function analyzePriority(input: PriorityAnalysisInput): PrioritySignalDra
 
   /* Explicit deadline in the latest counterparty message. */
   if (lastFromCounterparty && !ownerRepliedAfter(lastFromCounterparty)) {
-    const phrase = extractDeadlinePhrase(lastFromCounterparty.bodyPlain);
+    const phrase = findDeadlinePhrase(lastFromCounterparty.bodyPlain);
     if (phrase) {
       signals.push({
         kind: "explicit-deadline",
@@ -191,55 +178,67 @@ export function isPriorityScore(score: number): boolean {
 }
 
 /**
- * Recomputes and persists signals for the given conversations (called by the
- * sync engine after changes, and after user overrides).
+ * Recomputes and stores signals and scores for the given conversations.
+ * Starred contacts are read per owner: one user's preferences never affect
+ * another user's mail.
  */
 export async function recomputePriority(conversationIds: string[]): Promise<void> {
-  const conversationIdsUnique = [...new Set(conversationIds)];
-  if (conversationIdsUnique.length === 0) return;
+  const ids = [...new Set(conversationIds)];
+  if (ids.length === 0) return;
 
   const conversations = await prisma.conversation.findMany({
-    where: { id: { in: conversationIdsUnique } },
-    include: {
+    where: { id: { in: ids } },
+    select: {
+      id: true,
+      userId: true,
+      senderEmail: true,
+      senderName: true,
+      hasAttachments: true,
       messages: {
         orderBy: { sentAt: "asc" },
-        include: { participants: true },
+        select: {
+          sentAt: true,
+          isFromOwner: true,
+          bodyPlain: true,
+          participants: { where: { role: "from" }, select: { name: true } },
+        },
       },
     },
   });
-
-  const starredContacts = await prisma.contact.findMany({
-    where: { isStarred: true },
-    select: { emailAddress: true },
+  const starred = await prisma.contact.findMany({
+    where: { isStarred: true, userId: { in: [...new Set(conversations.map((item) => item.userId))] } },
+    select: { userId: true, emailAddress: true },
   });
-  const starredEmails = starredContacts.map((contact) => contact.emailAddress.toLowerCase());
 
+  const rows: { conversationId: string; kind: string; weight: number; detail: string }[] = [];
+  const byScore = new Map<number, string[]>();
   for (const conversation of conversations) {
-    const analysis = analyzePriority({
+    const signals = analyzePriority({
       messages: conversation.messages.map((message) => ({
         sentAt: message.sentAt,
         isFromOwner: message.isFromOwner,
-        fromName:
-          message.participants.find((participant) => participant.role === "from")?.name ??
-          "Sender",
+        fromName: message.participants[0]?.name ?? "Sender",
         bodyPlain: message.bodyPlain,
       })),
       counterpartyEmail: conversation.senderEmail,
       counterpartyName: conversation.senderName,
-      starredContactEmails: starredEmails,
+      starredContactEmails: starred
+        .filter((contact) => contact.userId === conversation.userId)
+        .map((contact) => contact.emailAddress.toLowerCase()),
       hasAttachments: conversation.hasAttachments,
     });
-
-    await prisma.prioritySignal.deleteMany({ where: { conversationId: conversation.id } });
-    if (analysis.length > 0) {
-      await prisma.prioritySignal.createMany({
-        data: analysis.map((signal) => ({
-          conversationId: conversation.id,
-          kind: signal.kind,
-          weight: signal.weight,
-          detail: signal.detail,
-        })),
-      });
+    for (const signal of signals) {
+      rows.push({ conversationId: conversation.id, kind: signal.kind, weight: signal.weight, detail: signal.detail });
     }
+    const score = scoreSignals(signals);
+    byScore.set(score, [...(byScore.get(score) ?? []), conversation.id]);
   }
+
+  await prisma.$transaction([
+    prisma.prioritySignal.deleteMany({ where: { conversationId: { in: ids } } }),
+    ...(rows.length ? [prisma.prioritySignal.createMany({ data: rows })] : []),
+    ...[...byScore].map(([score, scoreIds]) =>
+      prisma.conversation.updateMany({ where: { id: { in: scoreIds } }, data: { priorityScore: score } }),
+    ),
+  ]);
 }

@@ -1,100 +1,67 @@
+import type { WorkspaceSseEvent } from "@/lib/workspace/protocol";
+
 /**
- * The workspace event bus — the real-time backbone of the Live Room.
+ * Live delivery of workspace changes to everyone who has the meeting open.
  *
- * One in-process bus per meeting: accepted ops and presence relays are
- * published here and streamed to every connected participant over SSE
- * (`/api/meetings/[id]/workspace/events`). Each event carries a monotonic
- * `seq` so reconnecting clients can replay exactly what they missed from a
- * bounded in-memory ring buffer before continuing live.
- *
- * Design notes:
- * - Durable state lives ONLY in the database; the bus is acceleration, not
- *   storage. A server restart costs a reconnect + one snapshot refetch.
- * - High-frequency traffic (cursor movement) flows only through the bus —
- *   never through database writes.
- * - Single-process dev server, so a module-level map is the right scope.
+ * The database holds the state; this only carries news of it. A browser that
+ * (re)connects loads the workspace once and then follows the stream, so
+ * nothing is replayed. It lives in one server process: running several needs
+ * a shared channel (Postgres LISTEN/NOTIFY or Redis) behind these functions.
  */
 
-import type {
-  WorkspaceOpEvent,
-  WorkspacePresenceEvent,
-  WorkspaceSseEvent,
-} from "@/lib/workspace/protocol";
+type Unsequenced<T> = T extends unknown ? Omit<T, "seq" | "ts"> : never;
+export type WorkspacePublishableEvent = Unsequenced<WorkspaceSseEvent>;
 
-/** What callers publish: either event shape, before sequencing. */
-export type WorkspacePublishableEvent =
-  | Omit<WorkspaceOpEvent, "seq" | "ts">
-  | Omit<WorkspacePresenceEvent, "seq" | "ts">;
-
-const RING_SIZE = 512;
+export interface WorkspaceConnection {
+  actorId: string;
+  deliver: (event: WorkspaceSseEvent) => void;
+  /** Checks the viewer's rights again; closes the stream if they are gone. */
+  recheck: () => void;
+  close: () => void;
+}
 
 interface Bus {
-  nextSeq: number;
-  ring: WorkspaceSseEvent[];
-  subscribers: Set<(event: WorkspaceSseEvent) => void>;
+  seq: number;
+  connections: Set<WorkspaceConnection>;
 }
 
-const buses = new Map<string, Bus>();
-const globalBusKey = Symbol.for("meetingos.workspace-bus");
-// Survive Next dev module reloads by parking the map on the global scope.
-const globalScope = globalThis as { [key: symbol]: Map<string, Bus> | undefined };
-const globalBuses = globalScope[globalBusKey] ?? buses;
-globalScope[globalBusKey] = globalBuses;
+// Parked on the global scope so it survives module reloads in development.
+const KEY = Symbol.for("meetingos.workspace-connections");
+const scope = globalThis as { [key: symbol]: Map<string, Bus> | undefined };
+const buses = (scope[KEY] ??= new Map<string, Bus>());
 
-function busFor(meetingRecordId: string): Bus {
-  let bus = globalBuses.get(meetingRecordId);
-  if (!bus) {
-    bus = { nextSeq: 1, ring: [], subscribers: new Set() };
-    globalBuses.set(meetingRecordId, bus);
-  }
-  return bus;
-}
-
-/** Publishes an op or presence event to every subscriber (and the ring). */
-export function publishWorkspaceEvent(
-  meetingRecordId: string,
-  event: WorkspacePublishableEvent,
-): WorkspaceSseEvent {
-  const bus = busFor(meetingRecordId);
-  const full = { ...event, seq: bus.nextSeq++, ts: Date.now() } as WorkspaceSseEvent;
-  bus.ring.push(full);
-  if (bus.ring.length > RING_SIZE) bus.ring.splice(0, bus.ring.length - RING_SIZE);
-  for (const subscriber of bus.subscribers) {
+export function publishWorkspaceEvent(meetingRecordId: string, event: WorkspacePublishableEvent): void {
+  const bus = buses.get(meetingRecordId);
+  if (!bus) return;
+  const full = { ...event, seq: ++bus.seq, ts: Date.now() } as WorkspaceSseEvent;
+  for (const connection of [...bus.connections]) {
     try {
-      subscriber(full);
+      connection.deliver(full);
     } catch {
-      // A dead subscriber must never break publication.
+      // One broken connection must not keep the news from the others.
     }
   }
-  return full;
 }
 
-/**
- * Subscribes to live events, replaying anything after `lastSeq` first.
- * Returns an unsubscribe function.
- */
-export function subscribeWorkspaceEvents(
-  meetingRecordId: string,
-  lastSeq: number,
-  onEvent: (event: WorkspaceSseEvent) => void,
-): () => void {
-  const bus = busFor(meetingRecordId);
-  for (const event of bus.ring) {
-    if (event.seq > lastSeq) {
-      try {
-        onEvent(event);
-      } catch {
-        // Ignore replay delivery issues; the client refetches on reconnect.
-      }
-    }
-  }
-  bus.subscribers.add(onEvent);
+export function connectToWorkspace(meetingRecordId: string, connection: WorkspaceConnection): () => void {
+  let bus = buses.get(meetingRecordId);
+  if (!bus) buses.set(meetingRecordId, (bus = { seq: 0, connections: new Set() }));
+  const joined = bus;
+  joined.connections.add(connection);
   return () => {
-    bus.subscribers.delete(onEvent);
+    joined.connections.delete(connection);
+    if (joined.connections.size === 0 && buses.get(meetingRecordId) === joined) buses.delete(meetingRecordId);
   };
 }
 
-/** The latest seq issued for a meeting (for tests and diagnostics). */
-export function workspaceEventSeq(meetingRecordId: string): number {
-  return busFor(meetingRecordId).nextSeq - 1;
+/** Closes every open workspace of someone who was removed. */
+export function disconnectActor(meetingRecordId: string, actorId: string): void {
+  for (const connection of [...(buses.get(meetingRecordId)?.connections ?? [])]) {
+    if (connection.actorId === actorId) connection.close();
+  }
+}
+
+/** Rights in this meeting changed: every open stream looks again. */
+export function recheckWorkspaceAccess(meetingRecordId: string): void {
+  for (const connection of [...(buses.get(meetingRecordId)?.connections ?? [])]) connection.recheck();
 }

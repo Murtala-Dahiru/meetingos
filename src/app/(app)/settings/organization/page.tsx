@@ -1,19 +1,13 @@
 import type { Metadata } from "next";
-import { OrganizationForm } from "@/components/settings/organization-form";
-import { SettingsSectionHeading } from "@/components/settings/section-heading";
+import { OrganizationSettings } from "@/components/settings/organization";
+import { getOrgProfile } from "@/lib/server/settings/organization";
+import { openOrganization } from "@/lib/server/settings/page";
 
-export const metadata: Metadata = {
-  title: "Settings — Organization",
-};
+export const metadata: Metadata = { title: "Organization" };
 
-export default function SettingsOrganizationPage() {
-  return (
-    <>
-      <SettingsSectionHeading
-        title="Organization"
-        description="Your workspace name and organization settings. Roles and policies grow here over time."
-      />
-      <OrganizationForm />
-    </>
-  );
+export default async function OrganizationSettingsPage() {
+  const { user, org } = await openOrganization("organization");
+  const profile = await getOrgProfile(user.id, org.organizationId);
+  if (!profile.ok) throw new Error(profile.message);
+  return <OrganizationSettings key={org.organizationId} org={org} profile={profile.data} />;
 }

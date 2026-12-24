@@ -1,6 +1,9 @@
 import { AppShell } from "@/components/app/app-shell";
+import { RetryAccount } from "@/components/app/retry-account";
 import { PreferencesProvider } from "@/lib/preferences";
 import { AccountProvider, type Account } from "@/lib/account-context";
+import { getPreferences } from "@/lib/server/settings/preferences";
+import { chosenTimeZone } from "@/lib/server/settings/schedule";
 import { getTenantContext } from "@/lib/server/tenant";
 
 export default async function AppLayout({
@@ -9,8 +12,9 @@ export default async function AppLayout({
   // Route access is enforced by src/proxy.ts and by each page/API; this only
   // supplies the signed-in identity and organizations to the shell (null on
   // the guest join page).
-  const tenant = await getTenantContext().catch(() => null);
-  const account: Account | null = tenant
+  // A database that doesn't answer is not the same as nobody being signed in.
+  const tenant = await getTenantContext().catch(() => "failed" as const);
+  const account: Account | null = tenant && tenant !== "failed"
     ? {
         id: tenant.user.id,
         name: tenant.user.name,
@@ -25,9 +29,12 @@ export default async function AppLayout({
       }
     : null;
 
+  const [preferences, timeZone] = account ? await Promise.all([getPreferences(account.id).catch(() => null), chosenTimeZone(account.id).catch(() => null)]) : [null, null];
+
   return (
     <AccountProvider account={account}>
-      <PreferencesProvider>
+      <PreferencesProvider key={account?.id ?? "guest"} account={preferences} timeZone={timeZone}>
+        {tenant === "failed" ? <RetryAccount /> : null}
         <AppShell>{children}</AppShell>
       </PreferencesProvider>
     </AccountProvider>

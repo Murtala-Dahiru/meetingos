@@ -1,245 +1,238 @@
 "use client";
 
 /**
- * The workspace provider — the client half of the Live Room protocol.
+ * The workspace of one meeting, live. The same provider serves the meeting's
+ * page and the room, before, during and after the call.
  *
- * Holds the workspace snapshot, streams every other participant's accepted
- * ops over SSE, applies them idempotently, and sends mutations through the
- * op engine. Optimistic local updates with authoritative reconciliation:
- * the server result (row state, versions) is merged back on ack, and note
- * conflicts (someone else edited the same block first) converge to the
- * server's version with a notice instead of silently losing text.
- *
- * Works identically before, during and after the live video session — the
- * same provider drives the meeting page and the live room panel.
+ * Whenever the stream (re)opens, the whole workspace is loaded once and then
+ * kept up to date from the stream. News that comes in during the load is held
+ * back and applied on top, so nothing falls in between.
  */
 
 import * as React from "react";
-import type {
-  PollDTO,
-  TimerState,
-  WorkspaceOpEvent,
-  WorkspaceOpInput,
-  WorkspacePresenceEvent,
-  WorkspaceState,
-} from "@/lib/workspace/protocol";
+import Link from "next/link";
+import { Lock, RefreshCw, WifiOff } from "lucide-react";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { EmptyState } from "@/components/ui/empty-state";
+import { applyActivity, applyChange, applyWithdrawal, withCounts } from "@/lib/workspace/apply";
+import type { WorkspaceOpEvent, WorkspaceOpInput, WorkspaceSseEvent, WorkspaceState } from "@/lib/workspace/protocol";
 
-export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "offline";
+export type ConnectionStatus = "connecting" | "live" | "reconnecting";
 
-interface WorkspaceContextValue {
-  state: WorkspaceState;
-  status: ConnectionStatus;
-  /** Sends an op; returns the engine outcome (ok + result or error). */
-  mutate: (op: WorkspaceOpInput) => Promise<
-    | { ok: true; result: Record<string, unknown> }
-    | { ok: false; code: string; message: string; result?: Record<string, unknown> }
-  >;
-  /** Refreshes the whole snapshot (reconnect, manual refresh). */
-  refresh: () => Promise<void>;
-  /** Notable notice for the room (conflicts, rejections). */
-  notice: string | null;
-  setNotice: (notice: string | null) => void;
-  /** Live remote cursors (canvas presence), keyed by actorId. */
-  cursors: Map<
-    string,
-    { name: string; x: number; y: number; scrollX?: number; scrollY?: number; zoom?: number; at: number }
-  >;
-  /** Registers a canvas element listener (the board applies element ops). */
-  onCanvasEvent: (handler: (event: WorkspaceOpEvent) => void) => () => void;
-  /** Registers a canvas focus listener ("bring everyone to frame"). */
-  onCanvasFocus: (handler: (frameId: string) => void) => () => void;
-  /** Publishes an ephemeral cursor (throttled to ~8/s). */
-  sendCursor: (payload: { x: number; y: number; scrollX?: number; scrollY?: number; zoom?: number }) => void;
+export type MutateOutcome =
+  | { ok: true; result: Record<string, unknown> }
+  | { ok: false; code: string; message: string; result?: Record<string, unknown> };
+
+export interface RemoteCursor {
+  name: string;
+  x: number;
+  y: number;
+  scrollX?: number;
+  scrollY?: number;
+  zoom?: number;
+  at: number;
 }
 
-const WorkspaceContext = React.createContext<WorkspaceContextValue | null>(null);
+interface WorkspaceConnection {
+  meetingId: string;
+  state: WorkspaceState | null;
+  /** Why there is nothing to show, once it is known. */
+  problem: "no-access" | "offline" | null;
+  status: ConnectionStatus;
+  /** Sends a change. `quiet` leaves reporting a failure to the caller. */
+  mutate: (op: WorkspaceOpInput, options?: { quiet?: boolean }) => Promise<MutateOutcome>;
+  refresh: () => Promise<void>;
+  /** Something the person should know, such as a refused change. */
+  notice: string | null;
+  setNotice: (notice: string | null) => void;
+  cursors: Map<string, RemoteCursor>;
+  /** Whiteboard changes, and "reload" when the board must be read again. */
+  onCanvasEvent: (handler: (event: WorkspaceOpEvent | "reload") => void) => () => void;
+  onCanvasFocus: (handler: (frameId: string) => void) => () => void;
+  sendCursor: (payload: Omit<RemoteCursor, "name" | "at">) => void;
+}
 
-export function useWorkspace(): WorkspaceContextValue {
+const WorkspaceContext = React.createContext<WorkspaceConnection | null>(null);
+
+/** For places that also work while the workspace is loading or closed. */
+export function useWorkspaceConnection(): WorkspaceConnection {
   const context = React.useContext(WorkspaceContext);
-  if (!context) throw new Error("useWorkspace must be used inside MeetingWorkspaceProvider");
+  if (!context) throw new Error("useWorkspace needs a MeetingWorkspaceProvider");
   return context;
 }
 
-/** Listener registries shared between the provider and the event applier. */
-interface Registries {
-  canvasHandlers: Set<(event: WorkspaceOpEvent) => void>;
-  focusHandlers: Set<(frameId: string) => void>;
+/** For everything inside a WorkspaceGate. */
+export function useWorkspace(): WorkspaceConnection & { state: WorkspaceState } {
+  const context = useWorkspaceConnection();
+  if (!context.state) throw new Error("useWorkspace needs a WorkspaceGate");
+  return context as WorkspaceConnection & { state: WorkspaceState };
 }
 
-export function MeetingWorkspaceProvider({
-  meetingId,
-  initial,
-  children,
-}: {
-  meetingId: string;
-  initial: WorkspaceState | null;
-  children: React.ReactNode;
-}) {
-  const [state, setState] = React.useState<WorkspaceState | null>(initial);
+const RETRY_MS = [1000, 2000, 5000, 10_000, 20_000];
+const CURSOR_MS = 10_000;
+
+function applyEvent(state: WorkspaceState, event: WorkspaceSseEvent): WorkspaceState {
+  if (event.kind === "op") return applyChange(state, event.opType, event.result);
+  if (event.kind === "withdraw") return applyWithdrawal(state, event);
+  if (event.kind === "activity") return applyActivity(state, event);
+  return state;
+}
+
+export function MeetingWorkspaceProvider({ meetingId, children }: { meetingId: string; children: React.ReactNode }) {
+  const [state, setState] = React.useState<WorkspaceState | null>(null);
+  const [problem, setProblem] = React.useState<WorkspaceConnection["problem"]>(null);
   const [status, setStatus] = React.useState<ConnectionStatus>("connecting");
   const [notice, setNotice] = React.useState<string | null>(null);
-  const [cursors, setCursors] = React.useState(
-    () => new Map<string, { name: string; x: number; y: number; scrollX?: number; scrollY?: number; zoom?: number; at: number }>(),
-  );
+  const [cursors, setCursors] = React.useState(() => new Map<string, RemoteCursor>());
 
-  const stateRef = React.useRef(state);
-  stateRef.current = state;
+  const canvasHandlers = React.useRef(new Set<(event: WorkspaceOpEvent | "reload") => void>());
+  const focusHandlers = React.useRef(new Set<(frameId: string) => void>());
+  const meRef = React.useRef<string | null>(null);
+  /** News that arrived while the workspace was being loaded. */
+  const heldRef = React.useRef<WorkspaceSseEvent[] | null>(null);
+  const loadRef = React.useRef(0);
 
-  const registriesRef = React.useRef<Registries>({
-    canvasHandlers: new Set(),
-    focusHandlers: new Set(),
-  });
-  const lastSeqRef = React.useRef(0);
+  const receive = React.useCallback((event: WorkspaceSseEvent) => {
+    heldRef.current?.push(event);
+    setState((current) => (current ? applyEvent(current, event) : current));
+  }, []);
 
-  const refresh = React.useCallback(async () => {
-    try {
-      const response = await fetch(`/api/meetings/${meetingId}/workspace`, { cache: "no-store" });
-      if (!response.ok) return;
-      const data = (await response.json()) as { ok: boolean; state: WorkspaceState };
-      if (data.ok) setState(data.state);
-    } catch {
-      // Offline — the next reconnect retries.
+  const load = React.useCallback(async (): Promise<"ok" | "denied" | "failed"> => {
+    const run = ++loadRef.current;
+    heldRef.current ??= [];
+    const response = await fetch(`/api/meetings/${meetingId}/workspace`, { cache: "no-store" }).catch(() => null);
+    const data = (await response?.json().catch(() => null)) as { ok: boolean; state: WorkspaceState } | null;
+    if (run !== loadRef.current) return "ok"; // A later load is on its way.
+    const held = heldRef.current ?? [];
+    heldRef.current = null;
+    if (response && [403, 404].includes(response.status)) {
+      setState(null);
+      setProblem("no-access");
+      return "denied";
     }
+    if (!data?.ok) {
+      setProblem("offline");
+      return "failed";
+    }
+    meRef.current = data.state.permissions.actorId;
+    setProblem(null);
+    setState(held.reduce(applyEvent, data.state));
+    return "ok";
   }, [meetingId]);
 
-  // Initial snapshot for client-mounted usage (the live room).
   React.useEffect(() => {
-    if (!stateRef.current) void refresh();
-  }, [refresh]);
-
-  // ----- SSE stream ---------------------------------------------------------
-
-  React.useEffect(() => {
-    let source: EventSource | null = null;
     let closed = false;
-    let retryTimer: number | null = null;
+    let source: EventSource | null = null;
+    let timer: number | null = null;
+    let attempt = 0;
+    let opened = false;
 
-    function connect() {
+    const retry = () => {
+      if (closed || timer) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        connect();
+      }, RETRY_MS[Math.min(attempt++, RETRY_MS.length - 1)]);
+    };
+    const loadOrRetry = async () => {
+      const outcome = await load();
+      if (closed) return;
+      if (outcome === "ok") attempt = 0;
+      else {
+        source?.close();
+        // Someone let in later gets in without reloading the page.
+        retry();
+      }
+    };
+    const connect = () => {
       if (closed) return;
       source = new EventSource(`/api/meetings/${meetingId}/workspace/events`);
-      source.onopen = () => setStatus("live");
+      source.onopen = () => {
+        setStatus("live");
+        void loadOrRetry();
+        if (opened) for (const handler of canvasHandlers.current) handler("reload");
+        opened = true;
+      };
       source.onerror = () => {
         setStatus("reconnecting");
-        // EventSource retries by itself; a manual resync covers gaps.
-        if (retryTimer) window.clearTimeout(retryTimer);
-        retryTimer = window.setTimeout(() => void refresh(), 1500);
+        if (source?.readyState !== EventSource.CLOSED) return; // It retries by itself.
+        // Refused, not broken: loading says whether access is gone.
+        void loadOrRetry().then(() => source?.readyState === EventSource.CLOSED && retry());
       };
       source.onmessage = (message) => {
-        try {
-          const event = JSON.parse(message.data) as WorkspaceOpEvent | WorkspacePresenceEvent;
-          if (event.seq > lastSeqRef.current + 1 && lastSeqRef.current > 0) {
-            void refresh(); // gap — resync once
-          }
-          lastSeqRef.current = event.seq;
-          if (event.kind === "presence") {
-            if (event.presence.type === "cursor") {
-              setCursors((current) => {
-                const next = new Map(current);
-                next.set(event.actorId, {
-                  name: event.actorName,
-                  x: event.presence.x ?? 0,
-                  y: event.presence.y ?? 0,
-                  scrollX: event.presence.scrollX,
-                  scrollY: event.presence.scrollY,
-                  zoom: event.presence.zoom,
-                  at: Date.now(),
-                });
-                return next;
-              });
-            }
-            return;
-          }
-          applyWorkspaceEvent(setState, registriesRef.current, stateRef, event);
-        } catch {
-          // Malformed event — the periodic reconcile heals.
+        const event = JSON.parse(message.data as string) as WorkspaceSseEvent;
+        if (event.kind === "presence") {
+          if (event.actorId === meRef.current) return;
+          const { x = 0, y = 0, scrollX, scrollY, zoom } = event.presence;
+          setCursors((current) => new Map(current).set(event.actorId, { name: event.actorName, x, y, scrollX, scrollY, zoom, at: Date.now() }));
+          return;
         }
+        if (event.kind === "access") return void load();
+        if (event.kind === "op") {
+          if (event.opType.startsWith("canvas.")) for (const handler of canvasHandlers.current) handler(event);
+          if (event.opType === "facilitate.canvasFocus") {
+            for (const handler of focusHandlers.current) handler((event.result as { frameId: string }).frameId);
+          }
+        }
+        receive(event);
       };
-    }
-
+    };
     connect();
-    const reconcile = window.setInterval(() => void refresh(), 45_000);
     return () => {
       closed = true;
-      if (retryTimer) window.clearTimeout(retryTimer);
-      window.clearInterval(reconcile);
+      if (timer) window.clearTimeout(timer);
       source?.close();
     };
-  }, [meetingId, refresh]);
+  }, [load, meetingId, receive]);
 
-  // Sweep stale cursors.
   React.useEffect(() => {
     const sweep = window.setInterval(() => {
       setCursors((current) => {
-        if (current.size === 0) return current;
-        const now = Date.now();
-        let changed = false;
-        const next = new Map(current);
-        for (const [key, cursor] of next) {
-          if (now - cursor.at > 12_000) {
-            next.delete(key);
-            changed = true;
-          }
-        }
-        return changed ? next : current;
+        const fresh = [...current].filter(([, cursor]) => Date.now() - cursor.at < CURSOR_MS);
+        return fresh.length === current.size ? current : new Map(fresh);
       });
-    }, 5000);
+    }, 3000);
     return () => window.clearInterval(sweep);
   }, []);
 
-  // ----- mutations ------------------------------------------------------------
-
-  const mutate = React.useCallback(
-    async (op: WorkspaceOpInput) => {
+  const mutate = React.useCallback<WorkspaceConnection["mutate"]>(
+    async (op, options) => {
       const response = await fetch(`/api/meetings/${meetingId}/workspace/ops`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(op),
+        // A last save when the page is closed still goes out.
+        keepalive: op.type === "notes.blockUpsert",
       }).catch(() => null);
-      if (!response) {
-        return { ok: false as const, code: "network", message: "You appear to be offline — the change wasn't sent." };
+      const outcome = ((await response?.json().catch(() => null)) as MutateOutcome | null) ?? {
+        ok: false as const,
+        code: "network",
+        message: "You seem to be offline. The change wasn't saved.",
+      };
+      if (outcome.ok) {
+        const answer = { kind: "op", opType: op.type, result: outcome.result } as WorkspaceOpEvent;
+        receive(answer);
+      } else if (!options?.quiet) {
+        setNotice(outcome.message);
       }
-      const data = (await response.json().catch(() => null)) as
-        | { ok: true; result: Record<string, unknown> }
-        | { ok: false; code: string; message: string; result?: Record<string, unknown> }
-        | null;
-      if (!data) return { ok: false as const, code: "network", message: "The server response wasn't understood." };
-      if (!data.ok) return data;
-      // Authoritative ack — apply locally exactly like a remote event.
-      applyWorkspaceEvent(setState, registriesRef.current, stateRef, {
-        seq: 0,
-        ts: Date.now(),
-        kind: "op",
-        actorId: stateRef.current?.permissions.actorId ?? "me",
-        actorName: stateRef.current?.permissions.actorName ?? "You",
-        opType: op.type,
-        op: op as never,
-        result: data.result,
-      });
-      return data;
+      return outcome;
     },
-    [meetingId],
+    [meetingId, receive],
   );
 
-  const onCanvasEvent = React.useCallback((handler: (event: WorkspaceOpEvent) => void) => {
-    registriesRef.current.canvasHandlers.add(handler);
-    return () => {
-      registriesRef.current.canvasHandlers.delete(handler);
-    };
+  const onCanvasEvent = React.useCallback<WorkspaceConnection["onCanvasEvent"]>((handler) => {
+    const handlers = canvasHandlers.current;
+    handlers.add(handler);
+    return () => void handlers.delete(handler);
   }, []);
-
-  const onCanvasFocus = React.useCallback((handler: (frameId: string) => void) => {
-    registriesRef.current.focusHandlers.add(handler);
-    return () => {
-      registriesRef.current.focusHandlers.delete(handler);
-    };
+  const onCanvasFocus = React.useCallback<WorkspaceConnection["onCanvasFocus"]>((handler) => {
+    const handlers = focusHandlers.current;
+    handlers.add(handler);
+    return () => void handlers.delete(handler);
   }, []);
-
-  const lastCursorSent = React.useRef(0);
-  const sendCursor = React.useCallback(
-    (payload: { x: number; y: number; scrollX?: number; scrollY?: number; zoom?: number }) => {
-      const now = Date.now();
-      if (now - lastCursorSent.current < 120) return;
-      lastCursorSent.current = now;
+  const sendCursor = React.useCallback<WorkspaceConnection["sendCursor"]>(
+    (payload) => {
       void fetch(`/api/meetings/${meetingId}/workspace/cursor`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -249,423 +242,68 @@ export function MeetingWorkspaceProvider({
     [meetingId],
   );
 
-  if (!state) {
+  const refresh = React.useCallback(async () => void (await load()), [load]);
+  const counted = React.useMemo(() => (state ? withCounts(state) : null), [state]);
+  const value = React.useMemo(
+    () => ({ meetingId, state: counted, problem, status, mutate, refresh, notice, setNotice, cursors, onCanvasEvent, onCanvasFocus, sendCursor }),
+    [meetingId, counted, problem, status, mutate, refresh, notice, cursors, onCanvasEvent, onCanvasFocus, sendCursor],
+  );
+  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+}
+
+/** Shows its children once the workspace is there, and why not otherwise. */
+export function WorkspaceGate({ children }: { children: React.ReactNode }) {
+  const { state, problem, refresh } = useWorkspaceConnection();
+  if (state) return children;
+  if (problem === "no-access") {
     return (
-      <div className="flex h-40 items-center justify-center text-sm text-muted-foreground">
-        Loading meeting workspace…
-      </div>
+      <EmptyState
+        className="m-auto py-10"
+        icon={Lock}
+        title="You don't have access to this workspace"
+        description="It opens for people who were invited or who are in the meeting."
+        actions={
+          <Link href="/meetings" className={buttonVariants({ variant: "outline", size: "sm" })}>
+            Back to Meetings
+          </Link>
+        }
+      />
     );
   }
-
+  if (problem === "offline") {
+    return (
+      <EmptyState
+        className="m-auto py-10"
+        icon={WifiOff}
+        title="The workspace couldn't be loaded"
+        description="It tries again by itself. Your meeting isn't affected."
+        actions={
+          <Button variant="outline" size="sm" onClick={() => void refresh()}>
+            <RefreshCw aria-hidden="true" /> Try now
+          </Button>
+        }
+      />
+    );
+  }
   return (
-    <WorkspaceContext.Provider
-      value={{ state, status, mutate, refresh, notice, setNotice, cursors, onCanvasEvent, onCanvasFocus, sendCursor }}
-    >
-      {children}
-    </WorkspaceContext.Provider>
+    <div role="status" aria-label="Loading the workspace" className="flex min-h-0 flex-1">
+      <div className="hidden w-48 shrink-0 space-y-2.5 border-r px-3 py-4 lg:block">
+        {[60, 72, 52, 80, 64, 70, 56].map((width) => (
+          <div key={width} className="flex h-6 items-center gap-2.5">
+            <Skeleton className="size-4" />
+            <Skeleton className="h-3" style={{ width: `${width}%` }} />
+          </div>
+        ))}
+      </div>
+      <div className="min-w-0 flex-1 space-y-6 px-5 py-5">
+        <Skeleton className="h-4 w-28" />
+        {[46, 34, 40, 30].map((width) => (
+          <div key={width} className="space-y-2">
+            <Skeleton className="h-4" style={{ width: `${width}%` }} />
+            <Skeleton className="h-3 w-32" />
+          </div>
+        ))}
+      </div>
+    </div>
   );
-}
-
-// ---------------------------------------------------------------------------
-// Pure event applier — shared by the SSE stream and local op acks.
-// ---------------------------------------------------------------------------
-
-function applyWorkspaceEvent(
-  setState: React.Dispatch<React.SetStateAction<WorkspaceState | null>>,
-  registries: Registries,
-  stateRef: { current: WorkspaceState | null },
-  event: WorkspaceOpEvent,
-): void {
-  const result = (event.result ?? {}) as Record<string, unknown>;
-  const withTimeline = (state: WorkspaceState): WorkspaceState => applyTimeline(state, event);
-
-  switch (event.opType) {
-    case "agenda.add":
-    case "agenda.update": {
-      const item = result.item as WorkspaceState["agenda"][number] | undefined;
-      if (item) setState((current) => (current ? upsertById(withTimeline(current), "agenda", item) : current));
-      break;
-    }
-
-    case "agenda.reorder": {
-      const orderedIds = result.orderedIds as string[] | undefined;
-      if (orderedIds) {
-        setState((current) => {
-          if (!current) return current;
-          const order = new Map(orderedIds.map((id, index) => [id, index]));
-          const agenda = [...current.agenda]
-            .map((item) => ({ ...item, position: order.get(item.id) ?? item.position }))
-            .sort((a, b) => a.position - b.position);
-          return { ...current, agenda };
-        });
-      }
-      break;
-    }
-
-    case "agenda.remove": {
-      setState((current) => {
-        if (!current) return current;
-        const itemId = (event.op as { itemId: string }).itemId;
-        const parked = Boolean(result.parked);
-        const agenda = parked
-          ? current.agenda.map((item) =>
-              item.id === itemId ? { ...item, status: "parked" as const } : item,
-            )
-          : current.agenda.filter((item) => item.id !== itemId);
-        return { ...current, agenda };
-      });
-      break;
-    }
-
-    case "notes.blockUpsert":
-    case "notes.blockDelete": {
-      const docVisibility = (event.op as { docVisibility: "shared" | "private" }).docVisibility;
-      if (docVisibility !== "shared") return; // private notes are never broadcast
-      setState((current) => {
-        if (!current) return current;
-        return updateNotes(current, "shared", (doc) => {
-          if (event.opType === "notes.blockDelete") {
-            const blockId = result.blockId as string;
-            return { ...doc, blocks: doc.blocks.filter((block) => block.id !== blockId) };
-          }
-          const block = result.block as WorkspaceState["notes"]["shared"]["blocks"][number] | undefined;
-          if (!block) return doc;
-          return { ...doc, blocks: upsertBlocks(doc.blocks, block) };
-        });
-      });
-      break;
-    }
-
-    case "notes.restore": {
-      const docVisibility = (event.op as { docVisibility: "shared" | "private" }).docVisibility;
-      const blocks = result.blocks as WorkspaceState["notes"]["shared"]["blocks"] | undefined;
-      if (blocks) {
-        setState((current) =>
-          current
-            ? updateNotes(current, docVisibility, (doc) => ({ ...doc, blocks }))
-            : current,
-        );
-      }
-      break;
-    }
-
-    case "canvas.apply":
-    case "canvas.template":
-    case "canvas.snapshot": {
-      for (const handler of registries.canvasHandlers) handler(event);
-      if (event.opType === "canvas.template") {
-        setState((current) =>
-          current
-            ? {
-                ...current,
-                canvas: {
-                  version: (result as { version?: number }).version ?? current.canvas.version + 1,
-                  templateId: (result as { templateId?: string }).templateId ?? current.canvas.templateId,
-                },
-              }
-            : current,
-        );
-      }
-      break;
-    }
-
-    case "decision.propose":
-    case "decision.update":
-    case "decision.approve": {
-      const decision = result.decision as WorkspaceState["decisions"][number] | undefined;
-      if (decision) setState((current) => (current ? upsertById(withTimeline(current), "decisions", decision) : current));
-      break;
-    }
-
-    case "action.create":
-    case "action.update":
-    case "action.event": {
-      const action = result.action as WorkspaceState["actions"][number] | undefined;
-      if (action) setState((current) => (current ? upsertById(withTimeline(current), "actions", action) : current));
-      break;
-    }
-
-    case "poll.create":
-    case "poll.vote":
-    case "poll.close": {
-      const poll = result.poll as PollDTO | undefined;
-      if (poll) {
-        setState((current) => {
-          if (!current) return current;
-          // The broadcast's myVote is null by design; only my own vote
-          // response carries the option I chose.
-          const isMine = event.actorId === (stateRef.current?.permissions.actorId ?? "__");
-          const withVote =
-            isMine && event.opType === "poll.vote"
-              ? { ...poll, myVoteOptionId: (result as { votedOptionId?: string }).votedOptionId ?? poll.myVoteOptionId }
-              : poll;
-          return upsertById(withTimeline(current), "polls", withVote);
-        });
-      }
-      break;
-    }
-
-    case "question.ask": {
-      const question = result.question as WorkspaceState["questions"][number] | undefined;
-      if (question) setState((current) => (current ? upsertById(current, "questions", question) : current));
-      break;
-    }
-
-    case "question.update": {
-      setState((current) => {
-        if (!current) return current;
-        const questionId = (event.op as { questionId: string }).questionId;
-        const status = (result as { status: string }).status;
-        return {
-          ...current,
-          questions: current.questions.map((question) =>
-            question.id === questionId ? { ...question, status: status as typeof question.status } : question,
-          ),
-        };
-      });
-      break;
-    }
-
-    case "parking.add": {
-      const item = result.item as WorkspaceState["parking"][number] | undefined;
-      if (item) setState((current) => (current ? upsertById(withTimeline(current), "parking", item) : current));
-      break;
-    }
-
-    case "parking.update": {
-      setState((current) => {
-        if (!current) return current;
-        const itemId = (event.op as { itemId: string }).itemId;
-        const status = result.status as WorkspaceState["parking"][number]["status"];
-        return {
-          ...current,
-          parking: current.parking.map((item) =>
-            item.id === itemId
-              ? {
-                  ...item,
-                  status,
-                  convertedKind: (result.convertedKind as string | null) ?? null,
-                  convertedId: (result.convertedId as string | null) ?? null,
-                }
-              : item,
-          ),
-        };
-      });
-      break;
-    }
-
-    case "document.add":
-    case "document.update": {
-      const document = result.document as WorkspaceState["documents"][number] | undefined;
-      if (document) setState((current) => (current ? upsertById(withTimeline(current), "documents", document) : current));
-      break;
-    }
-
-    case "document.remove": {
-      setState((current) => {
-        if (!current) return current;
-        const docId = (event.op as { docId: string }).docId;
-        return { ...current, documents: current.documents.filter((doc) => doc.id !== docId) };
-      });
-      break;
-    }
-
-    case "document.annotate": {
-      setState((current) => {
-        if (!current) return current;
-        const docId = (event.op as { docId: string }).docId;
-        const annotationCount = (result as { annotationCount?: number }).annotationCount;
-        if (annotationCount === undefined) return current;
-        return {
-          ...current,
-          documents: current.documents.map((doc) => (doc.id === docId ? { ...doc, annotationCount } : doc)),
-        };
-      });
-      break;
-    }
-
-    case "facilitate.timer": {
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              workspace: {
-                ...current.workspace,
-                timer: (result as { timer: TimerState | null }).timer ?? null,
-              },
-            }
-          : current,
-      );
-      break;
-    }
-
-    case "facilitate.setActive": {
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              workspace: {
-                ...current.workspace,
-                activeAgendaItemId: (result as { activeAgendaItemId: string | null }).activeAgendaItemId ?? null,
-              },
-            }
-          : current,
-      );
-      break;
-    }
-
-    case "facilitate.stage": {
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              workspace: {
-                ...current.workspace,
-                stage: (result as { stage: WorkspaceState["workspace"]["stage"] }).stage,
-              },
-            }
-          : current,
-      );
-      break;
-    }
-
-    case "facilitate.canvasFocus": {
-      const frameId = (result as { frameId?: string }).frameId;
-      if (frameId) for (const handler of registries.focusHandlers) handler(frameId);
-      break;
-    }
-
-    case "facilitate.setFacilitator": {
-      setState((current) =>
-        current
-          ? {
-              ...current,
-              workspace: {
-                ...current.workspace,
-                facilitatorName: (result as { facilitatorName: string | null }).facilitatorName ?? null,
-              },
-            }
-          : current,
-      );
-      break;
-    }
-
-    case "outcome.review":
-    case "outcome.followUp": {
-      const outcome = result.outcome as WorkspaceState["outcome"];
-      if (outcome) setState((current) => (current ? { ...current, outcome } : current));
-      break;
-    }
-
-    default:
-      break;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Pure helpers
-// ---------------------------------------------------------------------------
-
-function upsertById<K extends "agenda" | "decisions" | "actions" | "polls" | "questions" | "parking" | "documents">(
-  state: WorkspaceState,
-  key: K,
-  item: WorkspaceState[K][number],
-): WorkspaceState {
-  const list = state[key] as unknown as { id: string }[];
-  const incoming = item as unknown as { id: string };
-  const next = list.some((row) => row.id === incoming.id)
-    ? list.map((row) => (row.id === incoming.id ? (item as unknown as { id: string }) : row))
-    : [...list, item as unknown as { id: string }];
-  const seen = new Set<string>();
-  const unique = next.filter((row) => {
-    if (seen.has(row.id)) return false;
-    seen.add(row.id);
-    return true;
-  });
-  return { ...state, [key]: unique } as WorkspaceState;
-}
-
-function updateNotes(
-  state: WorkspaceState,
-  visibility: "shared" | "private",
-  updater: (doc: WorkspaceState["notes"]["shared"]) => WorkspaceState["notes"]["shared"],
-): WorkspaceState {
-  const doc = visibility === "shared" ? state.notes.shared : state.notes.private;
-  if (!doc) return state;
-  const updated = updater(doc);
-  return visibility === "shared"
-    ? { ...state, notes: { ...state.notes, shared: updated } }
-    : { ...state, notes: { ...state.notes, private: updated } };
-}
-
-function upsertBlocks(
-  blocks: WorkspaceState["notes"]["shared"]["blocks"],
-  block: WorkspaceState["notes"]["shared"]["blocks"][number],
-): WorkspaceState["notes"]["shared"]["blocks"] {
-  const exists = blocks.some((existing) => existing.id === block.id);
-  if (exists) {
-    return blocks.map((existing) => (existing.id === block.id ? block : existing));
-  }
-  return [...blocks, block].sort((a, b) => a.position - b.position);
-}
-
-const TIMELINE_KIND_BY_OP: Record<string, string> = {
-  "agenda.add": "agenda",
-  "agenda.update": "agenda",
-  "decision.propose": "decision",
-  "decision.update": "decision",
-  "decision.approve": "decision",
-  "action.create": "action",
-  "action.event": "action",
-  "poll.create": "poll",
-  "poll.close": "poll",
-  "parking.add": "parking",
-  "document.add": "document",
-  "canvas.template": "canvas",
-  "facilitate.timer": "timer",
-  "facilitate.setActive": "agenda",
-  "facilitate.stage": "stage",
-  "outcome.review": "outcome",
-  "outcome.followUp": "outcome",
-};
-
-function applyTimeline(state: WorkspaceState, event: WorkspaceOpEvent): WorkspaceState {
-  const kind = TIMELINE_KIND_BY_OP[event.opType];
-  if (!kind) return state;
-  const text = timelineText(event);
-  if (!text) return state;
-  const entry = {
-    id: `evt_${event.seq}_${event.opType}_${event.actorId}`,
-    kind,
-    actorName: event.actorName,
-    text,
-    createdAt: new Date(event.ts || Date.now()).toISOString(),
-  };
-  if (state.timeline.some((item) => item.id === entry.id)) return state;
-  return { ...state, timeline: [entry, ...state.timeline].slice(0, 80) };
-}
-
-function timelineText(event: WorkspaceOpEvent): string | null {
-  const result = (event.result ?? {}) as Record<string, unknown>;
-  switch (event.opType) {
-    case "decision.propose":
-      return `proposed decision: ${(result.decision as { title?: string } | undefined)?.title ?? ""}`;
-    case "decision.update":
-    case "decision.approve":
-      return (result.decision as { title?: string } | undefined)?.title ?? null;
-    case "action.create":
-      return `created action "${(result.action as { title?: string } | undefined)?.title ?? ""}"`;
-    case "action.event": {
-      const op = event.op as { kind?: string };
-      return op.kind && op.kind !== "comment"
-        ? `${op.kind} · ${(result.action as { title?: string } | undefined)?.title ?? ""}`
-        : null;
-    }
-    case "poll.create":
-      return `opened a poll: ${(result.poll as { question?: string } | undefined)?.question ?? ""}`;
-    case "document.add":
-      return `shared ${(result.document as { name?: string } | undefined)?.name ?? "a document"}`;
-    default:
-      return null;
-  }
 }

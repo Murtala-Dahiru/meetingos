@@ -15,12 +15,15 @@ export function Drawer({
   onOpenChange,
   side = "right",
   className,
+  focusPanel = false,
   children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   side?: "left" | "right";
   className?: string;
+  /** Focus the panel itself on opening, not its first button (whose tooltip would open). */
+  focusPanel?: boolean;
   children: React.ReactNode;
 }) {
   return (
@@ -28,8 +31,12 @@ export function Drawer({
       <DialogPrimitive.Portal>
         <DialogOverlay />
         <DialogPrimitive.Content
+          onOpenAutoFocus={focusPanel ? (event) => {
+            event.preventDefault();
+            (event.currentTarget as HTMLElement).focus();
+          } : undefined}
           className={cn(
-            "fixed inset-y-0 z-50 flex w-full max-w-md flex-col border bg-background shadow-xl outline-none",
+            "fixed inset-y-0 z-50 flex w-full max-w-md flex-col border bg-elevated shadow-xl outline-none",
             side === "right" &&
               "right-0 rounded-l-2xl border-l data-[state=open]:animate-slide-in-right data-[state=closed]:animate-slide-out-right",
             side === "left" &&

@@ -1,56 +1,25 @@
 import { NextResponse } from "next/server";
-import {
-  resolveWorkspaceViewer,
-  resolveWorkspaceAccess,
-  WorkspaceAccessError,
-} from "@/lib/server/meetings/workspace-access";
+import { rateLimit } from "@/lib/server/rate-limit";
+import { resolveWorkspaceAccess, resolveWorkspaceViewer, workspaceErrorResponse } from "@/lib/server/meetings/workspace-access";
 import { applyWorkspaceOp } from "@/lib/server/meetings/workspace-ops";
 import { workspaceOpSchema } from "@/lib/workspace/protocol";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
 
-/**
- * The workspace op endpoint — every durable mutation of the meeting
- * workspace. One zod-validated, permission-checked, audited path; the
- * accepted op + authoritative result is broadcast over SSE to everyone.
- */
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
-  // Generous: canvas/notes ops batch, but bursts stay bounded.
-  const limit = rateLimit(`workspace-ops:${clientIp(request)}`, 300, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json(
-      { ok: false, code: "rate-limited", message: "Too many changes at once — retry in a moment." },
-      { status: 429 },
-    );
-  }
+const STATUS = { forbidden: 403, "not-found": 404, conflict: 409, invalid: 400 } as const;
 
-  const parsed = workspaceOpSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json(
-      { ok: false, code: "invalid", message: "That change isn't valid." },
-      { status: 400 },
-    );
-  }
-
+/** POST — one change to the workspace: validated, checked, saved, then told to everyone. */
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    const viewer = await resolveWorkspaceViewer();
-    const permissions = await resolveWorkspaceAccess(meetingRecordId, viewer);
-    const outcome = await applyWorkspaceOp(meetingRecordId, permissions, parsed.data);
-    if (!outcome.ok) {
-      const status =
-        outcome.code === "forbidden" ? 403 : outcome.code === "not-found" ? 404 : outcome.code === "conflict" ? 409 : 400;
-      return NextResponse.json(outcome, { status });
+    const { id } = await params;
+    const permissions = await resolveWorkspaceAccess(id, await resolveWorkspaceViewer());
+    // Counted per person: a whole office can share one address.
+    if (!rateLimit(`workspace-ops:${permissions.actorId}`, 300, 60_000).allowed) {
+      return NextResponse.json({ ok: false, code: "rate-limited", message: "Too many changes at once. Try again in a moment." }, { status: 429 });
     }
-    return NextResponse.json(outcome);
+    const parsed = workspaceOpSchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return NextResponse.json({ ok: false, code: "invalid", message: "That change isn't valid." }, { status: 400 });
+    const outcome = await applyWorkspaceOp(id, permissions, parsed.data);
+    return NextResponse.json(outcome, { status: outcome.ok ? 200 : STATUS[outcome.code] });
   } catch (error) {
-    if (error instanceof WorkspaceAccessError) {
-      const status = error.code === "not-found" ? 404 : 403;
-      return NextResponse.json({ ok: false, code: error.code, message: error.message }, { status });
-    }
-    console.error("workspace op route failed", error);
-    return NextResponse.json({ ok: false, message: "The change couldn't be applied." }, { status: 500 });
+    return workspaceErrorResponse(error);
   }
 }

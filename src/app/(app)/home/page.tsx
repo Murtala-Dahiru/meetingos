@@ -1,18 +1,33 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { HomeView } from "@/components/home/home-view";
-import { getSessionUser } from "@/lib/server/session";
-import { getTodaySnapshot } from "@/lib/server/home/today";
+import { SetupReminder } from "@/components/onboarding/setup-reminder";
+import { aiAvailable } from "@/lib/server/ai/gateway";
+import { loadHome, viewerOf } from "@/lib/server/home";
+import { ROOM_PRESETS } from "@/lib/server/meetings/room-presets";
+import { getTenantContext } from "@/lib/server/tenant";
 
 export const metadata: Metadata = {
   title: "Home",
-  description: "Your day, assembled — briefing, next meeting, priorities, and what needs attention.",
+  description: "What matters now, what comes next, and what needs your answer.",
 };
 
 export default async function HomePage() {
-  const user = await getSessionUser();
-  if (!user) redirect("/sign-in");
+  const tenant = await getTenantContext();
+  if (!tenant) redirect("/sign-in");
 
-  const snapshot = await getTodaySnapshot({ id: user.id, email: user.email, name: user.name });
-  return <HomeView initialSnapshot={snapshot} />;
+  const now = new Date();
+  // The parts are on their way already; the page only waits for the time zone.
+  const { context, parts } = loadHome(viewerOf(tenant), now);
+  const [zone, aiConfigured] = await Promise.all([context.zone(), aiAvailable()]);
+  return (
+    <>
+    <SetupReminder />
+    <HomeView
+      frame={{ nowIso: now.toISOString(), timeZone: zone.timeZone, timeZoneSet: zone.timeZoneSet, aiConfigured }}
+      parts={parts}
+      templates={ROOM_PRESETS.map((preset) => ({ id: preset.id, label: preset.label, topics: preset.agendaSeeds.length }))}
+    />
+    </>
+  );
 }

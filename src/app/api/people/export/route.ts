@@ -1,25 +1,18 @@
-import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
-import { exportContactsCsv } from "@/lib/server/people/import-export";
+import { signedIn } from "@/lib/server/people/http";
+import { exportContactsCsv, exportContactsVCard } from "@/lib/server/people/import-export";
 
-/**
- * CSV export of the user's own contact fields. Note bodies and source
- * message content are never included.
- */
-export async function GET() {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-export:${user.id}`, 10, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-
-  const csv = await exportContactsCsv(user.id);
-  const date = new Date().toISOString().slice(0, 10);
-  return new NextResponse(csv, {
-    status: 200,
+/** The user's own contact fields as a file. Notes, messages and meetings are not in it. */
+export async function GET(request: Request) {
+  const { user, denied } = await signedIn("people-export", 10);
+  if (denied) return denied;
+  const query = new URL(request.url).searchParams;
+  const options = { archived: query.get("archived") === "1", tagId: query.get("tag"), organizationId: query.get("org") };
+  const vcard = query.get("format") === "vcard";
+  return new Response(vcard ? await exportContactsVCard(user.id, options) : await exportContactsCsv(user.id, options), {
     headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="meetingos-people-${date}.csv"`,
+      "Content-Type": `${vcard ? "text/vcard" : "text/csv"}; charset=utf-8`,
+      "Content-Disposition": `attachment; filename="people-${new Date().toISOString().slice(0, 10)}.${vcard ? "vcf" : "csv"}"`,
+      "Cache-Control": "no-store",
     },
   });
 }

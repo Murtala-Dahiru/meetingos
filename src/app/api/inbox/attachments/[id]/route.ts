@@ -1,8 +1,9 @@
-import { promises as fs } from "node:fs";
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/server/session";
 import { prisma } from "@/lib/server/db";
 import { writeAudit } from "@/lib/server/audit";
+import { describeProviderError, ProviderError } from "@/lib/server/inbox/providers/errors";
+import { readAttachment } from "@/lib/server/inbox/operations";
 
 /**
  * Attachment download with strict authorization (Part 8): the attachment is
@@ -24,7 +25,7 @@ export async function GET(
   const { id } = await context.params;
   const attachment = await prisma.attachment.findFirst({
     where: { id, message: { conversation: { userId: user.id } } },
-    include: { message: { include: { conversation: { select: { id: true } } } } },
+    include: { message: { include: { connectedAccount: true } } },
   });
   if (!attachment) {
     return NextResponse.json({ ok: false, message: "Attachment not found." }, { status: 404 });
@@ -32,19 +33,23 @@ export async function GET(
 
   let content: Buffer;
   try {
-    content = await fs.readFile(attachment.storageKey);
-  } catch {
-    return NextResponse.json({ ok: false, message: "Attachment content is missing." }, { status: 410 });
+    content = await readAttachment(attachment);
+  } catch (error) {
+    const retryable = error instanceof ProviderError && error.retryable;
+    return NextResponse.json(
+      {
+        ok: false,
+        message: error instanceof ProviderError ? describeProviderError(error) : "This attachment is no longer available.",
+      },
+      { status: retryable ? 503 : 410 },
+    );
   }
 
   const url = new URL(request.url);
-  const wantsInline = url.searchParams.get("inline") === "1" && attachment.mimeType.startsWith("image/");
-
-  const safeMime = attachment.mimeType.startsWith("image/")
-    ? attachment.mimeType
-    : attachment.mimeType === "application/pdf"
-      ? attachment.mimeType
-      : "text/plain";
+  // SVG can carry scripts, so it is only ever downloaded.
+  const wantsInline =
+    url.searchParams.get("inline") === "1" && /^image\/(png|jpe?g|gif|webp|avif|bmp)$/i.test(attachment.mimeType);
+  const fallbackName = attachment.filename.replace(/[^\w.\- ]+/g, "_") || "attachment";
 
   await writeAudit({
     userId: user.id,
@@ -56,8 +61,9 @@ export async function GET(
 
   return new NextResponse(new Uint8Array(content), {
     headers: {
-      "Content-Type": wantsInline ? safeMime : "application/octet-stream",
-      "Content-Disposition": `${wantsInline ? "inline" : "attachment"}; filename="${attachment.filename.replace(/[^\w.\- ]+/g, "_")}"`,
+      "Content-Type": wantsInline ? attachment.mimeType : "application/octet-stream",
+      "Content-Disposition": `${wantsInline ? "inline" : "attachment"}; filename="${fallbackName}"; filename*=UTF-8''${encodeURIComponent(attachment.filename).replace(/['()*]/g, "_")}`,
+      "Content-Security-Policy": "default-src 'none'; sandbox",
       "Content-Length": String(content.byteLength),
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "private, no-store",

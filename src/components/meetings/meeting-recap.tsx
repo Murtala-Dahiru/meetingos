@@ -7,9 +7,13 @@
  */
 
 import * as React from "react";
-import { FileText, Loader2, Trash2, Video } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Check, Copy, Download, FileText, Loader2, Search, Trash2 } from "lucide-react";
+import { PersonTrigger } from "@/components/people/person-popover";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Input } from "@/components/ui/input";
+import { showTime } from "@/lib/display-clock";
 import { cn } from "@/lib/utils";
 
 export interface RecapRecording {
@@ -20,19 +24,39 @@ export interface RecapRecording {
   createdAt: string;
 }
 
+export interface RecapLine {
+  id: string;
+  text: string;
+  /** From the start of the meeting. */
+  offsetMs?: number;
+  /** Known when it came from that person's own microphone. */
+  speaker?: string | null;
+  /** Opens their profile, when the viewer knows them. */
+  person?: string | null;
+}
+
+const STATUS_LABEL: Record<string, string> = { active: "Recording", processing: "Uploading", completed: "Saved", failed: "Not saved" };
+
 export function MeetingRecap({
   recordings,
   initialTranscript,
   isHost,
+  canTranscribe,
+  tookPart,
 }: {
   recordings: RecapRecording[];
-  initialTranscript: { id: string; text: string }[];
+  initialTranscript: RecapLine[];
   isHost: boolean;
+  /** Whether a transcription service is set up on this server. */
+  canTranscribe: boolean;
+  /** Recordings and transcripts are only for the host and those who were there. */
+  tookPart: boolean;
 }) {
   const [items, setItems] = React.useState(recordings);
   const [transcript, setTranscript] = React.useState(initialTranscript);
   const [busyId, setBusyId] = React.useState<string | null>(null);
   const [error, setError] = React.useState<string | null>(null);
+  const [deleting, setDeleting] = React.useState<string | null>(null);
 
   async function transcribe(id: string) {
     setBusyId(id);
@@ -88,66 +112,74 @@ export function MeetingRecap({
   const hasTranscribable = items.some((item) => item.status === "completed");
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Recordings */}
-      <section aria-labelledby="recap-recordings" className="space-y-3">
-        <h2 id="recap-recordings" className="text-lg font-semibold tracking-tight">
-          <span className="inline-flex items-center gap-2">
-            <Video className="size-4 text-subtle-foreground" aria-hidden="true" />
+      <section aria-labelledby="recap-recordings" className="space-y-1.5">
+        <h3 id="recap-recordings" className="eyebrow">
+          <span>
             Recordings
           </span>
-        </h2>
+        </h3>
         {items.length === 0 ? (
-          <p className="rounded-xl border border-dashed bg-surface p-4 text-sm text-muted-foreground">
-            No recordings for this meeting. The host can record from the in-meeting toolbar — everyone is
-            notified while a recording runs.
+          <p className="text-[13px] leading-5 text-muted-foreground">
+            {tookPart ? "No recordings. A host can record during the meeting, and everyone sees when that happens." : "Nothing to show you here."}
           </p>
         ) : (
           <ul className="space-y-4">
             {items.map((item) => (
-              <li key={item.id} className="rounded-xl border bg-background p-4 shadow-xs">
+              <li key={item.id} className="rounded-lg border bg-background p-3">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-sm">
-                    <Badge variant={item.status === "completed" ? "success" : "neutral"}>{item.status}</Badge>
-                    <span className="font-medium">{formatDuration(item.durationMs)}</span>
-                    <span className="text-muted-foreground">· {formatSize(item.sizeBytes)}</span>
+                    <Badge variant={item.status === "completed" ? "success" : "neutral"}>{STATUS_LABEL[item.status] ?? item.status}</Badge>
+                    {item.status === "completed" ? (
+                      <>
+                        <span className="font-medium">{formatDuration(item.durationMs)}</span>
+                        <span className="text-muted-foreground">· {formatSize(item.sizeBytes)}</span>
+                      </>
+                    ) : null}
                     <span className="text-muted-foreground">
-                      · {new Date(item.createdAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}
+                      · {showTime(item.createdAt, { dateStyle: "medium", timeStyle: "short" })}
                     </span>
                   </div>
-                  {isHost ? (
-                    <div className="flex gap-2">
-                      <Button
+                  {isHost || item.status === "completed" ? (
+                    <div className="flex flex-wrap gap-2">
+                      {item.status === "completed" ? (
+                        <a href={`/api/recordings/${item.id}/file?download=1`} className={buttonVariants({ variant: "outline", size: "sm" })}>
+                          <Download className="size-3.5" aria-hidden="true" />
+                          Download
+                        </a>
+                      ) : null}
+                      {canTranscribe && item.status === "completed" ? (
+                        <Button variant="outline" size="sm" onClick={() => void transcribe(item.id)} disabled={busyId === item.id}>
+                          {busyId === item.id ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <FileText className="size-3.5" aria-hidden="true" />}
+                          Transcribe
+                        </Button>
+                      ) : null}
+                      {isHost ? <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => void transcribe(item.id)}
-                        disabled={busyId === item.id || item.status !== "completed"}
-                      >
-                        {busyId === item.id ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : <FileText className="size-3.5" aria-hidden="true" />}
-                        Transcribe
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => void remove(item.id)}
+                        onClick={() => setDeleting(item.id)}
                         disabled={busyId === item.id}
-                        className="text-red-600 hover:bg-red-50 hover:text-red-700"
+                        className="text-danger-700 hover:bg-danger-50 hover:text-danger-700"
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
                         Delete
-                      </Button>
+                      </Button> : null}
                     </div>
                   ) : null}
                 </div>
                 {item.status === "completed" ? (
-                  // eslint-disable-next-line jsx-a11y/media-has-caption -- meeting recording playback
                   <video
                     controls
                     preload="metadata"
                     src={`/api/recordings/${item.id}/file`}
-                    className="aspect-video w-full rounded-lg bg-slate-950"
+                    className="aspect-video w-full rounded-lg bg-black"
                   />
-                ) : null}
+                ) : (
+                  <p className="text-[13px] text-muted-foreground">
+                    {item.status === "failed" ? "This recording was interrupted before it was saved." : "The file appears here once it is uploaded."}
+                  </p>
+                )}
               </li>
             ))}
           </ul>
@@ -155,38 +187,98 @@ export function MeetingRecap({
       </section>
 
       {/* Transcript */}
-      <section aria-labelledby="recap-transcript" className="space-y-3">
-        <h2 id="recap-transcript" className="text-lg font-semibold tracking-tight">
-          <span className="inline-flex items-center gap-2">
-            <FileText className="size-4 text-subtle-foreground" aria-hidden="true" />
+      <section aria-labelledby="recap-transcript" className="space-y-1.5">
+        <h3 id="recap-transcript" className="eyebrow">
+          <span>
             Transcript
           </span>
-        </h2>
+        </h3>
         {hasTranscript ? (
-          transcript.map((segment) => (
-            <p key={segment.id} className="whitespace-pre-wrap rounded-xl border bg-background p-4 text-sm leading-relaxed shadow-xs">
-              {segment.text}
-            </p>
-          ))
+          <Transcript lines={transcript} />
         ) : (
-          <p className="rounded-xl border border-dashed bg-surface p-4 text-sm text-muted-foreground">
-            {hasTranscribable && isHost
-              ? "No transcript yet — select Transcribe on a recording to generate one (automatic, no speaker attribution)."
-              : "No transcript available for this meeting."}
+          <p className="text-[13px] leading-5 text-muted-foreground">
+            {!tookPart
+              ? "Recordings and transcripts are for the host and the people who took part."
+              : canTranscribe && hasTranscribable && isHost
+                ? "No transcript yet. Choose Transcribe on a recording to make one."
+                : "No transcript. A host can start one during the meeting, from the menu with more options."}
           </p>
         )}
-        {hasTranscript ? (
-          <p className="text-xs text-muted-foreground">
-            Automatic transcription — plain text without speaker attribution or timestamps.
-          </p>
-        ) : null}
       </section>
 
+      <ConfirmDialog
+        open={deleting !== null}
+        onOpenChange={(open) => !open && setDeleting(null)}
+        title="Delete this recording?"
+        description="The file is deleted for everyone and can't be brought back."
+        confirmLabel="Delete"
+        tone="danger"
+        onConfirm={() => {
+          if (deleting) void remove(deleting);
+          setDeleting(null);
+        }}
+      />
+
       {error ? (
-        <p role="alert" className={cn("rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700")}>
+        <p role="alert" className={cn("rounded-lg bg-danger-50 px-3 py-2 text-sm text-danger-700")}>
           {error}
         </p>
       ) : null}
     </div>
+  );
+}
+
+const at = (ms: number) => {
+  const total = Math.floor(ms / 1000);
+  const parts = [Math.floor((total % 3600) / 60), total % 60].map((part) => String(part).padStart(2, "0"));
+  return [...(total >= 3600 ? [Math.floor(total / 3600)] : []), ...parts].join(":");
+};
+
+/** Who said what and when, searchable. Lines of one person in a row are one block. */
+function Transcript({ lines }: { lines: RecapLine[] }) {
+  const [query, setQuery] = React.useState("");
+  const [copied, setCopied] = React.useState(false);
+  const wanted = query.trim().toLowerCase();
+  const shown = wanted ? lines.filter((line) => `${line.speaker ?? ""} ${line.text}`.toLowerCase().includes(wanted)) : lines;
+  const blocks: { key: string; speaker: string | null; offsetMs: number | null; texts: RecapLine[] }[] = [];
+  for (const line of shown) {
+    const last = blocks.at(-1);
+    if (!wanted && last && line.speaker && last.speaker === line.speaker) last.texts.push(line);
+    else blocks.push({ key: line.id, speaker: line.speaker ?? null, offsetMs: line.speaker ? (line.offsetMs ?? null) : null, texts: [line] });
+  }
+  const attributed = lines.some((line) => line.speaker);
+  return (
+    <>
+      <div className="flex gap-2 pb-1">
+        <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search what was said" aria-label="Search the transcript" leadingIcon={<Search aria-hidden="true" />} className="h-8" />
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => void navigator.clipboard.writeText(lines.map((line) => (line.speaker ? `[${at(line.offsetMs ?? 0)}] ${line.speaker}: ${line.text}` : line.text)).join("\n")).then(() => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 2500);
+          }, () => undefined)}
+        >
+          {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />} {copied ? "Copied" : "Copy"}
+        </Button>
+      </div>
+      {blocks.length === 0 ? <p className="py-4 text-center text-[13px] text-muted-foreground">Nobody said “{query.trim()}”.</p> : null}
+      <ol className="max-h-96 space-y-3 overflow-y-auto" tabIndex={0} aria-label="Transcript">
+        {blocks.map((block) => (
+          <li key={block.key} className="text-[13px] leading-5">
+            {block.speaker ? (
+              <p className="flex items-baseline gap-2">
+                {block.texts[0]!.person ? <PersonTrigger person={block.texts[0]!.person} name={block.speaker} className="font-semibold text-foreground underline-offset-4 hover:underline">{block.speaker}</PersonTrigger> : <span className="font-semibold text-foreground">{block.speaker}</span>}
+                {block.offsetMs !== null ? <span className="text-xs tabular-nums text-muted-foreground">{at(block.offsetMs)}</span> : null}
+              </p>
+            ) : null}
+            <p className="whitespace-pre-wrap text-foreground">{block.texts.map((line) => line.text).join(" ")}</p>
+          </li>
+        ))}
+      </ol>
+      <p className="text-xs text-muted-foreground">
+        {attributed ? "Written down automatically from each person's own microphone, if they agreed. It can contain mistakes." : "Transcribed automatically. It doesn't say who spoke, and it can contain mistakes."}
+      </p>
+    </>
   );
 }

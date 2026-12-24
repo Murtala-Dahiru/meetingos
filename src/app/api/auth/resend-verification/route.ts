@@ -1,25 +1,24 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerSupabase } from "@/lib/server/supabase";
-import { appOrigin, fail, limited } from "@/lib/server/auth-http";
+import { confirmationUrl, fail, limitedEverywhere } from "@/lib/server/auth-http";
 
-const bodySchema = z.object({ email: z.string().trim().toLowerCase().email() });
+const bodySchema = z.object({ email: z.string().trim().toLowerCase().email(), next: z.string().max(2000).optional() });
 
 /** Re-sends the sign-up confirmation email (no account enumeration). */
 export async function POST(request: Request) {
-  const blocked = limited(request, "resend-verification", 3);
-  if (blocked) return blocked;
-
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
     return fail("invalid-credentials", "Enter a valid email address.", 400);
   }
+  const blocked = await limitedEverywhere(request, "resend-verification", 3, { email: parsed.data.email, limit: 5 });
+  if (blocked) return blocked;
 
   const supabase = await createServerSupabase();
   const { error } = await supabase.auth.resend({
     type: "signup",
     email: parsed.data.email,
-    options: { emailRedirectTo: `${appOrigin(request)}/auth/callback?next=/onboarding` },
+    options: { emailRedirectTo: confirmationUrl(request, parsed.data.next) },
   });
   if (error) {
     if (error.status === 429) {

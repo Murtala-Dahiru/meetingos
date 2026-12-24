@@ -1,6 +1,6 @@
 # MeetingOS — Organization Tenancy Architecture (Checkpoint 2)
 
-Status: implemented in checkpoint 2. See `PRODUCTION-PROGRESS.md` for evidence.
+Status: implemented in checkpoint 2. The checks are in [TESTING.md](../TESTING.md).
 
 ## 1. What exists before this checkpoint
 

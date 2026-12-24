@@ -1,18 +1,14 @@
 "use client";
 
 import * as React from "react";
-import {
-  CalendarClock,
-  ChevronDown,
-  Loader2,
-  Send,
-  Sparkles,
-  Trash2,
-  X,
-} from "lucide-react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { CalendarClock, ChevronDown, CircleAlert, Paperclip, Sparkles, Trash2, Undo2, X } from "lucide-react";
+import { deleteDraftAction, saveDraftAction, sendDraftAction } from "@/app/(app)/inbox/actions";
+import { splitQuoted } from "@/components/inbox/message-body";
+import { RecipientField } from "@/components/inbox/recipient-field";
+import { SampleTag, shortDateTime, timePresets, useMediaQuery } from "@/components/inbox/shared";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Tooltip } from "@/components/ui/tooltip";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,401 +17,672 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { Input } from "@/components/ui/input";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/components/ui/toast";
-import type {
-  AccountView,
-  ComposeKind,
-  ConversationDetail,
-  DraftView,
-} from "@/lib/inbox/model";
-import {
-  deleteDraftAction,
-  saveDraftAction,
-  sendDraftAction,
-} from "@/app/(app)/inbox/actions";
+import { fromLocalInput, showTime, toLocalInput } from "@/lib/display-clock";
+import { findInvalidAddresses, splitAddresses } from "@/lib/inbox/addresses";
+import type { AccountView, ComposeKind, ConversationDetail, DraftView, MessageView } from "@/lib/inbox/model";
 
 /**
- * The composer (Part 3.4): compose, reply, reply-all, forward, drafts, and
- * scheduling in one dialog. AI assist transforms the text — never sends.
- * ⌘/Ctrl+Enter sends; every send is guarded by an idempotency key so a retry
- * can never double-send.
+ * The composer: a docked window beside the thread on larger screens and a full
+ * screen on phones. Work is saved while typing, closing keeps the draft, and
+ * nothing is sent without pressing Send. AI only edits the text, with undo.
  */
 
-export interface ComposeState {
+export interface ComposeRequest {
+  key: number;
   kind: ComposeKind;
-  conversationId: string | null;
+  conversation: ConversationDetail | null;
+  /** The message being answered or forwarded; the latest one by default. */
+  messageId?: string;
   draft?: DraftView;
+  to?: string[];
+  subject?: string;
 }
 
-const SUBJECT_PREFIX: Record<"reply" | "reply-all" | "forward", string> = {
-  reply: "Re: ",
-  "reply-all": "Re: ",
-  forward: "Fwd: ",
+interface Fields {
+  accountId: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  body: string;
+  quote: string;
+}
+
+const TITLES: Record<ComposeKind, string> = {
+  to: "New message",
+  reply: "Reply",
+  "reply-all": "Reply to all",
+  forward: "Forward",
 };
 
-function buildQuote(conversation: ConversationDetail | null): string {
-  if (!conversation) return "";
-  const last = conversation.messages[conversation.messages.length - 1];
-  if (!last) return "";
-  const date = new Date(last.sentAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
-  const quoted = last.bodyPlain
-    .split("\n")
-    .slice(0, 12)
-    .map((line) => `> ${line}`)
-    .join("\n");
-  return `\n\nOn ${date}, ${last.from.name} wrote:\n${quoted}`;
+const longDate = (iso: string) =>
+  showTime(iso, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+
+function targetOf(request: ComposeRequest): MessageView | null {
+  const messages = request.conversation?.messages ?? [];
+  return messages.find((message) => message.id === request.messageId) ?? messages[messages.length - 1] ?? null;
 }
 
-export function ComposeDialog({
-  state,
-  onOpenChange,
+function initialFields(request: ComposeRequest, accounts: AccountView[]): Fields {
+  const { draft, conversation, kind } = request;
+  const usable = accounts.filter((account) => account.status !== "needs-reconnect");
+  const fallback = (usable[0] ?? accounts[0])?.id ?? "";
+  if (draft) {
+    const { own, quoted } = draft.composeKind === "reply" || draft.composeKind === "reply-all" ? splitQuoted(draft.bodyPlain) : { own: draft.bodyPlain, quoted: "" };
+    return { accountId: draft.accountId, to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, body: own, quote: quoted };
+  }
+  const base = { accountId: conversation?.accountId ?? fallback, to: request.to ?? [], cc: [], bcc: [], subject: request.subject ?? "", body: "", quote: "" };
+  const target = targetOf(request);
+  if (!conversation || !target || kind === "to") return base;
+
+  const bare = conversation.subject.replace(/^((re|fwd?|aw|wg):\s*)+/i, "");
+  if (kind === "forward") {
+    const header = [
+      "---------- Forwarded message ----------",
+      `From: ${target.from.name} <${target.from.email}>`,
+      `Date: ${longDate(target.sentAt)}`,
+      `Subject: ${conversation.subject}`,
+      `To: ${target.to.map((person) => person.email).join(", ")}`,
+    ].join("\n");
+    return { ...base, subject: `Fwd: ${bare}`, body: `\n\n${header}\n\n${target.bodyPlain}` };
+  }
+
+  // Answering one's own message continues with the same recipients.
+  const own = conversation.accountEmailAddress.toLowerCase();
+  const others = (people: { email: string }[]) => people.map((person) => person.email).filter((email) => email.toLowerCase() !== own);
+  const to = target.isFromOwner ? others(target.to) : [target.from.email];
+  const extra = kind === "reply-all" ? [...(target.isFromOwner ? [] : others(target.to)), ...others(target.cc)] : [];
+  const lead = `On ${longDate(target.sentAt)}, ${target.from.name || target.from.email} wrote:`;
+  return {
+    ...base,
+    to,
+    cc: extra.filter((email, index) => !to.includes(email) && extra.indexOf(email) === index),
+    subject: `Re: ${bare}`,
+    quote: `${lead}\n${splitQuoted(target.bodyPlain).own.split("\n").map((line) => `> ${line}`).join("\n")}`,
+  };
+}
+
+const fullBody = (fields: Fields) => (fields.quote ? `${fields.body.trimEnd()}\n\n${fields.quote}` : fields.body);
+
+type SaveState = "idle" | "saving" | "saved" | "error";
+
+export function Composer({
+  request,
   accounts,
-  conversation,
+  aiEnabled,
+  backgroundSending,
+  onClose,
   onSent,
 }: {
-  state: ComposeState | null;
-  onOpenChange: (open: boolean) => void;
+  request: ComposeRequest;
   accounts: AccountView[];
-  /** Reader detail when the compose targets the open conversation. */
-  conversation: ConversationDetail | null;
+  aiEnabled: boolean;
+  /** False when scheduled messages only go out while an Inbox is open. */
+  backgroundSending: boolean;
+  onClose: (result: "kept" | "discarded" | "untouched" | "scheduled") => void;
   onSent: (conversationId: string | null) => void;
 }) {
   const { toast } = useToast();
-  const [to, setTo] = React.useState("");
-  const [cc, setCc] = React.useState("");
-  const [bcc, setBcc] = React.useState("");
-  const [showCcBcc, setShowCcBcc] = React.useState(false);
-  const [subject, setSubject] = React.useState("");
-  const [body, setBody] = React.useState("");
-  const [accountId, setAccountId] = React.useState(accounts[0]?.id ?? "");
-  const [sending, setSending] = React.useState(false);
-  const [aiBusy, setAiBusy] = React.useState(false);
-  const [scheduleAt, setScheduleAt] = React.useState("");
-  const [confirmDeleteDraft, setConfirmDeleteDraft] = React.useState(false);
-  const [draftId, setDraftId] = React.useState<string | null>(null);
+  const phone = useMediaQuery("(max-width: 767px)");
+  const { kind, conversation } = request;
+  const [initial] = React.useState(() => initialFields(request, accounts));
+  const [fields, setFields] = React.useState(initial);
+  const [pending, setPending] = React.useState({ to: "", cc: "", bcc: "" });
+  const [showCopies, setShowCopies] = React.useState(initial.cc.length + initial.bcc.length > 0);
+  const [saveState, setSaveState] = React.useState<SaveState>(request.draft?.id ? "saved" : "idle");
+  const [busy, setBusy] = React.useState<"sending" | "scheduling" | "closing" | null>(null);
+  const [problem, setProblem] = React.useState<{ text: string; unconfirmed: boolean } | null>(
+    request.draft?.errorMessage
+      ? { text: request.draft.errorMessage, unconfirmed: request.draft.state === "unconfirmed" }
+      : null,
+  );
+  const [confirm, setConfirm] = React.useState<"discard" | "resend" | "no-subject" | null>(null);
+  const [writing, setWriting] = React.useState(false);
+  const [previousBody, setPreviousBody] = React.useState<string | null>(null);
   const bodyRef = React.useRef<HTMLTextAreaElement>(null);
+  const abortRef = React.useRef<AbortController | null>(null);
+  const draftId = React.useRef<string | undefined>(request.draft?.id || undefined);
+  const savedText = React.useRef(JSON.stringify(initial));
+  const queue = React.useRef<Promise<boolean>>(Promise.resolve(true));
 
-  const kind = state?.kind ?? "to";
+  const isReply = kind === "reply" || kind === "reply-all";
+  const target = targetOf(request);
+  const forwarded = kind === "forward" ? (target?.attachments.filter((file) => !file.isInline) ?? []) : [];
+  const account = accounts.find((item) => item.id === fields.accountId);
+  const locked = request.draft?.state === "unconfirmed" || problem?.unconfirmed === true;
+  const [thread] = React.useState(() => ({
+    conversationId: request.draft?.conversationId ?? conversation?.id ?? null,
+    replyToMessageId: request.draft?.replyToMessageId ?? target?.id ?? null,
+  }));
+  const latest = React.useRef(fields);
+  const current: Fields = {
+    ...fields,
+    to: [...fields.to, ...splitAddresses(pending.to)],
+    cc: [...fields.cc, ...splitAddresses(pending.cc)],
+    bcc: [...fields.bcc, ...splitAddresses(pending.bcc)],
+  };
+  const snapshot = JSON.stringify(current);
+  const changed = snapshot !== JSON.stringify(initial);
 
-  // Prefill when the dialog opens (new compose, or editing a draft).
   React.useEffect(() => {
-    if (!state) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- deliberate one-shot prefill when the composer opens
-    setDraftId(state.draft?.id ?? null);
+    latest.current = JSON.parse(snapshot) as Fields;
+  }, [snapshot]);
 
-    if (state.draft) {
-      setTo(state.draft.to.join(", "));
-      setCc(state.draft.cc.join(", "));
-      setBcc(state.draft.bcc.join(", "));
-      setShowCcBcc(state.draft.cc.length > 0 || state.draft.bcc.length > 0);
-      setSubject(state.draft.subject);
-      setBody(state.draft.bodyPlain);
-      return;
-    }
+  /** Saves run one after another, so an older version never overwrites a newer one. */
+  const save = React.useCallback(
+    (options: { scheduledAt?: Date; background: boolean }): Promise<boolean> => {
+      queue.current = queue.current.then(async () => {
+        const value = latest.current;
+        const text = JSON.stringify(value);
+        if (!options.scheduledAt && draftId.current && text === savedText.current) return true;
+        setSaveState("saving");
+        const result = await saveDraftAction(
+          {
+            draftId: draftId.current,
+            accountId: value.accountId,
+            ...thread,
+            composeKind: kind,
+            to: value.to,
+            cc: value.cc,
+            bcc: value.bcc,
+            subject: value.subject,
+            bodyPlain: fullBody(value),
+            scheduledAtIso: options.scheduledAt?.toISOString() ?? null,
+          },
+          { background: options.background },
+        ).catch(() => ({ ok: false, message: "You appear to be offline.", data: undefined }));
+        if (result.ok && result.data) {
+          draftId.current = result.data.draftId;
+          savedText.current = text;
+          setSaveState("saved");
+          return true;
+        }
+        setSaveState("error");
+        if (!options.background) setProblem({ text: result.message ?? "The draft couldn't be saved.", unconfirmed: false });
+        return false;
+      });
+      return queue.current;
+    },
+    [kind, thread],
+  );
 
-    const target = conversation && conversation.id === state.conversationId ? conversation : null;
-    if (!target) {
-      setTo("");
-      setCc("");
-      setBcc("");
-      setSubject("");
-      setBody("");
-      return;
-    }
+  // Autosave after a pause in typing.
+  React.useEffect(() => {
+    if (!changed || busy || locked) return;
+    const timer = window.setTimeout(() => void save({ background: true }), 1200);
+    return () => window.clearTimeout(timer);
+  }, [snapshot, changed, busy, locked, save]);
 
-    const lastIncoming = [...target.messages].reverse().find((message) => !message.isFromOwner);
-    if (kind === "reply" && lastIncoming) {
-      setTo(lastIncoming.from.email);
-      setCc("");
-      setBcc("");
-    } else if (kind === "reply-all" && lastIncoming) {
-      const others = lastIncoming.to
-        .map((participant) => participant.email)
-        .filter((email) => email !== target.accountEmailAddress);
-      setTo([lastIncoming.from.email, ...others].join(", "));
-      setCc(lastIncoming.cc.map((participant) => participant.email).join(", "));
-      setBcc("");
-    } else {
-      setTo("");
-      setCc("");
-      setBcc("");
-    }
-    const baseSubject = target.subject.replace(/^(re|fwd):\s*/i, "");
-    setSubject(`${SUBJECT_PREFIX[kind as "reply" | "reply-all" | "forward"] ?? ""}${baseSubject}`);
-    setBody(kind === "forward" ? `${buildQuote(target)}${buildFullThread(target)}` : buildQuote(target).replace(/^\n+/, "\n"));
-    setShowCcBcc(kind === "reply-all" && Boolean(lastIncoming?.cc.length));
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- prefill once per compose open
-  }, [state]);
+  // Leaving the page with unsaved text asks first.
+  React.useEffect(() => {
+    if (!changed || saveState === "saved") return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [changed, saveState]);
 
-  if (!state) return null;
+  React.useEffect(() => () => abortRef.current?.abort(), []);
 
-  const toList = to.split(/[,;]/).map((item) => item.trim()).filter(Boolean);
-  const ccList = cc.split(/[,;]/).map((item) => item.trim()).filter(Boolean);
-  const bccList = bcc.split(/[,;]/).map((item) => item.trim()).filter(Boolean);
-  const canSend = toList.length > 0 && !sending;
+  const update = (patch: Partial<Fields>) => setFields((value) => ({ ...value, ...patch }));
 
-  async function persistDraft(options: { scheduledAtIso?: string | null } = {}) {
-    const result = await saveDraftAction({
-      draftId: draftId ?? undefined,
-      conversationId: state!.conversationId,
-      composeKind: state!.kind,
-      to: toList,
-      cc: ccList,
-      bcc: bccList,
-      subject,
-      bodyPlain: body,
-      scheduledAtIso: options.scheduledAtIso ?? null,
-    });
-    if (result.ok && result.data) {
-      setDraftId(result.data.draftId);
-    } else {
-      toast({ title: "Couldn't save draft", description: result.message, variant: "danger" });
-    }
-    return result;
+  async function close() {
+    if (busy) return;
+    if (!changed || locked) return onClose(draftId.current && changed ? "kept" : "untouched");
+    setBusy("closing");
+    const saved = await save({ background: true });
+    setBusy(null);
+    if (saved) onClose("kept");
+    else setProblem({ text: "Your draft couldn't be saved. Copy your text before closing, or discard it.", unconfirmed: false });
   }
 
-  async function handleSend() {
-    if (!canSend) return;
-    setSending(true);
-    const saved = await persistDraft();
-    if (!saved.ok) {
-      setSending(false);
-      return;
-    }
-    const result = await sendDraftAction(draftId!);
-    setSending(false);
-    if (!result.ok) {
-      toast({ title: "Send failed", description: result.message, variant: "danger" });
-      return;
-    }
-    toast({
-      title: result.data?.alreadySent ? "Already sent" : "Sent",
-      description: result.data?.alreadySent ? "Your earlier send went through — no duplicate was created." : undefined,
-      variant: "success",
-    });
-    onSent(result.data?.conversationId ?? null);
+  function checkRecipients(): boolean {
+    const invalid = findInvalidAddresses([...current.to, ...current.cc, ...current.bcc]);
+    if (current.to.length === 0) setProblem({ text: "Add at least one recipient.", unconfirmed: false });
+    else if (invalid.length > 0) setProblem({ text: `Check this address: ${invalid[0]}`, unconfirmed: false });
+    else return true;
+    return false;
   }
 
-  async function handleAi(mode: string) {
-    if (!state?.conversationId && mode === "draft") {
-      toast({ title: "Open a conversation first", description: "AI drafting uses the thread as context.", variant: "info" });
+  async function send(options: { withoutSubject?: boolean; resend?: boolean } = {}) {
+    if (busy || !checkRecipients()) return;
+    if (!current.subject.trim() && !options.withoutSubject && !locked) return setConfirm("no-subject");
+    setConfirm(null);
+    setProblem(null);
+    setBusy("sending");
+    latest.current = current;
+    if (!locked && !(await save({ background: true }))) {
+      setBusy(null);
+      setProblem({ text: "The message couldn't be saved, so it wasn't sent. Try again.", unconfirmed: false });
       return;
     }
-    setAiBusy(true);
+    const result = await sendDraftAction(draftId.current!, { resendUnconfirmed: options.resend }).catch(() => ({
+      ok: false as const,
+      code: "unconfirmed",
+      message: "The connection dropped while sending. Check whether the message was sent before trying again.",
+      data: undefined,
+    }));
+    setBusy(null);
+    if (result.ok) {
+      toast({ title: result.data?.alreadySent ? "Already sent" : "Message sent", variant: "success" });
+      onSent(result.data?.conversationId ?? null);
+    } else {
+      setProblem({ text: result.message ?? "The message wasn't sent.", unconfirmed: result.code === "unconfirmed" });
+    }
+  }
+
+  async function schedule(at: Date) {
+    if (busy || !checkRecipients()) return;
+    setProblem(null);
+    setBusy("scheduling");
+    latest.current = current;
+    const saved = await save({ background: false, scheduledAt: at });
+    setBusy(null);
+    if (!saved) return;
+    toast({ title: `Scheduled for ${shortDateTime(at)}`, variant: "success" });
+    onClose("scheduled");
+  }
+
+  async function write(mode: string) {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setWriting(true);
+    setProblem(null);
     try {
       const response = await fetch("/api/inbox/ai/reply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          conversationId: state?.conversationId,
-          mode,
-          draftText: mode === "draft" || mode === "follow-up" || mode === "meeting-invite" ? undefined : body,
-        }),
+        body: JSON.stringify({ conversationId: thread.conversationId, mode, draftText: fields.body }),
+        signal: controller.signal,
       });
-      const payload = (await response.json().catch(() => null)) as { ok?: boolean; text?: string; message?: string } | null;
-      if (!payload?.ok || !payload.text) {
-        toast({ title: "AI assist unavailable", description: payload?.message ?? "Try again in a moment.", variant: "danger" });
-        return;
+      const result = (await response.json().catch(() => null)) as { ok?: boolean; text?: string; message?: string } | null;
+      if (result?.ok && result.text) {
+        setPreviousBody(fields.body);
+        update({ body: result.text });
+        bodyRef.current?.focus();
+      } else {
+        setProblem({ text: result?.message ?? "Writing help didn't answer. Your text is unchanged.", unconfirmed: false });
       }
-      setBody(payload.text);
-      toast({ title: "Draft updated", description: "Edit freely — nothing sends without you.", variant: "success" });
-      bodyRef.current?.focus();
+    } catch {
+      if (!controller.signal.aborted) setProblem({ text: "Writing help couldn't be reached. Your text is unchanged.", unconfirmed: false });
     } finally {
-      setAiBusy(false);
+      setWriting(false);
     }
   }
 
+  async function discard() {
+    setConfirm(null);
+    setBusy("closing");
+    await queue.current;
+    const result = draftId.current ? await deleteDraftAction(draftId.current).catch(() => ({ ok: false, message: undefined })) : { ok: true };
+    setBusy(null);
+    if (result.ok) onClose("discarded");
+    else setProblem({ text: ("message" in result && result.message) || "The draft couldn't be deleted.", unconfirmed: false });
+  }
+
+  const status =
+    saveState === "saving" ? "Saving…" : saveState === "saved" ? "Draft saved" : saveState === "error" ? "Not saved" : "";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center" role="dialog" aria-modal="true" aria-label={kind === "to" ? "Compose message" : "Reply"}>
-      <button type="button" className="absolute inset-0 bg-inverse/40 backdrop-blur-[2px]" aria-label="Close composer" onClick={() => onOpenChange(false)} />
-      <div className="relative flex max-h-[92svh] w-full max-w-2xl animate-slide-up flex-col overflow-hidden rounded-t-2xl border border-border bg-background shadow-xl sm:rounded-2xl">
-        {/* Header */}
-        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border px-4">
-          <h2 className="text-sm font-semibold text-foreground">
-            {kind === "to" ? "New message" : kind === "forward" ? "Forward" : "Reply"}
-          </h2>
-          <span className="ml-auto" />
-          {draftId ? (
-            <Tooltip content="Delete this draft">
-              <Button variant="ghost" size="icon-sm" aria-label="Delete draft" onClick={() => setConfirmDeleteDraft(true)}>
-                <Trash2 aria-hidden="true" />
-              </Button>
-            </Tooltip>
-          ) : null}
-          <Button variant="ghost" size="icon-sm" aria-label="Close" onClick={() => onOpenChange(false)}>
-            <X aria-hidden="true" />
-          </Button>
-        </div>
-
-        {/* Recipients + subject */}
-        <div className="shrink-0 space-y-1.5 border-b border-border px-4 py-3">
-          <div className="flex items-center gap-2">
-            <span className="w-10 shrink-0 text-right text-xs font-medium text-muted-foreground">To</span>
-            <Input
-              aria-label="Recipients"
-              placeholder="name@company.com, more@company.com"
-              className="h-8 border-transparent bg-transparent px-1 text-[13px] shadow-none focus-visible:border-border focus-visible:bg-background"
-              value={to}
-              onChange={(event) => setTo(event.target.value)}
-            />
-            {!showCcBcc ? (
-              <button type="button" onClick={() => setShowCcBcc(true)} className="shrink-0 rounded p-1 text-2xs font-medium text-brand-600 transition-colors hover:bg-brand-50">
-                Cc/Bcc
-              </button>
-            ) : null}
-          </div>
-          {showCcBcc ? (
-            <>
-              <div className="flex items-center gap-2">
-                <span className="w-10 shrink-0 text-right text-xs font-medium text-muted-foreground">Cc</span>
-                <Input aria-label="Cc" className="h-8 border-transparent bg-transparent px-1 text-[13px] shadow-none focus-visible:border-border focus-visible:bg-background" value={cc} onChange={(event) => setCc(event.target.value)} />
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-10 shrink-0 text-right text-xs font-medium text-muted-foreground">Bcc</span>
-                <Input aria-label="Bcc" className="h-8 border-transparent bg-transparent px-1 text-[13px] shadow-none focus-visible:border-border focus-visible:bg-background" value={bcc} onChange={(event) => setBcc(event.target.value)} />
-              </div>
-            </>
-          ) : null}
-          <div className="flex items-center gap-2">
-            <span className="w-10 shrink-0 text-right text-xs font-medium text-muted-foreground">Subject</span>
-            <Input
-              aria-label="Subject"
-              placeholder="Subject"
-              className="h-8 border-transparent bg-transparent px-1 text-[13px] font-medium shadow-none focus-visible:border-border focus-visible:bg-background"
-              value={subject}
-              onChange={(event) => setSubject(event.target.value)}
-            />
-          </div>
-        </div>
-
-        {/* Body */}
-        <textarea
-          ref={bodyRef}
-          aria-label="Message body"
-          placeholder="Write your message… ⌘+Enter sends."
-          className="min-h-[180px] flex-1 resize-none px-4 py-3 text-[13px] leading-relaxed text-foreground outline-none placeholder:text-subtle-foreground"
-          value={body}
-          onChange={(event) => setBody(event.target.value)}
-          onKeyDown={(event) => {
-            if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+    <DialogPrimitive.Root open modal={phone} onOpenChange={(open) => (open ? undefined : void close())}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Content
+          aria-describedby={undefined}
+          onInteractOutside={(event) => event.preventDefault()}
+          onOpenAutoFocus={(event) => {
+            if (isReply || request.draft) {
               event.preventDefault();
-              handleSend();
+              bodyRef.current?.focus();
+              bodyRef.current?.setSelectionRange(0, 0);
             }
           }}
-        />
-
-        {/* Footer */}
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-surface px-4 py-2.5">
-          <Button size="sm" loading={sending} disabled={!canSend} onClick={handleSend}>
-            {sending ? null : <Send aria-hidden="true" />}
-            Send
-          </Button>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" disabled={aiBusy}>
-                {aiBusy ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Sparkles aria-hidden="true" />}
-                AI assist
-                <ChevronDown className="size-3.5" aria-hidden="true" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="w-56">
-              <DropdownMenuLabel>Write</DropdownMenuLabel>
-              <DropdownMenuItem onClick={() => handleAi("draft")}>Draft a reply from the thread</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleAi("follow-up")}>Write a follow-up nudge</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleAi("meeting-invite")}>Suggest a meeting invite</DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuLabel>Transform your text</DropdownMenuLabel>
-              <DropdownMenuItem onClick={() => handleAi("professional")} disabled={!body}>Make professional</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleAi("friendly")} disabled={!body}>Make friendly</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleAi("concise")} disabled={!body}>Make concise</DropdownMenuItem>
-              <DropdownMenuItem onClick={() => handleAi("expand")} disabled={!body}>Expand</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-
-          <Button variant="ghost" size="sm" onClick={() => persistDraft().then((result) => {
-            if (result.ok) toast({ title: "Draft saved", variant: "success" });
-          })}>
-            Save draft
-          </Button>
-
-          <div className="ml-auto flex items-center gap-2">
-            <input
-              type="datetime-local"
-              aria-label="Schedule send time"
-              className="h-8 rounded-lg border border-border-strong bg-background px-2 text-xs text-foreground"
-              value={scheduleAt}
-              onChange={(event) => setScheduleAt(event.target.value)}
-            />
-            <Tooltip content="Sends automatically at the chosen time (dispatched on your next inbox visit — a background worker in production).">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!canSend || !scheduleAt}
-                onClick={async () => {
-                  const result = await persistDraft({ scheduledAtIso: new Date(scheduleAt).toISOString() });
-                  if (result.ok) {
-                    toast({ title: "Scheduled", description: new Date(scheduleAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }), variant: "success" });
-                    onSent(null);
-                  }
-                }}
-              >
-                <CalendarClock aria-hidden="true" />
-                Schedule
-              </Button>
-            </Tooltip>
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              void send();
+            }
+          }}
+          className="fixed inset-0 z-40 flex flex-col bg-elevated outline-none animate-slide-up md:inset-auto md:bottom-0 md:right-6 md:h-[min(40rem,calc(100svh-5rem))] md:w-[36rem] md:rounded-t-xl md:border md:border-b-0 md:shadow-xl"
+        >
+          <div className="flex h-12 shrink-0 items-center gap-2 border-b border-border pl-4 pr-2">
+            <DialogPrimitive.Title className="text-body font-semibold text-foreground">{TITLES[kind]}</DialogPrimitive.Title>
+            <span role="status" className={saveState === "error" ? "text-caption text-danger-700" : "text-caption text-subtle-foreground"}>
+              {status}
+            </span>
+            <span className="flex-1" />
+            <Button variant="ghost" size="icon-sm" className="max-md:size-11" aria-label="Save and close" loading={busy === "closing"} onClick={() => void close()}>
+              {busy === "closing" ? null : <X aria-hidden="true" />}
+            </Button>
           </div>
-        </div>
 
-        {accounts.length > 1 ? (
-          <div className="flex shrink-0 items-center gap-2 border-t border-border px-4 py-1.5">
-            <span className="text-2xs text-subtle-foreground">Sending from</span>
-            <select
-              aria-label="Sending account"
-              className="h-6 rounded-md border border-border bg-background px-1.5 text-2xs text-foreground"
-              value={accountId}
-              onChange={(event) => setAccountId(event.target.value)}
-            >
-              {accounts.map((account) => (
-                <option key={account.id} value={account.id}>
-                  {account.displayName}
-                </option>
-              ))}
-            </select>
-            {accounts.find((account) => account.id === accountId)?.isDevelopment ? (
-              <span className="text-2xs text-subtle-foreground">— sample data mailbox</span>
+          {problem ? (
+            <div role="alert" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-danger-200 bg-danger-50 px-4 py-2.5 text-[13px] text-danger-700">
+              <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
+              <p className="min-w-0 flex-1 basis-48">{problem.text}</p>
+              {problem.unconfirmed ? (
+                <span className="flex gap-2">
+                  <Button variant="outline" size="xs" loading={busy === "sending"} onClick={() => void send()}>
+                    Check again
+                  </Button>
+                  <Button variant="outline" size="xs" onClick={() => setConfirm("resend")}>
+                    Send anyway
+                  </Button>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
+          {request.draft?.state === "scheduled" && request.draft.scheduledAt ? (
+            <p role="status" className="shrink-0 border-b border-border bg-surface px-4 py-2 text-[13px] text-muted-foreground">
+              {changed
+                ? "No longer scheduled, because you changed it. Send it or pick a new time."
+                : `Scheduled for ${shortDateTime(new Date(request.draft.scheduledAt))}. Changing it cancels the scheduled time.`}
+            </p>
+          ) : null}
+
+          <fieldset disabled={busy === "sending" || locked} className="flex min-h-0 flex-1 flex-col">
+            <legend className="sr-only">Message</legend>
+            <div className="shrink-0">
+              {accounts.length > 1 ? (
+                <div className="flex items-center gap-2 border-b border-border px-4 py-1">
+                  <span className="w-12 shrink-0 text-[13px] text-muted-foreground">From</span>
+                  <Select
+                    value={fields.accountId}
+                    // A reply has to come from the mailbox that holds the thread.
+                    disabled={isReply}
+                    onValueChange={(accountId) => update({ accountId })}
+                  >
+                    <SelectTrigger aria-label="Send from" className="h-8 border-transparent bg-transparent px-1 text-[13px] shadow-none disabled:border-transparent disabled:bg-transparent disabled:[&>svg]:hidden">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {accounts.map((item) => (
+                        <SelectItem key={item.id} value={item.id} disabled={item.status === "needs-reconnect"}>
+                          {item.emailAddress}
+                          {item.isDevelopment ? " (sample data)" : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ) : null}
+              <RecipientField
+                label="To"
+                values={fields.to}
+                pending={pending.to}
+                onChange={(to) => update({ to })}
+                onPendingChange={(to) => setPending((value) => ({ ...value, to }))}
+                autoFocus={!isReply && !request.draft && fields.to.length === 0}
+                trailing={
+                  showCopies ? null : (
+                    <Button variant="ghost" size="xs" onClick={() => setShowCopies(true)}>
+                      Cc Bcc
+                    </Button>
+                  )
+                }
+              />
+              {showCopies ? (
+                <>
+                  <RecipientField label="Cc" values={fields.cc} pending={pending.cc} onChange={(cc) => update({ cc })} onPendingChange={(cc) => setPending((value) => ({ ...value, cc }))} />
+                  <RecipientField label="Bcc" values={fields.bcc} pending={pending.bcc} onChange={(bcc) => update({ bcc })} onPendingChange={(bcc) => setPending((value) => ({ ...value, bcc }))} />
+                </>
+              ) : null}
+              <div className="flex items-center gap-2 border-b border-border px-4 py-1.5">
+                <label htmlFor="composer-subject" className="w-12 shrink-0 text-[13px] text-muted-foreground">
+                  Subject
+                </label>
+                <input
+                  id="composer-subject"
+                  value={fields.subject}
+                  maxLength={900}
+                  onChange={(event) => update({ subject: event.target.value })}
+                  className="h-7 min-w-0 flex-1 bg-transparent text-[16px] font-medium text-foreground outline-none sm:text-[13px]"
+                />
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+              <textarea
+                ref={bodyRef}
+                aria-label="Message"
+                value={fields.body}
+                onChange={(event) => update({ body: event.target.value })}
+                className="min-h-40 w-full flex-1 resize-none bg-transparent px-4 py-3 text-[16px] leading-[1.6] text-foreground outline-none sm:text-[14px]"
+              />
+              {fields.quote ? (
+                <details className="shrink-0 px-4 pb-3 text-[13px]">
+                  <summary className="w-fit cursor-pointer rounded text-caption text-muted-foreground hover:text-foreground">Quoted message included</summary>
+                  <p className="mt-2 max-h-40 overflow-y-auto whitespace-pre-wrap border-l-2 border-border pl-3 text-muted-foreground">
+                    {fields.quote.replace(/^>\s?/gm, "")}
+                  </p>
+                  <Button variant="ghost" size="xs" className="mt-1" onClick={() => update({ quote: "" })}>
+                    Remove quote
+                  </Button>
+                </details>
+              ) : null}
+              {kind === "forward" && !conversation ? (
+                <p className="flex shrink-0 items-center gap-1.5 px-4 pb-3 text-caption text-muted-foreground">
+                  <Paperclip className="size-3.5" aria-hidden="true" />
+                  Attachments of the original message are sent along.
+                </p>
+              ) : null}
+              {forwarded.length > 0 ? (
+                <p className="flex shrink-0 items-center gap-1.5 px-4 pb-3 text-caption text-muted-foreground">
+                  <Paperclip className="size-3.5" aria-hidden="true" />
+                  Includes {forwarded.map((file) => file.filename).join(", ")}
+                </p>
+              ) : null}
+            </div>
+
+            {previousBody !== null || writing ? (
+              <div className="flex shrink-0 items-center gap-2 border-t border-border bg-brand-50 px-4 py-1.5 text-caption text-brand-800" role="status">
+                <Sparkles className="size-3.5" aria-hidden="true" />
+                <span className="flex-1">{writing ? "Writing…" : "AI changed this text. Check it before you send."}</span>
+                {writing ? (
+                  <Button variant="ghost" size="xs" onClick={() => abortRef.current?.abort()}>
+                    Stop
+                  </Button>
+                ) : (
+                  <>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        update({ body: previousBody! });
+                        setPreviousBody(null);
+                      }}
+                    >
+                      <Undo2 aria-hidden="true" />
+                      Undo
+                    </Button>
+                    <Button variant="ghost" size="xs" onClick={() => setPreviousBody(null)}>
+                      Keep
+                    </Button>
+                  </>
+                )}
+              </div>
             ) : null}
-          </div>
-        ) : accounts[0]?.isDevelopment ? (
-          <div className="shrink-0 border-t border-border px-4 py-1.5 text-2xs text-subtle-foreground">
-            Sending from your development mailbox (sample data).
-          </div>
-        ) : null}
-      </div>
+          </fieldset>
 
-      <ConfirmDialog
-        open={confirmDeleteDraft}
-        onOpenChange={setConfirmDeleteDraft}
-        tone="danger"
-        title="Delete this draft?"
-        description="The draft is removed permanently. Sent messages are not affected."
-        confirmLabel="Delete draft"
-        onConfirm={async () => {
-          if (draftId) await deleteDraftAction(draftId);
-          setConfirmDeleteDraft(false);
-          onSent(null);
+          <div className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-2.5 max-md:pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
+            <div className="flex">
+              <Button className="rounded-r-none max-md:h-11" loading={busy === "sending"} disabled={busy !== null || writing || locked} onClick={() => void send()}>
+                Send
+              </Button>
+              <SchedulePopover disabled={busy !== null || writing || locked} backgroundSending={backgroundSending} onSchedule={(at) => void schedule(at)} />
+            </div>
+            {aiEnabled ? (
+              <WriteMenu
+                disabled={writing || busy !== null || locked}
+                hasThread={thread.conversationId !== null}
+                hasText={fields.body.trim() !== ""}
+                onSelect={(mode) => void write(mode)}
+              />
+            ) : null}
+            {account?.isDevelopment ? (
+              <span className="flex min-w-0 items-center gap-1.5 text-caption text-subtle-foreground">
+                <SampleTag />
+                <span className="truncate max-sm:hidden">Not delivered to anyone</span>
+              </span>
+            ) : null}
+            <span className="flex-1" />
+            <Button
+              variant="ghost"
+              size="icon"
+              className="max-md:size-11"
+              aria-label="Discard draft"
+              title="Discard draft"
+              disabled={busy !== null}
+              onClick={() => (changed || draftId.current ? setConfirm("discard") : onClose("untouched"))}
+            >
+              <Trash2 aria-hidden="true" />
+            </Button>
+          </div>
+
+          <ConfirmDialog
+            open={confirm === "discard"}
+            onOpenChange={() => setConfirm(null)}
+            tone="danger"
+            title="Discard this draft?"
+            description="The text will be deleted. This can't be undone."
+            confirmLabel="Discard"
+            onConfirm={() => void discard()}
+          />
+          <ConfirmDialog
+            open={confirm === "no-subject"}
+            onOpenChange={() => setConfirm(null)}
+            title="Send without a subject?"
+            confirmLabel="Send"
+            onConfirm={() => void send({ withoutSubject: true })}
+          />
+          <ConfirmDialog
+            open={confirm === "resend"}
+            onOpenChange={() => setConfirm(null)}
+            title="Send this message again?"
+            description="The first attempt may have gone through. Look in your Sent mail first; sending again could deliver it twice."
+            confirmLabel="Send again"
+            onConfirm={() => void send({ resend: true, withoutSubject: true })}
+          />
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}
+
+function SchedulePopover({
+  disabled,
+  backgroundSending,
+  onSchedule,
+}: {
+  disabled: boolean;
+  backgroundSending: boolean;
+  onSchedule: (at: Date) => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          size="icon"
+          aria-label="Schedule sending"
+          disabled={disabled}
+          className="w-8 rounded-l-none border-l border-ink-foreground/20 max-md:h-11 max-md:w-11"
+        >
+          <ChevronDown aria-hidden="true" />
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" side="top" className="w-80 p-2">
+        <ScheduleOptions
+          backgroundSending={backgroundSending}
+          onSchedule={(at) => {
+            setOpen(false);
+            onSchedule(at);
+          }}
+        />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function ScheduleOptions({ backgroundSending, onSchedule }: { backgroundSending: boolean; onSchedule: (at: Date) => void }) {
+  const [presets] = React.useState(() => timePresets());
+  const [minimum] = React.useState(() => toLocalInput(new Date()));
+  const [custom, setCustom] = React.useState("");
+  const date = fromLocalInput(custom);
+  return (
+    <div>
+      <p className="px-2.5 py-1.5 text-caption font-semibold text-subtle-foreground">Send later</p>
+      {presets.map(({ label, at }) => (
+        <Button key={label} variant="ghost" className="w-full justify-start px-2.5 font-normal text-foreground" onClick={() => onSchedule(at)}>
+          {label}
+          <span className="ml-auto text-caption text-subtle-foreground">{shortDateTime(at)}</span>
+        </Button>
+      ))}
+      <form
+        className="mt-1 flex gap-2 border-t border-border px-1 pt-2.5"
+        onSubmit={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (date) onSchedule(date);
         }}
-      />
+      >
+        <div className="min-w-0 flex-1">
+          <Input type="datetime-local" aria-label="Date and time" min={minimum} value={custom} onChange={(event) => setCustom(event.target.value)} />
+        </div>
+        <Button type="submit" variant="outline" disabled={!date}>
+          <CalendarClock aria-hidden="true" />
+          Set
+        </Button>
+      </form>
+      {backgroundSending ? null : (
+        <p className="px-1 pt-2 text-caption text-muted-foreground">
+          Goes out while your Inbox is open, or the next time you open it after this time.
+        </p>
+      )}
     </div>
   );
 }
 
-function buildFullThread(conversation: ConversationDetail): string {
-  return conversation.messages
-    .map((message) => {
-      const header = `From: ${message.from.name} <${message.from.email}> — ${new Date(message.sentAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
-      return `---------- Forwarded message ----------\n${header}\nSubject: ${conversation.subject}\n\n${message.bodyPlain}`;
-    })
-    .join("\n\n");
+function WriteMenu({
+  disabled,
+  hasThread,
+  hasText,
+  onSelect,
+}: {
+  disabled: boolean;
+  hasThread: boolean;
+  hasText: boolean;
+  onSelect: (mode: string) => void;
+}) {
+  const item = (mode: string, label: string, enabled: boolean) => (
+    <DropdownMenuItem key={mode} disabled={!enabled} onSelect={() => onSelect(mode)}>
+      {label}
+    </DropdownMenuItem>
+  );
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="ghost" className="max-md:h-11" disabled={disabled}>
+          <Sparkles className="text-brand-600" aria-hidden="true" />
+          Write
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" side="top" className="w-56">
+        <DropdownMenuLabel>From the conversation</DropdownMenuLabel>
+        {item("draft", "Draft a reply", hasThread)}
+        {item("follow-up", "Draft a follow-up", hasThread)}
+        {item("meeting-invite", "Propose a meeting", hasThread)}
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>Your text</DropdownMenuLabel>
+        {item("fix", "Fix spelling and grammar", hasText)}
+        {item("concise", "Make it shorter", hasText)}
+        {item("expand", "Write it out", hasText)}
+        {item("professional", "More professional", hasText)}
+        {item("friendly", "Friendlier", hasText)}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
 }

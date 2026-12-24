@@ -7,10 +7,8 @@ import {
   Circle,
   Lightbulb,
   RefreshCw,
-  Sparkles,
   Square,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -95,7 +93,7 @@ export function MeetingIntelligencePanel({ meetingId }: { meetingId: string }) {
 
   if (error && !intel) {
     return (
-      <div className="rounded-xl border bg-background p-3 text-sm text-muted-foreground shadow-xs">
+      <div className="text-[13px] text-muted-foreground">
         {error}
       </div>
     );
@@ -106,14 +104,7 @@ export function MeetingIntelligencePanel({ meetingId }: { meetingId: string }) {
   const summaryText = generated.summary ?? intel?.summary?.text ?? null;
 
   return (
-    <div className="space-y-4 rounded-xl border bg-background p-3 shadow-xs">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
-          <Sparkles className="size-4 text-brand-500" aria-hidden="true" />
-          Meeting intelligence
-        </h3>
-        {intel?.meeting.isLive && <Badge variant="danger">live</Badge>}
-      </div>
+    <div className="space-y-4 text-[13px]">
 
       {aiUnavailable ? (
         <p className="text-sm text-muted-foreground">
@@ -125,7 +116,7 @@ export function MeetingIntelligencePanel({ meetingId }: { meetingId: string }) {
       {/* Readiness — deterministic, always available */}
       {intel && (
         <div>
-          <p className="mb-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          <p className="mb-1.5 text-xs font-medium text-muted-foreground">
             Readiness
           </p>
           <ul className="space-y-1">
@@ -149,7 +140,7 @@ export function MeetingIntelligencePanel({ meetingId }: { meetingId: string }) {
       {/* Suggestions — deterministic */}
       {intel && intel.suggestions.length > 0 && (
         <div>
-          <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          <p className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
             <Lightbulb className="size-3.5" aria-hidden="true" />
             Suggestions
           </p>
@@ -183,7 +174,7 @@ export function MeetingIntelligencePanel({ meetingId }: { meetingId: string }) {
         )}
       </div>
 
-      {error && intel && <p className="text-sm text-danger-600">{error}</p>}
+      {error && intel && <p className="text-sm text-danger-700">{error}</p>}
 
       {/* Generated outputs */}
       {busy === "brief" && !briefText && <Thinking label="Reading the series history, decisions and open items…" />}
@@ -238,7 +229,7 @@ function GeneratedBlock({ title, text }: { title: string; text: string }) {
             if (!trimmed) return null;
             if (/^#{1,3}\s/.test(trimmed)) {
               return (
-                <p key={i} className="pt-1 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <p key={i} className="pt-1 text-xs font-semibold text-muted-foreground">
                   {trimmed.replace(/^#{1,3}\s/, "")}
                 </p>
               );

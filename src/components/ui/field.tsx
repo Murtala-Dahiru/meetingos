@@ -43,7 +43,7 @@ export function Field({
         <label htmlFor={htmlFor} className="text-sm font-medium text-foreground">
           {label}
           {required ? (
-            <span className="ml-0.5 text-danger-600" aria-hidden="true">
+            <span className="ml-0.5 text-danger-700" aria-hidden="true">
               *
             </span>
           ) : null}
@@ -67,7 +67,7 @@ export function Field({
           })
         : children}
       {error ? (
-        <p id={`${htmlFor}-error`} role="alert" className="text-xs font-medium text-danger-600">
+        <p id={`${htmlFor}-error`} role="alert" className="text-xs font-medium text-danger-700">
           {error}
         </p>
       ) : null}

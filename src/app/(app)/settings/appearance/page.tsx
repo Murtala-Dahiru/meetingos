@@ -1,19 +1,8 @@
 import type { Metadata } from "next";
-import { AppearanceForm } from "@/components/settings/appearance-form";
-import { SettingsSectionHeading } from "@/components/settings/section-heading";
+import { AppearanceSettings } from "@/components/settings/personal";
 
-export const metadata: Metadata = {
-  title: "Settings — Appearance",
-};
+export const metadata: Metadata = { title: "Appearance" };
 
-export default function SettingsAppearancePage() {
-  return (
-    <>
-      <SettingsSectionHeading
-        title="Appearance"
-        description="Time format, calendar week, and display preferences for the workspace."
-      />
-      <AppearanceForm />
-    </>
-  );
+export default function AppearanceSettingsPage() {
+  return <AppearanceSettings />;
 }

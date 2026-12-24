@@ -8,15 +8,21 @@ import { cn } from "@/lib/utils";
  * treatment. `loading` swaps in a spinner and disables interaction.
  */
 const buttonVariants = cva(
-  "inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[background-color,border-color,color,box-shadow,opacity] duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
+  "inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-lg text-sm font-medium transition-[background-color,border-color,color,box-shadow,opacity,transform] duration-150 ease-out active:translate-y-px focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:shrink-0",
   {
     variants: {
       variant: {
-        primary: "bg-brand-600 text-white shadow-xs hover:bg-brand-700 active:bg-brand-800",
+        /** Ink — the default primary action. */
+        primary:
+          "bg-ink text-ink-foreground shadow-xs hover:bg-ink-hover",
+        /** Cobalt — reserved for intelligence and the single most important CTA on a surface. */
+        accent: "bg-brand-600 text-white shadow-xs hover:bg-brand-700 dark:hover:bg-brand-500",
+        /** Join, when the meeting is running or about to start. Nothing else. */
+        live: "bg-live-600 text-white shadow-xs hover:brightness-95",
         secondary:
-          "bg-foreground text-white shadow-xs hover:bg-foreground/90 active:bg-foreground/80",
+          "bg-surface-strong text-foreground hover:bg-border",
         outline:
-          "border border-border-strong bg-background text-foreground shadow-xs hover:bg-surface active:bg-surface-strong",
+          "border border-border-strong bg-background text-foreground shadow-xs hover:border-subtle-foreground/40 hover:bg-surface",
         ghost:
           "text-muted-foreground hover:bg-surface-strong hover:text-foreground active:bg-surface-strong",
         destructive:
@@ -29,6 +35,7 @@ const buttonVariants = cva(
         lg: "h-10 px-4",
         icon: "size-9",
         "icon-sm": "size-8",
+        "icon-xs": "size-7 [&_svg]:size-3.5",
       },
     },
     defaultVariants: {

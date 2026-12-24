@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { deliverDueBookingWork } from "@/lib/server/booking/work";
+import { deliverDueReminders } from "@/lib/server/calendar/reminders";
 import { prisma } from "@/lib/server/db";
+import { deliverDueFollowUps } from "@/lib/server/people/followups";
 import { getSessionUser } from "@/lib/server/session";
 import { rateLimit } from "@/lib/server/rate-limit";
 
@@ -19,6 +22,8 @@ export async function GET() {
   if (!user) {
     return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
   }
+  // The scheduler does this for everyone; an open app doesn't wait for it.
+  await Promise.all([deliverDueReminders(user.id), deliverDueFollowUps(user.id), deliverDueBookingWork({ userId: user.id })]).catch((error) => console.error("Reminder delivery failed", error));
   const [items, unreadCount] = await Promise.all([
     prisma.notification.findMany({
       where: { userId: user.id },

@@ -14,74 +14,61 @@ export interface ProviderRegistration {
   description: string;
   /** Client-side icon lookup (components can't cross the server boundary). */
   iconId: ProviderIconId;
-  /** OAuth scopes this provider would request — shown before connecting. */
-  scopes: string[];
+  /** What the user is asked to allow, in plain words. */
+  permissions: string[];
   availability: "available" | "blocked";
   /** Present when blocked — the honest reason shown in the UI. */
   blockedReason?: string;
   isDevelopment: boolean;
 }
 
-const GMAIL_SCOPES = [
-  "gmail.readonly",
-  "gmail.send",
-  "gmail.compose",
-  "gmail.modify",
-];
+/** Sample data stays out of production unless demo mode is switched on. */
+export function devMailboxEnabled(): boolean {
+  return process.env.NODE_ENV !== "production" || process.env.DEMO_MODE_ENABLED === "true";
+}
 
-const OUTLOOK_SCOPES = [
-  "offline_access",
-  "openid",
-  "email",
-  "profile",
-  "Mail.Read",
-  "Mail.ReadBasic",
-  "Mail.Send",
-  "Mail.ReadWrite",
-];
+function configured(prefix: "GMAIL" | "OUTLOOK"): boolean {
+  return Boolean(process.env[`${prefix}_CLIENT_ID`] && process.env[`${prefix}_CLIENT_SECRET`] && process.env.APP_URL);
+}
+
+const NOT_CONFIGURED = "Not available yet. An administrator has to set up this provider for your workspace first.";
 
 export function providerRegistrations(): ProviderRegistration[] {
-  const gmailConfigured = Boolean(
-    process.env.GMAIL_CLIENT_ID && process.env.GMAIL_CLIENT_SECRET,
-  );
-  const outlookConfigured = Boolean(
-    process.env.OUTLOOK_CLIENT_ID && process.env.OUTLOOK_CLIENT_SECRET,
-  );
-
+  const gmail = configured("GMAIL");
+  const outlook = configured("OUTLOOK");
   return [
     {
       id: "gmail",
       name: "Gmail",
-      description: "Sync Gmail threads, send as yourself, and triage with AI context.",
+      description: "Personal Gmail and Google Workspace mailboxes.",
       iconId: "mail",
-      scopes: GMAIL_SCOPES,
-      availability: gmailConfigured ? "available" : "blocked",
-      blockedReason: gmailConfigured
-        ? undefined
-        : "Needs a verified Google Cloud OAuth client (client ID + secret) with the Gmail scopes and an approved redirect URI. No Google credentials are configured in this environment, so connecting is disabled rather than simulated.",
+      permissions: ["Read your mail", "Organize it: read state, stars, archive, trash", "Send messages you write"],
+      availability: gmail ? "available" : "blocked",
+      blockedReason: gmail ? undefined : NOT_CONFIGURED,
       isDevelopment: false,
     },
     {
       id: "outlook",
-      name: "Microsoft Outlook",
-      description: "Sync Outlook mail through Microsoft Graph beside your other accounts.",
+      name: "Outlook",
+      description: "Outlook.com and Microsoft 365 mailboxes.",
       iconId: "mail",
-      scopes: OUTLOOK_SCOPES,
-      availability: outlookConfigured ? "available" : "blocked",
-      blockedReason: outlookConfigured
-        ? undefined
-        : "Needs an Azure AD app registration (client ID + secret) with Mail scopes and a verified redirect URI. No Microsoft credentials are configured in this environment, so connecting is disabled rather than simulated.",
+      permissions: ["Read your mail", "Organize it: read state, flags, archive, trash", "Send messages you write"],
+      availability: outlook ? "available" : "blocked",
+      blockedReason: outlook ? undefined : NOT_CONFIGURED,
       isDevelopment: false,
     },
-    {
-      id: "dev",
-      name: "Development mailbox",
-      description:
-        "A local mailbox with clearly labeled sample data. Exercises the real sync engine, threading, drafts, and sending — the same pipeline Gmail and Outlook use.",
-      iconId: "flask-conical",
-      scopes: [],
-      availability: "available",
-      isDevelopment: true,
-    },
+    ...(devMailboxEnabled()
+      ? [
+          {
+            id: "dev" as const,
+            name: "Development mailbox",
+            description: "Sample messages for testing. Nothing you send leaves MeetingOS.",
+            iconId: "flask-conical" as const,
+            permissions: [],
+            availability: "available" as const,
+            isDevelopment: true,
+          },
+        ]
+      : []),
   ];
 }

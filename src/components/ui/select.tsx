@@ -17,7 +17,7 @@ export function SelectTrigger({
   return (
     <SelectPrimitive.Trigger
       className={cn(
-        "flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-border-strong bg-background px-3 text-sm text-foreground shadow-xs transition-[border-color,box-shadow] duration-150 hover:border-muted-foreground/40 data-[placeholder]:text-subtle-foreground focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand-500/15 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface aria-[invalid=true]:border-danger-600 aria-[invalid=true]:focus-visible:ring-danger-500/15 [&>span]:truncate [&>span]:text-left",
+        "flex h-9 w-full items-center justify-between gap-2 rounded-lg border border-border-strong bg-elevated px-3 text-sm text-foreground shadow-xs transition-[border-color,box-shadow] duration-150 hover:border-muted-foreground/40 data-[placeholder]:text-subtle-foreground focus-visible:border-brand-500 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-brand-500/15 disabled:cursor-not-allowed disabled:border-border disabled:bg-surface aria-[invalid=true]:border-danger-600 aria-[invalid=true]:focus-visible:ring-danger-500/15 [&>span]:truncate [&>span]:text-left",
         "data-[state=open]:[&>svg:last-child]:rotate-180 [&>svg:last-child]:text-muted-foreground [&>svg:last-child]:transition-transform [&>svg:last-child]:duration-200",
         className,
       )}
@@ -44,7 +44,7 @@ export function SelectContent({
         sideOffset={6}
         collisionPadding={8}
         className={cn(
-          "relative z-50 max-h-72 min-w-[9rem] overflow-y-auto overflow-x-hidden rounded-xl border bg-background p-1 shadow-lg outline-none animate-zoom-in",
+          "relative z-50 max-h-72 min-w-[9rem] overflow-y-auto overflow-x-hidden rounded-xl border bg-elevated p-1 shadow-lg outline-none animate-zoom-in",
           position === "popper" && "min-w-[var(--radix-select-trigger-width)]",
           className,
         )}

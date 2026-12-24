@@ -30,7 +30,14 @@ function initialsOf(name: string) {
  * switching is verified server-side (POST /api/orgs/active) before the page
  * re-renders in the new organization.
  */
-export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
+export function WorkspaceSwitcher({
+  collapsed,
+  variant = "panel",
+}: {
+  collapsed: boolean;
+  /** "titlebar": borderless control that sits in the application frame. */
+  variant?: "panel" | "titlebar";
+}) {
   const router = useRouter();
   const { toast } = useToast();
   const account = useAccount();
@@ -59,19 +66,24 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
     <DropdownMenuTrigger asChild>
       <button
         type="button"
-        aria-label={`Workspace: ${workspaceName}. Switch workspace.`}
+        aria-label={`${workspaceName}, switch workspace`}
         aria-busy={switching}
         className={cn(
-          "flex h-9 items-center rounded-lg border bg-surface text-sm font-medium text-foreground transition-colors hover:bg-surface-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60",
-          collapsed ? "w-9 justify-center px-0" : "w-full gap-2.5 px-2.5",
+          "flex items-center rounded-lg text-[13px] font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60",
+          variant === "titlebar"
+            ? "h-8 min-w-0 max-w-56 shrink gap-2 px-2 hover:bg-chrome-hover"
+            : "h-9 border bg-background shadow-xs hover:border-border-strong",
+          variant !== "titlebar" && (collapsed ? "w-9 justify-center px-0" : "w-full gap-2.5 px-2.5"),
         )}
       >
-        <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-brand-600 text-2xs font-bold text-white">
+        <span aria-hidden="true" className="flex size-5 shrink-0 items-center justify-center rounded-[5px] bg-ink text-[10px] font-semibold tracking-tight text-ink-foreground">
           {initials || "M"}
         </span>
         {!collapsed ? (
           <>
-            <span className="min-w-0 flex-1 truncate text-left">{workspaceName}</span>
+            <span className={cn("min-w-0 flex-1 truncate text-left", variant === "titlebar" && "hidden xl:inline")}>
+              {workspaceName}
+            </span>
             <ChevronsUpDown className="size-3.5 shrink-0 text-subtle-foreground" aria-hidden="true" />
           </>
         ) : null}
@@ -86,7 +98,7 @@ export function WorkspaceSwitcher({ collapsed }: { collapsed: boolean }) {
         <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
         {(account?.memberships ?? []).map((m) => (
           <DropdownMenuItem key={m.organizationId} onSelect={() => void switchTo(m.organizationId)}>
-            <span className="flex size-4.5 shrink-0 items-center justify-center rounded-md bg-brand-600 text-[9px] font-bold text-white">
+            <span className="flex size-4.5 shrink-0 items-center justify-center rounded-[5px] bg-ink text-[9px] font-semibold text-ink-foreground">
               {initialsOf(m.name) || "M"}
             </span>
             <span className="truncate">{m.name}</span>

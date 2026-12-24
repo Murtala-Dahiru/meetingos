@@ -1,169 +1,169 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
-import { accessibleMeetingIds } from "@/lib/server/ai/memory/retrieval";
-import { normalizeEmail } from "./model";
+import { accountsOf, sharedMeetings, type SharedMeeting, type Subject, type Viewer } from "./access";
+import { followUpInclude, followUpView, type FollowUpView } from "./followups";
 
 /**
- * Commitments & follow-ups (Phase 8, Part 10).
- *
- * Categories are derived from explicit ownership and status data only:
- *  - "i-owe": meeting actions owned by the user (ownerId) from meetings the
- *    contact took part in, plus the user's open follow-ups about the contact.
- *  - "they-owe": meeting actions with ownerName exactly matching the contact
- *    (or one of their email identities) in meetings the user can access.
- *  - "waiting": blocked actions + open follow-ups awaiting a response.
- * Overdue/upcoming/completed are status overlays on the same records, never
- * separate storage. Mutations go through the canonical writers — this module
- * only reads and links.
+ * Who owes what. Ownership comes from the record: the owner's account, or a
+ * name typed in a meeting where exactly one attendee has that name and that
+ * attendee's address is this person's. A name alone never decides. Accepted
+ * suggestions count; unconfirmed ones do not.
  */
 
-export type CommitmentDirection = "i-owe" | "they-owe";
+export const OPEN_ACTION = ["assigned", "accepted", "blocked"];
 
-export interface CommitmentEntry {
+export interface CommitmentView {
   key: string;
-  direction: CommitmentDirection | null;
-  kind: "action" | "follow-up";
+  kind: "action" | "follow-up" | "decision";
   id: string;
   title: string;
   detail: string;
+  ownerName: string;
   dueAt: string | null;
   status: string;
-  priority?: string;
-  source: string;
-  meetingRecordId: string | null;
-  meetingTitle: string | null;
-  ownerName: string;
-  updatedAt: string;
+  completedAt: string | null;
   overdue: boolean;
-  upcoming: boolean;
+  /** Meeting title, or "Follow-up". */
+  source: string;
+  href: string | null;
+  meetingId: string | null;
+  /** The viewer may complete or reopen it. */
+  canUpdate: boolean;
+  followUp: FollowUpView | null;
 }
 
 export interface ContactCommitments {
-  iOwe: CommitmentEntry[];
-  theyOwe: CommitmentEntry[];
-  waiting: CommitmentEntry[];
-  completed: CommitmentEntry[];
-  openFollowUps: CommitmentEntry[];
+  mine: CommitmentView[];
+  theirs: CommitmentView[];
+  waiting: CommitmentView[];
+  completed: CommitmentView[];
+  /** Approved decisions somebody is responsible for. They have no due date and are not tasks. */
+  responsibilities: { id: string; title: string; ownerName: string; mine: boolean; decidedAt: string | null; meetingId: string; meetingTitle: string }[];
 }
 
-export async function getContactCommitments(
-  user: { id: string; email: string; name: string },
-  contactId: string,
-): Promise<ContactCommitments | null> {
-  const contact = await prisma.contact.findFirst({
-    where: { id: contactId, userId: user.id },
-    include: { identities: { where: { kind: "email" } } },
-  });
-  if (!contact) return null;
+type Owned = { ownerId: string | null; ownerName: string; meetingRecordId: string };
 
-  const emails = [normalizeEmail(contact.emailAddress), ...contact.identities.map((i) => i.value)];
-  const now = new Date();
-  const ownerVariants = [contact.name, ...emails];
-
-  // Meetings the user can access where this contact participated.
-  const scope = await accessibleMeetingIds(user);
-  const allIds = [...scope.ownIds, ...scope.foreign.keys()];
-  const relatedMeetingIds = allIds.length
-    ? (
-        await prisma.meetingRecord.findMany({
-          where: {
-            id: { in: allIds },
-            OR: [
-              { calendarEvent: { participants: { some: { emailAddress: { in: emails } } } } },
-              { invitations: { some: { email: { in: emails } } } },
-            ],
-          },
-          select: { id: true, title: true },
-        })
-      ).map((m) => m.id)
-    : [];
-  const roomMatches = allIds.length
-    ? await prisma.meetingParticipant.findMany({
-        where: {
-          meetingRoom: { meetingRecordId: { in: allIds } },
-          userId: { not: null },
-          user: { email: { in: emails } },
-        },
-        select: { meetingRoom: { select: { meetingRecordId: true } } },
-      })
-    : [];
-  const meetingIds = [...new Set([...relatedMeetingIds, ...roomMatches.map((r) => r.meetingRoom.meetingRecordId)])];
-  const entries: CommitmentEntry[] = [];
-  const decorate = (
-    entry: Omit<CommitmentEntry, "overdue" | "upcoming" | "key">,
-  ): CommitmentEntry => {
-    const due = entry.dueAt ? new Date(entry.dueAt) : null;
-    const active = !["completed", "cancelled", "done", "dismissed"].includes(entry.status);
-    return {
-      ...entry,
-      key: `${entry.kind}:${entry.id}`,
-      overdue: active && due != null && due < now,
-      upcoming: active && due != null && due >= now,
-    };
-  };
-
-  if (meetingIds.length) {
-    const actions = await prisma.meetingAction.findMany({
-      where: { meetingRecordId: { in: meetingIds } },
-      include: { meetingRecord: { select: { id: true, title: true } } },
-      orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { updatedAt: "desc" }],
-      take: 150,
-    });
-    for (const action of actions) {
-      const ownerMatchesContact = ownerVariants.includes(action.ownerName?.trim() ?? "");
-      const ownerIsUser = action.ownerId === user.id || action.ownerName === user.name;
-      if (!ownerMatchesContact && !ownerIsUser) continue;
-      entries.push(
-        decorate({
-          direction: ownerMatchesContact ? "they-owe" : "i-owe",
-          kind: "action",
-          id: action.id,
-          title: action.title,
-          detail: action.description,
-          dueAt: action.dueAt?.toISOString() ?? null,
-          status: action.status,
-          priority: action.priority,
-          source: "Meeting action",
-          meetingRecordId: action.meetingRecord.id,
-          meetingTitle: action.meetingRecord.title,
-          ownerName: action.ownerName || "Unassigned",
-          updatedAt: action.updatedAt.toISOString(),
-        }),
-      );
-    }
-  }
-
-  const followUps = await prisma.followUp.findMany({
-    where: { userId: user.id, contactId: contact.id },
-    orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { updatedAt: "desc" }],
-    take: 60,
-  });
-  for (const f of followUps) {
-    entries.push(
-      decorate({
-        direction: "i-owe",
-        kind: "follow-up",
-        id: f.id,
-        title: f.title,
-        detail: f.detail ?? "",
-        dueAt: f.dueAt?.toISOString() ?? null,
-        status: f.status,
-        source: f.origin === "user" ? "Follow-up" : f.origin === "confirmed" ? "Confirmed follow-up" : "Suggested follow-up",
-        meetingRecordId: null,
-        meetingTitle: null,
-        ownerName: user.name,
-        updatedAt: f.updatedAt.toISOString(),
-      }),
-    );
-  }
-
-  const isDone = (e: CommitmentEntry) => ["completed", "done", "dismissed", "cancelled"].includes(e.status);
-  const isOpen = (e: CommitmentEntry) => !isDone(e);
-
+/** Decides whose an action or decision is, within the given meetings. */
+export async function ownershipIn(viewer: Viewer, emails: string[], meetings: SharedMeeting[]) {
+  const eventIds = meetings.flatMap((meeting) => meeting.calendarEventId ?? []);
+  const [accounts, attendees] = await Promise.all([
+    accountsOf(emails),
+    eventIds.length ? prisma.eventParticipant.findMany({ where: { eventId: { in: eventIds } }, select: { eventId: true, name: true, emailAddress: true } }) : [],
+  ]);
+  const byEvent = new Map<string, typeof attendees>();
+  for (const row of attendees) byEvent.set(row.eventId, [...(byEvent.get(row.eventId) ?? []), row]);
+  const eventOf = new Map(meetings.map((meeting) => [meeting.id, meeting.calendarEventId]));
   return {
-    iOwe: entries.filter((e) => isOpen(e) && e.direction === "i-owe" && e.status !== "blocked"),
-    theyOwe: entries.filter((e) => isOpen(e) && e.direction === "they-owe" && e.status !== "blocked"),
-    waiting: entries.filter((e) => isOpen(e) && (e.status === "blocked" || e.kind === "follow-up" && e.status === "snoozed")),
-    completed: entries.filter((e) => isDone(e)).slice(0, 12),
-    openFollowUps: entries.filter((e) => e.kind === "follow-up" && isOpen(e)),
+    accounts,
+    ownerOf(item: Owned): "mine" | "theirs" | null {
+      if (item.ownerId) return item.ownerId === viewer.id ? "mine" : accounts.includes(item.ownerId) ? "theirs" : null;
+      const typed = item.ownerName.trim().toLowerCase();
+      if (!typed) return null;
+      if (emails.includes(typed)) return "theirs";
+      const namesakes = (byEvent.get(eventOf.get(item.meetingRecordId) ?? "") ?? []).filter((row) => row.name.trim().toLowerCase() === typed);
+      return namesakes.length === 1 && emails.includes(namesakes[0]!.emailAddress.toLowerCase()) ? "theirs" : null;
+    },
+  };
+}
+
+/** Only what could belong to one of the two; the rest is decided by `ownerOf`. */
+export function maybeOwnedWhere(viewer: Viewer, accounts: string[]): Prisma.MeetingActionWhereInput & Prisma.MeetingDecisionWhereInput {
+  return { OR: [{ ownerId: { in: [viewer.id, ...accounts] } }, { ownerId: null, ownerName: { not: "" } }] };
+}
+
+export async function getContactCommitments(viewer: Viewer, subject: Subject, known?: SharedMeeting[]): Promise<ContactCommitments> {
+  const now = new Date();
+  const meetings = known ?? (await sharedMeetings(viewer, subject.emails));
+  const meetingOf = new Map(meetings.map((meeting) => [meeting.id, meeting]));
+  const inMeetings = { meetingRecordId: { in: [...meetingOf.keys()] } };
+  const ownership = await ownershipIn(viewer, subject.emails, meetings);
+  const maybe = maybeOwnedWhere(viewer, ownership.accounts);
+  const [actions, decisions, followUps] = await Promise.all([
+    meetings.length
+      ? prisma.meetingAction.findMany({
+          where: { AND: [inMeetings, maybe as Prisma.MeetingActionWhereInput], status: { in: [...OPEN_ACTION, "completed"] } },
+          orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }],
+          take: 400,
+        })
+      : [],
+    meetings.length
+      ? prisma.meetingDecision.findMany({ where: { AND: [inMeetings, maybe as Prisma.MeetingDecisionWhereInput], status: "approved" }, orderBy: { decidedAt: "desc" }, take: 60 })
+      : [],
+    prisma.followUp.findMany({
+      where: { userId: viewer.id, contactId: subject.contact.id, status: { in: ["open", "snoozed", "done"] }, origin: { not: "ai-suggested" } },
+      include: followUpInclude,
+      orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }],
+      take: 200,
+    }),
+  ]);
+
+  const entries: (CommitmentView & { side: "mine" | "theirs" | "waiting" })[] = [];
+  for (const action of actions) {
+    const side = ownership.ownerOf(action);
+    const meeting = meetingOf.get(action.meetingRecordId);
+    if (!side || !meeting) continue;
+    entries.push({
+      side,
+      key: `action:${action.id}`,
+      kind: "action",
+      id: action.id,
+      title: action.title,
+      detail: action.status === "blocked" && action.blockedReason ? `Blocked: ${action.blockedReason}` : action.description,
+      ownerName: side === "mine" ? "You" : action.ownerName,
+      dueAt: action.dueAt?.toISOString() ?? null,
+      status: action.status,
+      completedAt: action.completedAt?.toISOString() ?? null,
+      overdue: action.status !== "completed" && action.dueAt !== null && action.dueAt < now,
+      source: meeting.title,
+      href: `/meetings/${meeting.id}?tab=actions`,
+      meetingId: meeting.id,
+      canUpdate: side === "mine" || meeting.isHost,
+      followUp: null,
+    });
+  }
+  for (const row of followUps) {
+    const view = followUpView(row, now);
+    entries.push({
+      side: view.direction,
+      key: `follow-up:${row.id}`,
+      kind: "follow-up",
+      id: row.id,
+      title: row.title,
+      detail: row.detail ?? "",
+      ownerName: view.direction === "mine" ? "You" : subject.contact.name,
+      dueAt: view.dueAt,
+      status: view.status,
+      completedAt: view.completedAt,
+      overdue: view.overdue,
+      source: "Follow-up",
+      href: row.conversationId ? `/inbox?c=${row.conversationId}` : null,
+      meetingId: null,
+      canUpdate: true,
+      followUp: view,
+    });
+  }
+  const done = (item: CommitmentView) => item.status === "completed" || item.status === "done";
+  const byDue = (a: CommitmentView, b: CommitmentView) => (a.dueAt ?? "9").localeCompare(b.dueAt ?? "9");
+  const open = (side: string) => entries.filter((item) => item.side === side && !done(item)).sort(byDue);
+  return {
+    mine: open("mine"),
+    theirs: open("theirs"),
+    waiting: open("waiting"),
+    completed: entries.filter(done).sort((a, b) => (b.completedAt ?? "").localeCompare(a.completedAt ?? "")).slice(0, 30),
+    responsibilities: decisions.flatMap((decision) => {
+      const side = ownership.ownerOf(decision);
+      if (!side) return [];
+      return [
+        {
+          id: decision.id,
+          title: decision.title,
+          ownerName: side === "mine" ? "You" : decision.ownerName,
+          mine: side === "mine",
+          decidedAt: decision.decidedAt?.toISOString() ?? null,
+          meetingId: decision.meetingRecordId,
+          meetingTitle: meetingOf.get(decision.meetingRecordId)?.title ?? "",
+        },
+      ];
+    }),
   };
 }

@@ -1,62 +1,32 @@
-import { Database, EyeOff, FileSearch, KeyRound, Lock, ShieldCheck } from "lucide-react";
+import Link from "next/link";
 import { SectionHeading, SectionShell } from "@/components/marketing/section";
+import { routes } from "@/lib/routes";
 
-const principles = [
-  {
-    icon: Lock,
-    title: "Encrypted in transit",
-    body: "All traffic travels over TLS. Encryption at rest applies to every backend service as it comes online.",
-  },
-  {
-    icon: Database,
-    title: "Isolated by organization",
-    body: "Your workspace's data stays in your workspace. Nothing crosses organizations, ever.",
-  },
-  {
-    icon: ShieldCheck,
-    title: "Least privilege",
-    body: "Role-based access means members see only what their workspace — and their role — grants.",
-  },
-  {
-    icon: EyeOff,
-    title: "Not training data",
-    body: "Your conversations, meetings, and notes are never used to train our models. That's a product commitment, not a setting.",
-  },
-  {
-    icon: KeyRound,
-    title: "Your account, your keys",
-    body: "Two-factor authentication and single sign-on are on the security roadmap as the backend ships.",
-  },
-  {
-    icon: FileSearch,
-    title: "Auditable by design",
-    body: "Independent security assessments are planned. We'll publish results here as they happen — no claims before evidence.",
-  },
+/** Each line describes something the code does today (TESTING.md names the tests). */
+const facts = [
+  { title: "Checked on the server", text: "Every request is checked against your account, your organization and your role. The browser never talks to the database." },
+  { title: "Hosts decide who is in", text: "Waiting room, passcode, lock and remove. Somebody who was removed can't come back with the same link." },
+  { title: "Asked before being written down", text: "Each person agrees before their words are added to a transcript, and a recording is announced to everyone in the room." },
+  { title: "Connected accounts", text: "Access to a mailbox or calendar you connect is stored encrypted and never sent to the browser. You can disconnect it in Settings." },
+  { title: "What is still ahead", text: "There has been no outside security audit, and we hold no certification. Single sign-on isn't available." },
 ];
 
 export function SecuritySection() {
   return (
     <SectionShell id="security" tone="muted">
-      <SectionHeading
-        eyebrow="Security & privacy"
-        title="Designed in from the first line of code"
-        description="MeetingOS is being built with a security posture we're comfortable publishing before launch — principles first, certifications when they're earned."
-      />
-      <div className="mt-14 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-        {principles.map((principle) => (
-          <div
-            key={principle.title}
-            className="rounded-xl border bg-background p-5 shadow-xs transition-shadow duration-200 hover:shadow-md"
-          >
-            <span className="flex size-9 items-center justify-center rounded-lg border bg-surface text-muted-foreground">
-              <principle.icon className="size-4.5" aria-hidden="true" />
-            </span>
-            <p className="mt-4 text-sm font-semibold text-foreground">{principle.title}</p>
-            <p className="mt-1.5 text-sm leading-relaxed text-muted-foreground">
-              {principle.body}
-            </p>
-          </div>
-        ))}
+      <div className="grid gap-x-16 gap-y-14 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+        <div className="lg:sticky lg:top-28 lg:self-start">
+          <SectionHeading title="Security, without the fine print." description="What protects your conversations today, and what doesn't exist yet." />
+          <Link href={routes.privacy} className="mt-6 inline-block rounded-sm text-[16px] font-medium text-brand-700 underline underline-offset-4 hover:text-brand-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">Read the privacy notice</Link>
+        </div>
+        <dl className="divide-y border-y">
+          {facts.map((fact) => (
+            <div key={fact.title} className="grid gap-x-8 gap-y-1 py-6 sm:grid-cols-[13rem_minmax(0,1fr)]">
+              <dt className="text-[16px] font-semibold leading-7 text-foreground">{fact.title}</dt>
+              <dd className="text-[16px] leading-7 text-muted-foreground">{fact.text}</dd>
+            </div>
+          ))}
+        </dl>
       </div>
     </SectionShell>
   );

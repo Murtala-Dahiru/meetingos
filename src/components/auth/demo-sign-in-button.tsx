@@ -35,7 +35,7 @@ export function DemoSignInButton() {
     <div className="mt-5">
       <div className="relative" aria-hidden="true">
         <div className="absolute inset-0 flex items-center"><span className="w-full border-t" /></div>
-        <div className="relative flex justify-center text-xs uppercase">
+        <div className="relative flex justify-center text-xs">
           <span className="bg-background px-2 text-subtle-foreground">or</span>
         </div>
       </div>
@@ -55,7 +55,7 @@ export function DemoSignInButton() {
         workspace is isolated from real user data.
       </p>
       {error ? (
-        <p id="demo-sign-in-error" role="alert" className="mt-2 text-center text-xs font-medium text-danger-600">
+        <p id="demo-sign-in-error" role="alert" className="mt-2 text-center text-xs font-medium text-danger-700">
           {error}
         </p>
       ) : null}

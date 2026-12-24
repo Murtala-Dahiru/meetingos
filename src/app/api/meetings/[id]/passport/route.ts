@@ -1,102 +1,67 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/server/db";
-import {
-  resolveWorkspaceViewer,
-  resolveWorkspaceAccess,
-  WorkspaceAccessError,
-} from "@/lib/server/meetings/workspace-access";
+import { resolveWorkspaceAccess, resolveWorkspaceViewer, workspaceErrorResponse, WorkspaceAccessError } from "@/lib/server/meetings/workspace-access";
+import { meetingPeople } from "@/lib/server/meetings/workspace-people";
+import type { WorkspacePermissions } from "@/lib/workspace/protocol";
+
+const UNFINISHED = ["proposed", "assigned", "accepted", "blocked"];
 
 /**
- * The Meeting Passport — the persistent context of one meeting (or its
- * recurring series): what this meeting is about, what happened previously,
- * what remains unresolved, and what needs a decision.
+ * GET — what this meeting is about and what is still open from earlier ones.
  *
- * Permission boundary: previous occurrences are visible to members only —
- * a guest of today's session never sees earlier confidential meetings.
+ * Belonging to today's meeting says nothing about the previous ones: each
+ * earlier occurrence is shown only to people who had access to it.
  */
-export async function GET(
-  _request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
+export async function GET(_request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
+    const { id } = await params;
     const viewer = await resolveWorkspaceViewer();
-    const permissions = await resolveWorkspaceAccess(meetingRecordId, viewer);
-    const record = await prisma.meetingRecord.findUniqueOrThrow({
-      where: { id: meetingRecordId },
-      include: {
-        user: { select: { id: true, name: true } },
-        room: {
-          select: {
-            participants: { where: { removedAt: null }, orderBy: { joinedAt: "asc" } },
-          },
-        },
-      },
-    });
+    const permissions = await resolveWorkspaceAccess(id, viewer);
+    const [record, people] = await Promise.all([
+      prisma.meetingRecord.findUniqueOrThrow({ where: { id }, include: { user: { select: { name: true } }, series: { select: { title: true } } } }),
+      meetingPeople(id),
+    ]);
 
-    // --- previous occurrences (members only) -------------------------------
-    const canSeeHistory = !permissions.isGuest;
-    const previous = canSeeHistory && record.seriesId
+    const earlier =
+      record.seriesId && !permissions.isGuest
+        ? await prisma.meetingRecord.findMany({
+            where: {
+              seriesId: record.seriesId,
+              organizationId: record.organizationId,
+              id: { not: id },
+              ...(record.scheduledStartUtc ? { scheduledStartUtc: { lt: record.scheduledStartUtc } } : { createdAt: { lt: record.createdAt } }),
+            },
+            orderBy: { scheduledStartUtc: "desc" },
+            take: 5,
+            select: { id: true },
+          })
+        : [];
+    const access = await Promise.all(
+      earlier.map((item) =>
+        resolveWorkspaceAccess(item.id, viewer).then(
+          (granted): [string, WorkspacePermissions] => [item.id, granted],
+          (error: unknown) => {
+            if (error instanceof WorkspaceAccessError) return null;
+            throw error;
+          },
+        ),
+      ),
+    );
+    const allowed = access.filter((item) => item !== null).map(([itemId]) => itemId);
+    const previous = allowed.length
       ? await prisma.meetingRecord.findMany({
-          where: {
-            seriesId: record.seriesId,
-            organizationId: record.organizationId,
-            id: { not: record.id },
-            scheduledStartUtc: record.scheduledStartUtc
-              ? { lt: record.scheduledStartUtc }
-              : undefined,
-          },
+          where: { id: { in: allowed } },
           orderBy: { scheduledStartUtc: "desc" },
-          take: 5,
           include: {
-            outcome: true,
-            decisions: { where: { status: { in: ["approved", "deferred"] } } },
-            actions: true,
+            outcome: { select: { summary: true } },
+            decisions: { where: { status: { in: ["approved", "deferred"] } }, select: { id: true, title: true, status: true } },
+            actions: { where: { status: { in: UNFINISHED } }, orderBy: { dueAt: "asc" } },
+            questions: { where: { status: "open" }, select: { id: true, text: true }, take: 10 },
+            parkingItems: { where: { status: "parked" }, select: { id: true, text: true }, take: 10 },
           },
         })
       : [];
-
-    const previousSummaries = previous.map((occurrence) => ({
-      id: occurrence.id,
-      title: occurrence.title,
-      occurredAt: occurrence.scheduledStartUtc?.toISOString() ?? occurrence.createdAt.toISOString(),
-      status: occurrence.status,
-      summary: occurrence.outcome?.summary ?? "",
-      decisions: occurrence.decisions.map((decision) => ({
-        id: decision.id,
-        title: decision.title,
-        status: decision.status,
-      })),
-      openActions: occurrence.actions.filter((action) => action.status !== "completed" && action.status !== "cancelled").length,
-    }));
-
-    // --- cross-meeting continuity: unfinished actions from earlier in the series
-    const openCommitments = canSeeHistory && record.seriesId
-      ? await prisma.meetingAction.findMany({
-          where: {
-            meetingRecord: { seriesId: record.seriesId, id: { not: record.id } },
-            status: { in: ["proposed", "assigned", "accepted", "blocked"] },
-          },
-          orderBy: { dueAt: "asc" },
-          take: 30,
-          include: { meetingRecord: { select: { id: true, title: true, scheduledStartUtc: true } } },
-        })
-      : [];
-
-    // --- unresolved questions + parked topics from the previous occurrence
-    const lastPrevious = previous[0];
-    const unresolved = lastPrevious
-      ? await prisma.meetingQuestion.findMany({
-          where: { meetingRecordId: lastPrevious.id, status: "open" },
-          take: 10,
-        })
-      : [];
-    const parked = lastPrevious
-      ? await prisma.meetingParkingItem.findMany({
-          where: { meetingRecordId: lastPrevious.id, status: "parked" },
-          take: 10,
-        })
-      : [];
+    const last = previous[0];
 
     return NextResponse.json({
       ok: true,
@@ -107,37 +72,40 @@ export async function GET(
           purpose: record.purpose,
           status: record.status,
           organizerName: record.user.name,
-          organizerId: record.user.id,
           scheduledStartUtc: record.scheduledStartUtc?.toISOString() ?? null,
           seriesId: record.seriesId,
-          seriesTitle: null,
+          seriesTitle: record.series?.title ?? null,
           occurrenceIndex: record.occurrenceIndex,
         },
-        participants: (record.room?.participants ?? []).map((participant) => ({
-          id: participant.id,
-          name: participant.name,
-          role: participant.role,
-          isGuest: participant.userId === null,
+        participants: people
+          .filter((person) => !permissions.isGuest || person.role !== "invited")
+          .map((person) => ({ id: person.actorId, name: person.name, role: person.role, isGuest: person.role === "guest" })),
+        previousOccurrences: previous.map((item) => ({
+          id: item.id,
+          title: item.title,
+          occurredAt: (item.scheduledStartUtc ?? item.createdAt).toISOString(),
+          status: item.status,
+          summary: item.outcome?.summary ?? "",
+          decisions: item.decisions,
+          openActions: item.actions.length,
         })),
-        previousOccurrences: previousSummaries,
-        openCommitments: openCommitments.map((action) => ({
-          id: action.id,
-          title: action.title,
-          ownerName: action.ownerName,
-          dueAt: action.dueAt?.toISOString() ?? null,
-          status: action.status,
-          fromMeetingTitle: action.meetingRecord.title,
-        })),
-        unresolvedQuestions: unresolved.map((question) => ({ id: question.id, text: question.text })),
-        carriedParking: parked.map((item) => ({ id: item.id, text: item.text })),
+        openCommitments: previous
+          .flatMap((item) =>
+            item.actions.map((action) => ({
+              id: action.id,
+              title: action.title,
+              ownerName: action.ownerName,
+              dueAt: action.dueAt?.toISOString() ?? null,
+              status: action.status,
+              fromMeetingTitle: item.title,
+            })),
+          )
+          .slice(0, 30),
+        unresolvedQuestions: last?.questions ?? [],
+        carriedParking: last?.parkingItems ?? [],
       },
     });
   } catch (error) {
-    if (error instanceof WorkspaceAccessError) {
-      const status = error.code === "not-found" ? 404 : 403;
-      return NextResponse.json({ ok: false, code: error.code, message: error.message }, { status });
-    }
-    console.error("passport failed", error);
-    return NextResponse.json({ ok: false, message: "Couldn't load the passport." }, { status: 500 });
+    return workspaceErrorResponse(error);
   }
 }

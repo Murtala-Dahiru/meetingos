@@ -2,7 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import { Breadcrumbs, type BreadcrumbEntry } from "@/components/ui/breadcrumbs";
-import { routes } from "@/lib/routes";
+import { findPage } from "@/lib/settings/catalog";
 import { humanizeSlug } from "@/lib/utils";
 
 const segmentLabels: Record<string, string> = {
@@ -20,7 +20,19 @@ const segmentLabels: Record<string, string> = {
   members: "Members",
   integrations: "Integrations",
   security: "Security",
+  scheduling: "Scheduling",
+  import: "Import",
+  join: "Join",
+  org: "Organizations",
+  workspace: "Organizations",
+  invitations: "Invitations",
+  duplicates: "Duplicates",
 };
+
+/** Record ids (cuid/uuid-like) never appear raw in the trail. */
+function looksLikeId(segment: string) {
+  return segment.length >= 16 && /^[a-z0-9_-]+$/i.test(segment) && /\d/.test(segment);
+}
 
 /** Breadcrumb trail derived from the current route. */
 export function AppBreadcrumbs() {
@@ -29,22 +41,32 @@ export function AppBreadcrumbs() {
 
   const items: BreadcrumbEntry[] = [];
   let cumulative = "";
-  segments.forEach((segment) => {
+  segments.forEach((segment, index) => {
     cumulative += `/${segment}`;
-    let label = segmentLabels[segment];
+    // /meetings/join/<id> reads "Meetings › Join"; the id is not a place.
+    if (segments[0] === "meetings" && segments[1] === "join" && index === 2) return;
+    // Settings are named in one place.
+    let label = (segments[0] === "settings" && index === 1 ? findPage(segment)?.name : undefined) ?? segmentLabels[segment];
     let shortLabel: string | undefined;
     if (!label) {
       // A meeting id — the contextual Meeting Workspace.
       label =
         segments[0] === "meetings" && segments.length === 2
-          ? "Meeting workspace"
-          : humanizeSlug(segment);
+          ? "Meeting Passport"
+          : segments[0] === "people" && looksLikeId(segment)
+            ? segments[1] === "org" || segments[1] === "workspace"
+              ? "Organization"
+              : "Profile"
+            : looksLikeId(segment)
+              ? "Details"
+              : humanizeSlug(segment);
       if (segments[0] === "meetings" && segments.length === 2) shortLabel = "Meeting";
     }
-    items.push({ label, href: cumulative, shortLabel });
+    items.push({ label, href: cumulative === "/people/org" || cumulative === "/people/workspace" ? "/people?tab=organizations" : cumulative, shortLabel });
   });
 
-  if (items.length === 0) items.push({ label: "Home", href: routes.app.home });
+  // Top-level pages carry their own title; the trail only helps on deeper pages.
+  if (items.length < 2) return null;
 
   return <Breadcrumbs items={items} />;
 }

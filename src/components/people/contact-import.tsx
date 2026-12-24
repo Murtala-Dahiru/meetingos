@@ -1,394 +1,216 @@
 "use client";
 
 import * as React from "react";
-import { useRouter } from "next/navigation";
-import { ArrowLeft, Check, FileUp, Info, Upload } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { EmptyState } from "@/components/ui/empty-state";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
-import { useToast } from "@/components/ui/toast";
-import { cn } from "@/lib/utils";
+import Link from "next/link";
+import { FileUp } from "lucide-react";
 import { PageContainer, PageHeader } from "@/components/app/page-header";
+import { Badge, type BadgeProps } from "@/components/ui/badge";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import type { ImportField, ImportMapping, ImportMode, ImportResult, ImportSource, PlannedRow } from "@/lib/server/people/import-export";
+import { cn } from "@/lib/utils";
+import type { AddressBookView } from "@/lib/server/people/address-books";
+import { AddressBooks } from "./address-books";
+import { linkClass, send } from "./shared";
 
-/**
- * CSV contact import — the full workflow: file selection, field mapping,
- * validation, duplicate detection, preview, confirmation, result. Nothing
- * is silently overwritten: existing contacts appear as update candidates and
- * are only touched in the explicit "new and update" mode.
- */
-
-interface PlanRow {
-  rowNumber: number;
-  name: string;
-  email: string;
-  status: "valid-new" | "valid-update" | "invalid" | "duplicate-in-file";
-  issue?: string;
-}
-
-const STATUS_LABELS: Record<PlanRow["status"], string> = {
-  "valid-new": "New contact",
-  "valid-update": "Exists — update",
-  invalid: "Invalid",
-  "duplicate-in-file": "Duplicate in file",
+const FIELDS: [ImportField, string][] = [["email", "Email"], ["name", "Name"], ["title", "Job title"], ["organization", "Organization"], ["phone", "Phone"], ["location", "Location"], ["website", "Website"], ["tags", "Tags"]];
+const FIELD_NAME = Object.fromEntries(FIELDS) as Record<ImportField, string>;
+const NONE = "none";
+const OUTCOME: Record<PlannedRow["outcome"], { label: string; variant: BadgeProps["variant"] }> = {
+  new: { label: "New", variant: "success" },
+  existing: { label: "Known", variant: "neutral" },
+  repeated: { label: "Repeated", variant: "warning" },
+  invalid: { label: "Skipped", variant: "danger" },
 };
+const MODES: { value: ImportMode; label: string; detail: string }[] = [
+  { value: "fill", label: "Fill in what is missing", detail: "Empty fields and tags are added. What you already have stays." },
+  { value: "new-only", label: "Leave them as they are", detail: "Only new people are added." },
+  { value: "replace", label: "Use the values from the file", detail: "Values that differ are replaced by the file." },
+];
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 
-const STATUS_CLASSES: Record<PlanRow["status"], string> = {
-  "valid-new": "border-emerald-200 bg-emerald-50 text-emerald-700",
-  "valid-update": "border-amber-200 bg-amber-50 text-amber-700",
-  invalid: "border-danger-200 bg-danger-50 text-danger-700",
-  "duplicate-in-file": "border-border bg-surface text-muted-foreground",
-};
+interface File_ { name: string; csv: string; source: ImportSource; fixed: boolean; headers: string[]; sample: string[][]; total: number }
 
-export function ContactImport() {
-  const router = useRouter();
-  const { toast } = useToast();
-  const fileInput = React.useRef<HTMLInputElement>(null);
-  const [csv, setCsv] = React.useState<string | null>(null);
-  const [fileName, setFileName] = React.useState<string>("");
-  const [headers, setHeaders] = React.useState<string[]>([]);
-  const [mapping, setMapping] = React.useState({ name: "", email: "", title: "", organization: "", phone: "", location: "" });
-  const [rows, setRows] = React.useState<PlanRow[] | null>(null);
-  const [summary, setSummary] = React.useState<{ total: number; new: number; updates: number; invalid: number; inFileDuplicates: number } | null>(null);
-  const [mode, setMode] = React.useState<"new-only" | "new-and-update">("new-only");
+/** File, columns, check, confirm. Nothing is written before the last step. */
+export function ContactImport({ books, connection }: { books: AddressBookView[]; connection: { result: string; provider: string | null } | null }) {
+  const input = React.useRef<HTMLInputElement>(null);
+  const [file, setFile] = React.useState<File_ | null>(null);
+  const [mapping, setMapping] = React.useState<ImportMapping>({});
+  const [rows, setRows] = React.useState<PlannedRow[] | null>(null);
+  const [mode, setMode] = React.useState<ImportMode>("fill");
+  const [result, setResult] = React.useState<ImportResult | null>(null);
+  const [filter, setFilter] = React.useState<"all" | PlannedRow["outcome"] | "conflicts">("all");
   const [busy, setBusy] = React.useState(false);
-  const [result, setResult] = React.useState<{ created: number; updated: number; restored: number; skipped: number; organizationsCreated: number } | null>(null);
+  const [dragging, setDragging] = React.useState(false);
+  const [error, setError] = React.useState<string | null>(null);
 
-  function readFile(file: File) {
-    if (file.size > 2_000_000) {
-      toast({ title: "File too large", description: "Keep imports under 2 MB (about 500 rows).", variant: "danger" });
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result ?? "");
-      setCsv(text);
-      setFileName(file.name);
+  async function call<T>(body: Record<string, unknown>, done: (value: T) => void) {
+    setBusy(true);
+    setError(null);
+    const reply = await send<T & object>("/api/people/import", { body });
+    setBusy(false);
+    if (reply.ok) done(reply as T);
+    else setError(reply.message);
+  }
+  async function choose(chosen: File | undefined) {
+    if (!chosen) return;
+    if (chosen.size > 2_000_000) return setError("The file is larger than 2 MB.");
+    const csv = await chosen.text();
+    const vcard = /^\uFEFF?\s*BEGIN:VCARD/i.test(csv);
+    await read(chosen.name, csv, vcard ? "vcard" : "import", vcard);
+  }
+  /** Fixed columns need no checking: vCards and address books say what each value is. */
+  async function read(name: string, csv: string, source: ImportSource, fixed: boolean) {
+    let columns: ImportMapping | null = null;
+    await call<Omit<File_, "name" | "csv" | "source" | "fixed"> & { mapping: ImportMapping }>({ action: "read", csv }, (value) => {
+      columns = value.mapping;
+      setFile({ name, csv, source, fixed, headers: value.headers, sample: value.sample, total: value.total });
+      setMapping(value.mapping);
       setRows(null);
-      setSummary(null);
       setResult(null);
-      // Pre-map by header names (case-insensitive common guesses).
-      const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
-      const found = firstLine.split(",").map((h) => h.trim().replace(/^"|"$/g, ""));
-      const guess = (candidates: string[]) => candidates.find((c) => found.some((h) => h.toLowerCase() === c)) ?? "";
-      setMapping({
-        name: guess(["name", "full name", "first name"]),
-        email: guess(["email", "email address", "e-mail"]),
-        title: guess(["title", "job title", "role"]),
-        organization: guess(["organization", "company", "organisation"]),
-        phone: guess(["phone", "phone number", "mobile"]),
-        location: guess(["location", "city"]),
-      });
-      setHeaders(found);
-    };
-    reader.readAsText(file);
+      setFilter("all");
+    });
+    if (columns && fixed) await call<{ rows: PlannedRow[] }>({ action: "plan", csv, mapping: columns }, (value) => setRows(value.rows));
   }
-
-  async function plan() {
-    if (!csv || busy) return;
-    setBusy(true);
-    try {
-      const data = await fetch("/api/people/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "plan", csv, mapping }),
-      }).then((r) => r.json());
-      if (!data.ok) {
-        toast({ title: "Import check failed", description: data.message, variant: "danger" });
-        return;
-      }
-      setRows(data.rows);
-      setSummary(data.summary);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function commit() {
-    if (!csv || busy) return;
-    setBusy(true);
-    try {
-      const data = await fetch("/api/people/import", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "commit", csv, mapping, mode }),
-      }).then((r) => r.json());
-      if (!data.ok) {
-        toast({ title: "Import failed", description: data.message, variant: "danger" });
-        return;
-      }
-      setResult(data.result);
-      router.refresh();
-    } finally {
-      setBusy(false);
-    }
-  }
+  const reset = () => {
+    setFile(null);
+    setRows(null);
+    setResult(null);
+    setError(null);
+    if (input.current) input.current.value = "";
+  };
+  const total = (outcome: PlannedRow["outcome"]) => rows?.filter((row) => row.outcome === outcome).length ?? 0;
+  const conflicts = rows?.filter((row) => row.conflicts.length > 0).length ?? 0;
+  const shown = (rows ?? []).filter((row) => filter === "all" || (filter === "conflicts" ? row.conflicts.length > 0 : row.outcome === filter));
+  const step = result ? 4 : rows ? 3 : file ? 2 : 1;
 
   return (
     <PageContainer>
-      <PageHeader
-        title="Import contacts"
-        description="Bring people in from a CSV — map fields, review duplicates, confirm. Nothing is overwritten silently."
-        actions={
-          <Button variant="outline" size="sm" onClick={() => router.push("/people")}>
-            <ArrowLeft aria-hidden="true" />
-            Back to People
-          </Button>
-        }
-      />
+      <PageHeader title="Import people" description="From a file or an address book. You check everything before it is saved." />
+      <ol aria-label="Steps" className="mt-5 flex flex-wrap gap-x-5 gap-y-1 border-b pb-3 text-[13px]">
+        {["File", "Columns", "Check", "Done"].map((label, index) => <li key={label} aria-current={step === index + 1 ? "step" : undefined} className={cn("text-muted-foreground", step === index + 1 && "font-medium text-foreground")}>{index + 1}. {label}</li>)}
+      </ol>
+      <div className="mt-6">
+        {step === 1 ? (
+          <div className="max-w-2xl">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => input.current?.click()}
+              onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
+              onDragLeave={() => setDragging(false)}
+              onDrop={(event) => { event.preventDefault(); setDragging(false); void choose(event.dataTransfer.files[0]); }}
+              className={cn("flex w-full flex-col items-center gap-1.5 rounded-xl border border-dashed border-border-strong bg-surface px-6 py-12 text-center transition-colors hover:border-foreground/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60", dragging && "border-brand-500 bg-brand-50")}
+            >
+              <FileUp className="mb-1.5 size-5 text-muted-foreground" aria-hidden="true" />
+              <span className="text-body font-medium text-foreground">{busy ? "Reading the file…" : "Choose a CSV or vCard file, or drop it here"}</span>
+              <span className="text-[13px] text-muted-foreground">Up to 2,000 people. Every person needs an email address.</span>
+            </button>
+            <input ref={input} type="file" accept=".csv,.vcf,.vcard,text/csv,text/vcard,text/x-vcard" className="sr-only" tabIndex={-1} aria-label="CSV or vCard file" onChange={(event) => void choose(event.target.files?.[0])} />
+            <AddressBooks books={books} connection={connection} disabled={busy} onRead={(book, csv) => void read(book.name, csv, book.id, true)} />
+          </div>
+        ) : null}
 
-      {result ? (
-        <Card className="mt-8 max-w-xl">
-          <CardContent className="pt-6">
-            <div className="flex items-center gap-3">
-              <span className="flex size-9 items-center justify-center rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700">
-                <Check className="size-4" aria-hidden="true" />
-              </span>
-              <div>
-                <p className="text-sm font-semibold text-foreground">Import complete</p>
-                <p className="text-xs text-muted-foreground">{fileName}</p>
-              </div>
+        {step === 2 && file ? (
+          <div className="max-w-3xl space-y-6">
+            <p className="text-body text-foreground">{file.name}, {count(file.total, "person", "people")}. Check which column holds what.</p>
+            <div className="grid gap-4 sm:grid-cols-2">
+              {FIELDS.map(([field, label]) => {
+                const column = mapping[field];
+                const example = column === undefined ? null : file.sample.map((cells) => cells[column]).find(Boolean);
+                return (
+                  <Field key={field} label={label} htmlFor={`map-${field}`} optional={field !== "email"} description={example ? `For example: ${example.slice(0, 60)}` : undefined}>
+                    <Select value={column === undefined ? NONE : String(column)} onValueChange={(value) => setMapping({ ...mapping, [field]: value === NONE ? undefined : Number(value) })}>
+                      <SelectTrigger id={`map-${field}`}><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value={NONE}>Not in the file</SelectItem>
+                        {file.headers.map((header, index) => <SelectItem key={index} value={String(index)}>{header || `Column ${index + 1}`}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  </Field>
+                );
+              })}
             </div>
-            <dl className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
-              <ResultStat label="Created" value={result.created} />
-              <ResultStat label="Updated" value={result.updated} />
-              <ResultStat label="Restored from archive" value={result.restored} />
-              <ResultStat label="Skipped" value={result.skipped} />
-              <ResultStat label="Organizations added" value={result.organizationsCreated} />
-            </dl>
-            <div className="mt-5 flex gap-2">
-              <Button size="sm" onClick={() => router.push("/people?tab=directory")}>
-                View directory
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => {
-                  setResult(null);
-                  setRows(null);
-                  setSummary(null);
-                  setCsv(null);
-                  setFileName("");
-                }}
-              >
-                Import another file
-              </Button>
+            <div className="flex gap-2">
+              <Button loading={busy} disabled={mapping.email === undefined} onClick={() => void call<{ rows: PlannedRow[] }>({ action: "plan", csv: file.csv, mapping }, (value) => setRows(value.rows))}>Check the file</Button>
+              <Button variant="ghost" onClick={reset}>Choose another file</Button>
             </div>
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="mt-8 max-w-3xl space-y-6">
-          {/* Step 1 — file */}
-          <Card>
-            <CardContent className="pt-5">
-              <StepTitle step={1} title="Choose a CSV file" />
-              <button
-                type="button"
-                onClick={() => fileInput.current?.click()}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const file = e.dataTransfer.files?.[0];
-                  if (file) readFile(file);
-                }}
-                className="mt-3 flex w-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border-strong bg-surface px-6 py-10 text-center transition-colors hover:border-brand-400 hover:bg-brand-50/40"
-              >
-                <FileUp className="size-5 text-muted-foreground" aria-hidden="true" />
-                <span className="text-sm font-medium text-foreground">
-                  {fileName || "Drop a CSV here, or click to browse"}
-                </span>
-                <span className="text-xs text-subtle-foreground">
-                  Up to 2 MB · one person per row · email required
-                </span>
-              </button>
-              <input
-                ref={fileInput}
-                type="file"
-                accept=".csv,text/csv"
-                className="hidden"
-                aria-label="CSV file"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (file) readFile(file);
-                }}
-              />
-            </CardContent>
-          </Card>
+          </div>
+        ) : null}
 
-          {/* Step 2 — mapping */}
-          {csv && (
-            <Card>
-              <CardContent className="pt-5">
-                <StepTitle step={2} title="Map the columns" />
-                <p className="mt-1 text-xs text-muted-foreground">
-                  We guessed from your headers — adjust anything that looks wrong. Email is required.
-                </p>
-                <div className="mt-4 grid gap-4 sm:grid-cols-3">
-                  {(
-                    [
-                      ["email", "Email *"],
-                      ["name", "Name"],
-                      ["title", "Job title"],
-                      ["organization", "Organization"],
-                      ["phone", "Phone"],
-                      ["location", "Location"],
-                    ] as const
-                  ).map(([field, label]) => (
-                    <div key={field}>
-                      <span className="mb-1 block text-xs font-medium text-muted-foreground">{label}</span>
-                      <Select
-                        value={mapping[field] || "__none__"}
-                        onValueChange={(v) => setMapping((m) => ({ ...m, [field]: v === "__none__" ? "" : v }))}
-                      >
-                        <SelectTrigger aria-label={`Column for ${label}`}>
-                          {mapping[field] || "Not imported"}
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="__none__">Not imported</SelectItem>
-                          {headers.map((header) => (
-                            <SelectItem key={header} value={header}>
-                              {header}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
+        {step === 3 && file && rows ? (
+          <div className="space-y-6">
+            <p className="max-w-3xl text-body text-foreground">
+              {count(total("new"), "new person", "new people")}, {total("existing")} you already have{total("invalid") + total("repeated") > 0 ? `, ${total("invalid") + total("repeated")} skipped` : ""}. Nothing has been saved yet.
+            </p>
+            {total("existing") > 0 ? (
+              <fieldset className="max-w-3xl">
+                <legend className="mb-2 text-[13px] font-medium text-foreground">People you already have{conflicts > 0 ? ` (${conflicts} with different values)` : ""}</legend>
+                <div className="grid gap-2 md:grid-cols-3">
+                  {MODES.map((item) => (
+                    <label key={item.value} className="flex cursor-pointer gap-2.5 rounded-lg border p-3 transition-colors hover:border-border-strong has-[:checked]:border-foreground has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-brand-500/60">
+                      <input type="radio" name="mode" className="mt-0.5 self-start accent-foreground" checked={mode === item.value} onChange={() => setMode(item.value)} />
+                      <span><span className="block text-[13px] font-medium text-foreground">{item.label}</span><span className="mt-0.5 block text-caption leading-[18px] text-muted-foreground">{item.detail}</span></span>
+                    </label>
                   ))}
                 </div>
-                <Button className="mt-4" size="sm" onClick={() => void plan()} disabled={busy || !mapping.email}>
-                  <Upload aria-hidden="true" />
-                  {busy ? "Checking…" : "Validate & preview"}
-                </Button>
-              </CardContent>
-            </Card>
-          )}
+              </fieldset>
+            ) : null}
+            <div>
+              <div role="group" aria-label="Show" className="mb-2 flex flex-wrap gap-1.5">
+                {([["all", `All ${rows.length}`], ["new", `New ${total("new")}`], ["existing", `Known ${total("existing")}`], ["conflicts", `Different ${conflicts}`], ["repeated", `Repeated ${total("repeated")}`], ["invalid", `Skipped ${total("invalid")}`]] as const).filter(([value, label]) => value === "all" || !label.endsWith(" 0")).map(([value, label]) => (
+                  <Button key={value} size="xs" variant={filter === value ? "secondary" : "ghost"} aria-pressed={filter === value} onClick={() => setFilter(value)}>{label}</Button>
+                ))}
+              </div>
+              <ul className="max-h-[26rem] divide-y overflow-y-auto rounded-lg border">
+                {shown.slice(0, 300).map((row) => <PlanRow key={row.line} row={row} place={row.line - (file.fixed ? 1 : 0)} mode={mode} />)}
+              </ul>
+              {shown.length > 300 ? <p className="mt-2 text-caption text-muted-foreground">Showing the first 300 of {shown.length}. All of them are imported.</p> : null}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button loading={busy} disabled={total("new") === 0 && (mode === "new-only" || total("existing") === 0)} onClick={() => void call<{ result: ImportResult }>({ action: "commit", csv: file.csv, mapping, mode, source: file.source }, (value) => setResult(value.result))}>
+                {total("new") > 0 ? `Import ${count(total("new"), "new person", "new people")}` : "Update people"}
+              </Button>
+              <Button variant="ghost" disabled={busy} onClick={() => (file.fixed ? reset() : setRows(null))}>{file.fixed ? "Start over" : "Back to columns"}</Button>
+            </div>
+          </div>
+        ) : null}
 
-          {/* Step 3 — preview & confirm */}
-          {rows && summary && (
-            <Card>
-              <CardContent className="pt-5">
-                <StepTitle step={3} title="Review and confirm" />
-                <div className="mt-3 flex flex-wrap gap-2 text-xs">
-                  <SummaryChip label={`${summary.total} rows`} />
-                  <SummaryChip label={`${summary.new} new`} tone="emerald" />
-                  <SummaryChip label={`${summary.updates} existing`} tone="amber" />
-                  {summary.invalid > 0 ? <SummaryChip label={`${summary.invalid} invalid`} tone="danger" /> : null}
-                  {summary.inFileDuplicates > 0 ? (
-                    <SummaryChip label={`${summary.inFileDuplicates} in-file duplicates`} />
-                  ) : null}
-                </div>
-
-                {summary.updates > 0 && (
-                  <div className="mt-4 rounded-lg border bg-surface px-3.5 py-3">
-                    <label className="flex cursor-pointer items-start gap-2.5 text-sm">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5"
-                        checked={mode === "new-and-update"}
-                        onChange={(e) => setMode(e.target.checked ? "new-and-update" : "new-only")}
-                      />
-                      <span>
-                        <span className="font-medium text-foreground">
-                          Also update {summary.updates} existing contact{summary.updates === 1 ? "" : "s"}
-                        </span>
-                        <span className="mt-0.5 block text-xs text-muted-foreground">
-                          Off (default): existing contacts are skipped untouched. On: mapped fields fill blanks — names and
-                          details are never replaced with empty values.
-                        </span>
-                      </span>
-                    </label>
-                  </div>
-                )}
-
-                <div className="mt-4 max-h-72 overflow-y-auto rounded-lg border">
-                  <table className="w-full text-left text-sm">
-                    <thead className="sticky top-0 bg-surface-strong text-xs text-muted-foreground">
-                      <tr>
-                        <th className="px-3 py-2 font-medium">#</th>
-                        <th className="px-3 py-2 font-medium">Name</th>
-                        <th className="px-3 py-2 font-medium">Email</th>
-                        <th className="px-3 py-2 font-medium">Result</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y">
-                      {rows.map((row) => (
-                        <tr key={row.rowNumber} className={cn(row.status === "invalid" && "opacity-60")}>
-                          <td className="px-3 py-1.5 text-xs tabular-nums text-subtle-foreground">{row.rowNumber}</td>
-                          <td className="max-w-40 truncate px-3 py-1.5">{row.name}</td>
-                          <td className="max-w-56 truncate px-3 py-1.5 text-muted-foreground">{row.email}</td>
-                          <td className="px-3 py-1.5">
-                            <span className={cn("rounded-full border px-2 py-0 text-2xs font-medium", STATUS_CLASSES[row.status])}>
-                              {STATUS_LABELS[row.status]}
-                            </span>
-                            {row.issue ? <span className="ml-2 text-xs text-subtle-foreground">{row.issue}</span> : null}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                <div className="mt-4 flex items-center gap-2">
-                  <Button size="sm" onClick={() => void commit()} disabled={busy || summary.total === 0}>
-                    <Check aria-hidden="true" />
-                    {busy ? "Importing…" : `Import ${mode === "new-and-update" ? summary.new + summary.updates : summary.new} contacts`}
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => void plan()} disabled={busy}>
-                    Re-check
-                  </Button>
-                </div>
-              </CardContent>
-            </Card>
-          )}
-
-          {!csv && (
-            <EmptyState
-              icon={Info}
-              title="A note on privacy"
-              description="Imports only add contact fields (name, email, organization, tags). Notes and message content are never part of an import or export."
-            />
-          )}
-        </div>
-      )}
+        {step === 4 && result ? (
+          <div className="max-w-xl">
+            <h2 className="text-title-3 font-semibold text-foreground">Import finished</h2>
+            <ul className="mt-3 divide-y border-y text-body text-foreground">
+              {([["added", result.created], ["updated", result.updated], ["already up to date", result.unchanged], ["skipped", result.skipped]] as const).filter(([, value]) => value > 0).map(([label, value]) => <li key={label} className="flex justify-between py-2.5"><span className="first-letter:uppercase">{label}</span><span className="tabular-nums">{value.toLocaleString()}</span></li>)}
+            </ul>
+            <div className="mt-5 flex gap-2">
+              <Link href="/people?tab=directory&sort=added" className={buttonVariants()}>See the people</Link>
+              <Button variant="ghost" onClick={reset}>Import another file</Button>
+            </div>
+          </div>
+        ) : null}
+        {error ? <p role="alert" className="mt-4 max-w-2xl text-[13px] text-danger-700">{error}</p> : null}
+      </div>
     </PageContainer>
   );
 }
 
-function StepTitle({ step, title }: { step: number; title: string }) {
+function PlanRow({ row, place, mode }: { row: PlannedRow; place: number; mode: ImportMode }) {
+  const outcome = OUTCOME[row.outcome];
   return (
-    <h2 className="flex items-center gap-2.5 text-sm font-semibold text-foreground">
-      <span className="flex size-5 items-center justify-center rounded-full bg-brand-600 text-2xs font-semibold text-white">
-        {step}
-      </span>
-      {title}
-    </h2>
-  );
-}
-
-function SummaryChip({ label, tone }: { label: string; tone?: "emerald" | "amber" | "danger" }) {
-  return (
-    <span
-      className={cn(
-        "rounded-full border px-2.5 py-1 font-medium",
-        tone === "emerald"
-          ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-          : tone === "amber"
-            ? "border-amber-200 bg-amber-50 text-amber-700"
-            : tone === "danger"
-              ? "border-danger-200 bg-danger-50 text-danger-700"
-              : "border-border bg-surface text-muted-foreground",
-      )}
-    >
-      {label}
-    </span>
-  );
-}
-
-function ResultStat({ label, value }: { label: string; value: number }) {
-  return (
-    <div className="rounded-lg border bg-surface px-3 py-2">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 text-lg font-semibold tabular-nums text-foreground">{value}</dd>
-    </div>
+    <li className="flex items-start gap-3 px-3 py-2.5">
+      <span className="w-9 shrink-0 pt-0.5 text-right text-caption tabular-nums text-subtle-foreground">{place}</span>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-[13px] text-foreground">{row.contactId ? <Link href={`/people/${row.contactId}`} target="_blank" className={linkClass}>{row.name}</Link> : row.name || "No name"} <span className="text-muted-foreground">{row.email}</span></p>
+        {mode === "new-only" && row.outcome === "existing" ? null : (
+          <>
+            {row.fills.map((item) => <p key={item.field} className="break-words text-caption text-muted-foreground">{FIELD_NAME[item.field]}: adds “{item.value}”</p>)}
+            {row.conflicts.map((item) => <p key={item.field} className="break-words text-caption text-muted-foreground">{FIELD_NAME[item.field]}: {mode === "replace" ? <>“{item.current}” becomes “{item.incoming}”</> : <>keeps “{item.current}”, the file says “{item.incoming}”</>}</p>)}
+          </>
+        )}
+        {row.note ? <p className="text-caption text-warning-700">{row.note}</p> : null}
+      </div>
+      <Badge size="sm" variant={outcome.variant}>{outcome.label}</Badge>
+    </li>
   );
 }

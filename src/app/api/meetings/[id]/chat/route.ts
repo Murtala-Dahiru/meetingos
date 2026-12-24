@@ -1,137 +1,117 @@
+import { Prisma } from "@prisma/client";
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import type { ChatMessageView } from "@/lib/meetings/signals";
 import { prisma } from "@/lib/server/db";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
-import { resolveRequester } from "@/lib/server/meetings/authorization";
+import { rateLimit } from "@/lib/server/rate-limit";
+import { getRoomAccess, loadMeetingContext, policyAllows } from "@/lib/server/meetings/authorization";
+import { sendSignal } from "@/lib/server/meetings/livekit";
 
 /**
- * Meeting chat — durable storage. The live transport is the LiveKit data
- * channel (instant delivery); this endpoint persists messages and serves
- * history/replay so chat survives reconnects and joins-in-progress.
- *
- * Authorization: the sender must be an admitted participant of the meeting
- * (MeetingParticipant row) and must not be removed. Chat policy from
- * MeetingAccessPolicy is enforced (host-only chat denies guests).
+ * Meeting chat. A message is stored first, numbered by the server, and then
+ * sent into the live room, so what people see live is exactly the record.
+ * After the meeting the same thread stays open to the people who were in it.
  */
 
+const PAGE = 200;
+
 const bodySchema = z.object({
-  body: z.string().trim().min(1).max(1000),
-  /** Client-assigned monotonic sequence for ordering + dedupe. */
-  seq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+  body: z.string().trim().max(1000),
+  clientId: z.string().max(64).optional(),
+  /** A file the sender has just added to this meeting. */
+  documentId: z.string().max(64).optional(),
+}).refine((value) => value.body !== "" || value.documentId);
+
+type Row = { id: string; body: string; seq: bigint; createdAt: Date; refType: string | null; refId: string | null; participant: { id: string; name: string; role: string } };
+type Attached = NonNullable<ChatMessageView["document"]>;
+const toView = (row: Row, documents: ReadonlyMap<string, Attached> = new Map()): ChatMessageView => ({
+  id: row.id,
+  body: row.body,
+  seq: Number(row.seq),
+  createdAt: row.createdAt.toISOString(),
+  participant: { id: row.participant.id, name: row.participant.name, role: row.participant.role },
+  ...(row.refType === "document" && row.refId && documents.has(row.refId) ? { document: documents.get(row.refId) } : {}),
 });
 
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const ip = clientIp(request);
-  const { id: meetingRecordId } = await params;
-  const limit = rateLimit(`meetings-chat:${ip}`, 60, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json({ ok: false, code: "rate-limited", message: "You're sending messages too fast." }, { status: 429 });
-  }
-
-  const parsed = bodySchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, code: "invalid", message: "Message not sent — invalid payload." }, { status: 400 });
-  }
-
-  const room = await prisma.meetingRoom.findUnique({
-    where: { meetingRecordId },
-    include: {
-      meetingRecord: { include: { accessPolicy: true } },
-      participants: { where: { removedAt: null } },
-    },
+/** Files everyone in this meeting may open. One that was removed or limited to hosts is simply not there any more. */
+async function filesOf(meetingRecordId: string, ids: string[], uploadedById?: string): Promise<Map<string, Attached>> {
+  if (ids.length === 0) return new Map();
+  const rows = await prisma.meetingDocument.findMany({
+    where: { id: { in: ids }, meetingRecordId, kind: "upload", accessLevel: "participants", ...(uploadedById ? { uploadedById } : {}) },
+    select: { id: true, name: true, mimeType: true },
   });
-  if (!room || room.status === "ended") {
-    return NextResponse.json({ ok: false, code: "not-found", message: "This meeting chat is closed." }, { status: 404 });
+  return new Map(rows.map((row) => [row.id, { ...row, url: `/api/meetings/${meetingRecordId}/workspace/documents/${row.id}/file` }]));
+}
+const include = { participant: { select: { id: true, name: true, role: true } } } as const;
+
+async function store(roomId: string, participantId: string, body: string, documentId: string | null): Promise<Row> {
+  for (let attempt = 0; ; attempt++) {
+    const last = await prisma.meetingChatMessage.findFirst({
+      where: { meetingRoomId: roomId },
+      orderBy: { seq: "desc" },
+      select: { seq: true },
+    });
+    try {
+      return await prisma.meetingChatMessage.create({
+        data: { meetingRoomId: roomId, participantId, body, seq: (last?.seq ?? 0n) + 1n, ...(documentId ? { refType: "document", refId: documentId } : {}) },
+        include,
+      });
+    } catch (error) {
+      // Two people sent at the same moment: take the next number.
+      const taken = error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002";
+      if (!taken || attempt >= 8) throw error;
+    }
   }
-
-  const requester = await resolveRequester();
-  const participant = room.participants.find(
-    (p) =>
-      (requester.userId && p.userId === requester.userId) ||
-      (!requester.userId && requester.guestKey && p.guestKey === requester.guestKey),
-  );
-  if (!participant) {
-    return NextResponse.json({ ok: false, code: "forbidden", message: "Join the meeting to chat." }, { status: 403 });
-  }
-
-  // Chat policy enforcement.
-  const policy = room.meetingRecord.accessPolicy?.chatPolicy ?? "everyone";
-  const isHostish = participant.role === "host" || participant.role === "cohost";
-  if (policy === "host-only" && !isHostish) {
-    return NextResponse.json({ ok: false, code: "forbidden", message: "Chat is limited to the host in this meeting." }, { status: 403 });
-  }
-
-  // Persist with the client seq for ordering; server time breaks ties.
-  const message = await prisma.meetingChatMessage.create({
-    data: {
-      meetingRoomId: room.id,
-      participantId: participant.id,
-      body: parsed.data.body,
-      seq: BigInt(parsed.data.seq),
-    },
-  });
-
-  return NextResponse.json({
-    ok: true,
-    message: {
-      id: message.id,
-      body: message.body,
-      seq: parsed.data.seq,
-      createdAt: message.createdAt.toISOString(),
-      participant: { id: participant.id, name: participant.name, role: participant.role },
-    },
-  });
 }
 
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
-  const url = new URL(request.url);
-  const afterSeq = Number(url.searchParams.get("afterSeq") ?? "-1");
-
-  const room = await prisma.meetingRoom.findUnique({
-    where: { meetingRecordId },
-    include: { participants: true },
-  });
-  if (!room) {
-    return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const parsed = bodySchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) {
+    return NextResponse.json({ ok: false, code: "invalid", message: "Write a message of up to 1,000 characters." }, { status: 400 });
   }
-
-  const requester = await resolveRequester();
-  // Participants and the organizer may read chat history.
-  const isParticipant = room.participants.some(
-    (p) =>
-      (requester.userId && p.userId === requester.userId) ||
-      (!requester.userId && requester.guestKey && p.guestKey === requester.guestKey),
-  );
-  const record = await prisma.meetingRecord.findUnique({
-    where: { id: meetingRecordId },
-    select: { userId: true },
-  });
-  if (!isParticipant && requester.userId !== record?.userId) {
-    return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
+  const ctx = await loadMeetingContext((await params).id);
+  if (!ctx?.room) return NextResponse.json({ ok: false, code: "not-found", message: "Meeting not found." }, { status: 404 });
+  const { participant } = await getRoomAccess(ctx);
+  const over = ctx.status !== "scheduled";
+  if (!participant || (over && !participant.userId)) {
+    return NextResponse.json({ ok: false, code: "forbidden", message: "Only people who joined the meeting can write here." }, { status: 403 });
   }
+  if (!over && !policyAllows(ctx.accessPolicy?.chatPolicy, participant.role)) {
+    return NextResponse.json({ ok: false, code: "forbidden", message: "The host limited who can write in this meeting." }, { status: 403 });
+  }
+  if (!rateLimit(`meetings-chat:${participant.id}`, 30, 30_000).allowed) {
+    return NextResponse.json({ ok: false, code: "rate-limited", message: "You're sending messages too fast." }, { status: 429 });
+  }
+  const { documentId } = parsed.data;
+  // Only the sender's own upload: naming somebody else's file must not reveal it.
+  const files = documentId ? await filesOf(ctx.id, [documentId], participant.userId ?? `guest:${participant.id}`) : new Map<string, Attached>();
+  if (documentId && !files.has(documentId)) return NextResponse.json({ ok: false, code: "not-found", message: "That file isn't in this meeting." }, { status: 404 });
+  const message = toView(await store(ctx.room.id, participant.id, parsed.data.body || files.get(documentId!)!.name, documentId ?? null), files);
+  const sent = { ...message, clientId: parsed.data.clientId };
+  if (ctx.room.status === "active") await sendSignal(ctx.room.providerRoomId, { kind: "chat", message: sent });
+  return NextResponse.json({ ok: true, message: sent });
+}
 
-  const messages = await prisma.meetingChatMessage.findMany({
-    where: { meetingRoomId: room.id, seq: { gt: BigInt(Number.isFinite(afterSeq) ? afterSeq : -1) } },
-    orderBy: { seq: "asc" },
-    take: 200,
-    include: { participant: { select: { id: true, name: true, role: true } } },
-  });
-
-  return NextResponse.json({
-    ok: true,
-    messages: messages.map((m) => ({
-      id: m.id,
-      body: m.body,
-      seq: Number(m.seq),
-      createdAt: m.createdAt.toISOString(),
-      participant: m.participant,
-    })),
-  });
+/** Newest page by default; `afterSeq` catches up after a dropped connection. */
+export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
+  const ctx = await loadMeetingContext((await params).id);
+  if (!ctx) return NextResponse.json({ ok: false, code: "not-found" }, { status: 404 });
+  const { participant, authority } = await getRoomAccess(ctx);
+  if (!participant && !authority) return NextResponse.json({ ok: false, code: "forbidden" }, { status: 403 });
+  const after = new URL(request.url).searchParams.get("afterSeq");
+  const afterSeq = after && /^\d{1,15}$/.test(after) ? BigInt(after) : null;
+  const rows = ctx.room
+    ? await prisma.meetingChatMessage.findMany({
+        where: { meetingRoomId: ctx.room.id, ...(afterSeq === null ? {} : { seq: { gt: afterSeq } }) },
+        orderBy: { seq: afterSeq === null ? "desc" : "asc" },
+        take: PAGE,
+        include,
+      })
+    : [];
+  if (afterSeq === null) rows.reverse();
+  const canWrite =
+    participant !== null &&
+    (ctx.status === "scheduled" ? policyAllows(ctx.accessPolicy?.chatPolicy, participant.role) : participant.userId !== null);
+  const files = await filesOf(ctx.id, rows.flatMap((row) => (row.refType === "document" && row.refId ? [row.refId] : [])));
+  return NextResponse.json({ ok: true, messages: rows.map((row) => toView(row, files)), canWrite });
 }

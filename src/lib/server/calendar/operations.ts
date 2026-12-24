@@ -1,430 +1,597 @@
-/**
- * Calendar write operations — validated CRUD with conflict warnings,
- * recurrence-scoped edits (this occurrence / this and future / series),
- * reminders, meeting records, participant notifications, and audit.
- *
- * Authorization: every operation scopes by ownerUserId; series occurrence
- * addressing uses (eventId, occurrenceStartUtc) so an edit can never leak
- * across users. Bookings go through the booking service instead, which
- * enforces availability transactionally.
- */
-
+import { notifyPeople } from "@/lib/server/settings/notices";
+import type { Prisma } from "@prisma/client";
 import { z } from "zod";
-import { ownedEventsWhere } from "@/lib/server/tenant";
-import type { CalendarEvent } from "@prisma/client";
-import { prisma } from "@/lib/server/db";
-import { writeAudit } from "@/lib/server/audit";
-import { validateEmail } from "@/lib/validation";
 import {
+  EVENT_VISIBILITIES,
   MEETING_KINDS,
+  RECURRENCE_FREQS,
   REMINDER_KINDS,
   SHOW_AS,
   VIDEO_PROVIDERS,
-  EVENT_VISIBILITIES,
-  RECURRENCE_FREQS,
-  type CalendarEventView,
 } from "@/lib/calendar/model";
-import { getBusyIntervals, getEventDetail } from "./queries";
-import { getOrgId, resolveOrCreateContact } from "./context";
-import { localParts, dayKeyInZone, isTimeZone } from "@/lib/calendar/tz";
-import { nextOccurrences } from "./recurrence";
-import { queueInvitations } from "./invitations";
-import { deliverDueReminders } from "./reminders";
+import {
+  addDaysInZone,
+  dayKeyInZone,
+  dayKeyMinuteToUtc,
+  daysBetween,
+  isTimeZone,
+  minutesOfDayInZone,
+  shiftDayKey,
+  weekdayOfDayKey,
+} from "@/lib/calendar/tz";
+import { writeAudit } from "@/lib/server/audit";
+import { zoomConnected } from "@/lib/server/conferencing/connections";
+import { queueConference, syncConference } from "@/lib/server/conferencing/service";
+import { planGuestMessages } from "@/lib/server/booking/messages";
+import { prisma } from "@/lib/server/db";
+import { revokePersonalLink } from "@/lib/server/meetings/guest-access";
+import { ownedEventsWhere } from "@/lib/server/tenant";
+import { validateEmail } from "@/lib/validation";
+import { loadBusyIntervals } from "./busy";
+import { getOrgId, resolveOrCreateContact, type KnownContact } from "./context";
+import { sendInvitations, type InvitationKind } from "./invitations";
+import { expandRows, parsePatch } from "./occurrences";
+import { getCalendarAdapter } from "./providers/registry";
+import { pushEvent, queuePush } from "./push";
+import { decodeRecurrence, isOccurrence, occurrencesBefore, type OccurrencePatch, type RecurrenceSpec } from "./recurrence";
+import { createReminders, replaceReminders, scheduleReminders } from "./reminders";
+
+/**
+ * Calendar writes.
+ *
+ * Every write happens in one transaction; telling others (provider, mail,
+ * notifications) starts after it committed. A failure there never undoes or
+ * hides the change: it comes back as a warning and stays visible as the
+ * event's sync or invitation state.
+ *
+ * Scope of a change to a repeating event
+ *   single  this occurrence      stored as an exception of the series
+ *   series  this and following   the series ends before it; a new one starts
+ *   all     every occurrence     the series row changes
+ */
 
 export type OpResult<T = undefined> = { ok: true; data: T } | { ok: false; code: string; message: string };
-
-/* ─── Input schema ────────────────────────────────────────────────────────── */
-
-const participantSchema = z.object({
-  emailAddress: z.string().refine((value) => validateEmail(value) === null, "Invalid email"),
-  name: z.string().max(120).optional(),
-  role: z.enum(["required", "optional"]).default("required"),
-});
-
-const reminderSchema = z
-  .object({
-    kind: z.enum(REMINDER_KINDS),
-    minutesBefore: z.number().int().min(0).max(20160).optional(),
-  })
-  .refine((value) => value.kind !== "minutes-before" || value.minutesBefore !== undefined, {
-    message: "minutes-before reminders need minutesBefore",
-  });
-
-export const eventInputSchema = z.object({
-  title: z.string().trim().min(1, "Add a title").max(200),
-  description: z.string().max(8000).optional().default(""),
-  location: z.string().max(300).optional().default(""),
-  meetingKind: z.enum(MEETING_KINDS).optional().default("other"),
-  videoProvider: z.enum(VIDEO_PROVIDERS).optional().default("none"),
-  isAllDay: z.boolean().optional().default(false),
-  startUtc: z.string().datetime(),
-  endUtc: z.string().datetime(),
-  timeZone: z.string().refine((value) => isTimeZone(value), "Unknown time zone"),
-  showAs: z.enum(SHOW_AS).optional().default("busy"),
-  visibility: z.enum(EVENT_VISIBILITIES).optional().default("default"),
-  recurrence: z
-    .object({
-      freq: z.enum(RECURRENCE_FREQS),
-      interval: z.number().int().min(1).max(52).default(1),
-      byDay: z.array(z.enum(["MO", "TU", "WE", "TH", "FR", "SA", "SU"])).max(7).optional(),
-      count: z.number().int().min(1).max(365).optional(),
-      until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-    })
-    .nullable()
-    .optional(),
-  participants: z.array(participantSchema).max(50).optional().default([]),
-  agenda: z.array(z.string().trim().min(1).max(300)).max(30).optional().default([]),
-  reminders: z.array(reminderSchema).max(5).optional().default([]),
-  conversationId: z.string().nullable().optional(),
-  calendarId: z.string().nullable().optional(),
-  sendInvitations: z.boolean().optional().default(false),
-});
-
-export type EventInput = z.infer<typeof eventInputSchema>;
-
 export type EventScope = "single" | "series" | "all";
 
 export interface ConflictWarning {
   message: string;
 }
 
-/* ─── Helpers ─────────────────────────────────────────────────────────────── */
+const MAX_DURATION_MS = 31 * 86_400_000;
 
-async function validateCommon(userId: string, input: EventInput): Promise<OpResult<{ orgId: string; calendarId: string | null }>> {
-  if (new Date(input.endUtc) <= new Date(input.startUtc)) {
-    return { ok: false, code: "invalid", message: "The end time must be after the start time." };
+/* ─── Input ───────────────────────────────────────────────────────────────── */
+
+const participantSchema = z.object({
+  emailAddress: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .refine((value) => validateEmail(value) === null, "Check the guest's email address"),
+  name: z.string().trim().max(120).optional(),
+  role: z.enum(["required", "optional"]).default("required"),
+});
+
+const reminderSchema = z
+  .object({ kind: z.enum(REMINDER_KINDS), minutesBefore: z.number().int().min(0).max(20_160).optional() })
+  .refine((value) => value.kind !== "minutes-before" || value.minutesBefore !== undefined, {
+    message: "Choose when to be reminded",
+  })
+  .transform((value) => (value.kind === "at-start" ? 0 : value.minutesBefore!));
+
+const fields = {
+  title: z.string().trim().min(1, "Add a title").max(200),
+  description: z.string().max(8000),
+  location: z.string().trim().max(300),
+  meetingKind: z.enum(MEETING_KINDS),
+  videoProvider: z.enum(VIDEO_PROVIDERS),
+  videoUrl: z
+    .url({ protocol: /^https$/, error: "Use a video link that starts with https://" })
+    .max(1000)
+    .nullable(),
+  isAllDay: z.boolean(),
+  startUtc: z.iso.datetime(),
+  endUtc: z.iso.datetime(),
+  timeZone: z.string().refine(isTimeZone, "Unknown time zone"),
+  showAs: z.enum(SHOW_AS),
+  visibility: z.enum(EVENT_VISIBILITIES),
+  status: z.enum(["confirmed", "tentative"]),
+  recurrence: z
+    .object({
+      freq: z.enum(RECURRENCE_FREQS),
+      interval: z.number().int().min(1).max(60).default(1),
+      byDay: z.array(z.enum(["MO", "TU", "WE", "TH", "FR", "SA", "SU"])).max(7).optional(),
+      count: z.number().int().min(1).max(730).optional(),
+      until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+    })
+    .nullable(),
+  participants: z.array(participantSchema).max(100),
+  agenda: z.array(z.string().trim().min(1).max(200)).max(30),
+  reminders: z.array(reminderSchema).max(5),
+  conversationId: z.string().nullable(),
+  calendarId: z.string().nullable(),
+};
+
+export const eventInputSchema = z.object({
+  ...fields,
+  description: fields.description.default(""),
+  location: fields.location.default(""),
+  meetingKind: fields.meetingKind.default("other"),
+  videoProvider: fields.videoProvider.default("none"),
+  videoUrl: fields.videoUrl.default(null),
+  isAllDay: fields.isAllDay.default(false),
+  showAs: fields.showAs.default("busy"),
+  visibility: fields.visibility.default("default"),
+  status: fields.status.default("confirmed"),
+  recurrence: fields.recurrence.default(null),
+  participants: fields.participants.default([]),
+  agenda: fields.agenda.default([]),
+  reminders: fields.reminders.default([]),
+  conversationId: fields.conversationId.default(null),
+  calendarId: fields.calendarId.default(null),
+  sendInvitations: z.boolean().default(false),
+});
+export type EventInput = z.infer<typeof eventInputSchema>;
+
+// Without defaults: a missing field means "leave it as it is".
+const patchSchema = z.object(fields).partial();
+type EventPatch = z.infer<typeof patchSchema>;
+
+const invalid = (message: string) => ({ ok: false as const, code: "invalid", message });
+const notFound = { ok: false as const, code: "not-found", message: "Event not found." };
+const issueOf = (error: z.ZodError) => invalid(error.issues[0]?.message ?? "Check the event details.");
+
+function checkTimes(startUtc: Date, endUtc: Date, recurrence: RecurrenceSpec | null, timeZone: string): string | null {
+  if (endUtc <= startUtc) return "The end time must be after the start time.";
+  if (endUtc.getTime() - startUtc.getTime() > MAX_DURATION_MS) return "An event can last up to 31 days.";
+  if (!recurrence) return null;
+  if (recurrence.until && recurrence.until < dayKeyInZone(startUtc, timeZone)) {
+    return "The repeat ends before the first event.";
   }
-  if (input.isAllDay === false && new Date(input.startUtc).getTime() < Date.now() - 60 * 60_000) {
-    // Allowed (calendars keep records) — surfaced as a warning by the caller.
+  if (!isOccurrence({ startUtc, endUtc, timeZone, recurrence }, startUtc)) {
+    return "The first date doesn't match the days it repeats on.";
   }
-  if (input.recurrence?.until) {
-    const startKey = dayKeyInZone(new Date(input.startUtc), input.timeZone);
-    if (input.recurrence.until < startKey) {
-      return { ok: false, code: "invalid", message: "The recurrence end date is before the first occurrence." };
-    }
-  }
-  if (input.conversationId) {
-    const conversation = await prisma.conversation.findFirst({
-      where: { id: input.conversationId, userId },
-      select: { id: true },
-    });
-    if (!conversation) return { ok: false, code: "invalid", message: "Related conversation not found." };
-  }
-  if (input.calendarId) {
-    const calendar = await prisma.calendar.findFirst({
-      where: { id: input.calendarId, account: { userId } },
-      select: { id: true, isWritable: true },
-    });
-    if (!calendar || !calendar.isWritable) {
-      return { ok: false, code: "invalid", message: "That calendar is not writable." };
-    }
-  }
-  const orgId = await getOrgId(userId);
-  if (!orgId) return { ok: false, code: "invalid", message: "No organization membership found." };
-  return { ok: true, data: { orgId, calendarId: input.calendarId ?? null } };
+  return null;
 }
 
-async function conflictWarnings(
+/** All-day events run from midnight to midnight in their own zone. */
+function normalizeAllDay<T extends { startUtc: Date; endUtc: Date }>(times: T, timeZone: string): T {
+  const startKey = dayKeyInZone(times.startUtc, timeZone);
+  const lastKey = dayKeyInZone(new Date(times.endUtc.getTime() - 1), timeZone);
+  return {
+    ...times,
+    startUtc: dayKeyMinuteToUtc(startKey, 0, timeZone),
+    endUtc: dayKeyMinuteToUtc(shiftDayKey(lastKey < startKey ? startKey : lastKey, 1), 0, timeZone),
+  };
+}
+
+async function checkReferences(
   userId: string,
-  startUtc: Date,
-  endUtc: Date,
-  excludeEventId?: string,
-): Promise<ConflictWarning[]> {
-  const busy = await getBusyIntervals(userId, new Date(startUtc.getTime() - 1), new Date(endUtc.getTime() + 1));
-  const conflicts = busy.filter(
-    (interval) =>
-      new Date(interval.startUtc) < endUtc &&
-      new Date(interval.endUtc) > startUtc,
-  );
-  void excludeEventId;
-  return conflicts.map(() => ({ message: "This time overlaps an existing busy event on your calendar." }));
+  input: { conversationId?: string | null; calendarId?: string | null; videoProvider?: string; videoUrl?: string | null },
+): Promise<{ ok: false; code: string; message: string } | null> {
+  if (input.conversationId) {
+    const conversation = await prisma.conversation.findFirst({ where: { id: input.conversationId, userId }, select: { id: true } });
+    if (!conversation) return invalid("The linked conversation wasn't found.");
+  }
+  const calendar = input.calendarId
+    ? await prisma.calendar.findFirst({
+        where: { id: input.calendarId, account: { userId, status: { not: "disconnected" } } },
+        select: { isWritable: true, account: { select: { provider: true } } },
+      })
+    : null;
+  if (input.calendarId && !calendar?.isWritable) return invalid("That calendar can't be changed from here.");
+  if (input.videoUrl) return null;
+  if (input.videoProvider === "google-meet" && calendar?.account.provider !== "google") {
+    return invalid("Google Meet needs an event on a Google calendar. Choose one, or paste a link.");
+  }
+  if (input.videoProvider === "teams" && calendar?.account.provider !== "outlook") {
+    return invalid("Teams needs an event on an Outlook calendar. Choose one, or paste a link.");
+  }
+  if (input.videoProvider === "zoom" && !(await zoomConnected(userId))) return invalid("Connect Zoom first, or paste a link.");
+  return null;
 }
 
-async function notifyUserParticipants(
-  event: { id: string; title: string },
+/* ─── Shared steps ────────────────────────────────────────────────────────── */
+
+async function overlapWarnings(userId: string, startUtc: Date, endUtc: Date, timeZone: string, exclude: string[] = []) {
+  const busy = await loadBusyIntervals(prisma, userId, startUtc, endUtc, { excludeEventIds: exclude, dayZone: timeZone });
+  return busy
+    .filter((interval) => !interval.isAllDay)
+    .slice(0, 5)
+    .map((interval) => ({ message: `Overlaps “${interval.title}”.` }));
+}
+
+async function notifyMembers(
+  event: { id: string; title: string; ownerUserId: string },
   emails: string[],
-  kind: "invited" | "updated" | "cancelled" | "rescheduled",
+  label: "Invitation" | "Updated" | "Cancelled",
 ): Promise<void> {
   if (emails.length === 0) return;
-  const users = await prisma.user.findMany({ where: { email: { in: emails } }, select: { id: true } });
-  const labels: Record<typeof kind, string> = {
-    invited: "Invitation",
-    updated: "Updated invitation",
-    cancelled: "Cancelled",
-    rescheduled: "Rescheduled",
-  };
-  await prisma.notification.createMany({
-    data: users.map((user) => ({
-      userId: user.id,
-      kind: "calendar",
-      title: `${labels[kind]}: ${event.title}`,
-      body: null,
-      href: `/calendar?event=${event.id}`,
-    })),
+  const users = await prisma.user.findMany({
+    where: { email: { in: emails }, id: { not: event.ownerUserId } },
+    select: { id: true },
   });
+  if (users.length === 0) return;
+  await notifyPeople("invitations", users.map((user) => ({
+    userId: user.id,
+    kind: "calendar",
+    title: `${label}: ${event.title}`,
+    href: label === "Cancelled" ? "/calendar" : `/calendar?event=${event.id}`,
+  })));
 }
 
-function reminderDueAt(startUtc: Date, kind: string, minutesBefore?: number): Date {
-  if (kind === "at-start") return startUtc;
-  return new Date(startUtc.getTime() - (minutesBefore ?? 0) * 60_000);
+interface GuestChanges {
+  added: string[];
+  removed: { emailAddress: string; name: string; wasInvited: boolean }[];
 }
 
-async function nextSeriesStartUtc(row: CalendarEvent, fromUtc: Date): Promise<Date | null> {
-  const { decodeRecurrence } = await import("./recurrence");
-  const spec = decodeRecurrence(row);
-  if (!spec) return row.startUtc;
-  const upcoming = nextOccurrences(
-    { startUtc: row.startUtc, endUtc: row.endUtc, timeZone: row.timeZone, recurrence: spec },
-    fromUtc,
-    1,
-  );
-  return upcoming[0]?.startUtc ?? row.startUtc;
-}
-
-async function writeReminders(
-  userId: string,
+async function saveGuests(
+  tx: Prisma.TransactionClient,
+  organizer: { id: string; email: string; name: string },
   eventId: string,
-  row: { startUtc: Date; recurrenceFreq: string | null },
-  reminders: { kind: string; minutesBefore?: number }[],
-): Promise<void> {
-  await prisma.eventReminder.deleteMany({ where: { eventId } });
-  if (reminders.length === 0) return;
-  const anchor = row.recurrenceFreq
-    ? (await nextSeriesStartUtc(row as CalendarEvent, new Date())) ?? row.startUtc
-    : row.startUtc;
-  await prisma.eventReminder.createMany({
-    data: reminders.map((reminder) => ({
-      userId,
-      eventId,
-      kind: reminder.kind,
-      minutesBefore: reminder.minutesBefore ?? null,
-      dueAt: reminderDueAt(anchor, reminder.kind, reminder.minutesBefore),
-    })),
-  });
-}
-
-async function upsertMeetingRecord(
-  userId: string,
-  event: { id: string; orgId: string; title: string; startUtc: Date; conversationId: string | null },
-  input: { agenda?: string[]; description?: string; meetingKind?: EventInput["meetingKind"]; source?: string },
-): Promise<void> {
-  const source = input.source ?? "calendar";
-  const existing = await prisma.meetingRecord.findUnique({ where: { calendarEventId: event.id } });
-  if (existing) {
-    await prisma.meetingRecord.update({
-      where: { id: existing.id },
-      data: {
-        title: event.title,
-        purpose: input.description ?? existing.purpose,
-        scheduledStartUtc: event.startUtc,
-        agendaJson: JSON.stringify(input.agenda ?? (JSON.parse(existing.agendaJson) as string[])),
-      },
-    });
-    return;
-  }
-  // Native MeetingOS video meetings always get a canonical record — the
-  // join link and (lazily) the media room hang off it.
-  const isNativeVideo = input.meetingKind !== undefined && (input as { videoProvider?: string }).videoProvider === "meetingos";
-  const shouldCreate = isNativeVideo || (input.agenda?.length ?? 0) > 0 || source !== "calendar";
-  if (!shouldCreate) return;
-  const created = await prisma.meetingRecord.create({
-    data: {
-      userId,
-      // The meeting belongs to the event's organization (DB-enforced).
-      organizationId: event.orgId,
-      calendarEventId: event.id,
-      title: event.title,
-      purpose: input.description ?? "",
-      scheduledStartUtc: event.startUtc,
-      agendaJson: JSON.stringify(input.agenda ?? []),
-      source,
-    },
-  });
-  if (isNativeVideo) {
-    const { ensureMeetingRoom } = await import("../meetings/authorization");
-    await ensureMeetingRoom(created.id);
-    await prisma.meetingAccessPolicy.upsert({
-      where: { meetingRecordId: created.id },
-      create: { meetingRecordId: created.id, waitingRoomEnabled: true },
-      update: {},
-    });
-  }
-}
-
-async function syncParticipants(
-  userId: string,
-  eventId: string,
-  event: { startUtc: Date; endUtc: Date; timeZone: string },
-  participants: { emailAddress: string; name?: string; role: "required" | "optional" }[],
-  organizerEmail: string,
-  organizerName: string,
-): Promise<string[]> {
-  const existing = await prisma.eventParticipant.findMany({ where: { eventId } });
-  const existingByEmail = new Map(existing.map((participant) => [participant.emailAddress, participant]));
-
-  const emails: string[] = [];
-  for (const participant of participants) {
-    const email = participant.emailAddress.trim().toLowerCase();
-    emails.push(email);
-    const contactId = await resolveOrCreateContact(userId, email, participant.name);
-    const current = existingByEmail.get(email);
-    if (current) {
-      if (current.role !== "organizer") {
-        await prisma.eventParticipant.update({
-          where: { id: current.id },
-          data: { name: participant.name?.trim() || current.name, role: participant.role, contactId },
-        });
-      }
-    } else {
-      await prisma.eventParticipant.create({
-        data: {
-          eventId,
-          emailAddress: email,
-          name: participant.name?.trim() || email.split("@")[0]!,
-          role: participant.role,
-          rsvp: "pending",
-          rsvpSource: "unknown",
-          contactId,
-        },
-      });
+  guests: z.infer<typeof participantSchema>[],
+  contacts: Map<string, KnownContact | null>,
+): Promise<GuestChanges> {
+  const own = organizer.email.toLowerCase();
+  const wanted = new Map(guests.filter((guest) => guest.emailAddress !== own).map((guest) => [guest.emailAddress, guest]));
+  const current = await tx.eventParticipant.findMany({ where: { eventId } });
+  const removed = current.filter((person) => person.role !== "organizer" && !wanted.has(person.emailAddress));
+  if (removed.length) await tx.eventParticipant.deleteMany({ where: { id: { in: removed.map((person) => person.id) } } });
+  for (const person of current) {
+    const guest = wanted.get(person.emailAddress);
+    if (!guest || person.role === "organizer") continue;
+    wanted.delete(person.emailAddress);
+    const name = guest.name || person.name;
+    if (person.role !== guest.role || person.name !== name) {
+      await tx.eventParticipant.update({ where: { id: person.id }, data: { role: guest.role, name } });
     }
-    existingByEmail.delete(email);
   }
-
-  // The organizer participates too (rsvp accepted by definition).
-  if (!existingByEmail.has(organizerEmail) && !emails.includes(organizerEmail)) {
-    await prisma.eventParticipant.create({
+  const added = [...wanted.values()];
+  if (added.length) {
+    await tx.eventParticipant.createMany({
+      data: added.map((guest) => ({
+        eventId,
+        emailAddress: guest.emailAddress,
+        name: guest.name || contacts.get(guest.emailAddress)?.name || guest.emailAddress.split("@")[0]!,
+        role: guest.role,
+        contactId: contacts.get(guest.emailAddress)?.id ?? null,
+      })),
+    });
+  }
+  const hasOrganizer = current.some((person) => person.role === "organizer");
+  if (!hasOrganizer) {
+    await tx.eventParticipant.create({
       data: {
         eventId,
-        emailAddress: organizerEmail,
-        name: organizerName,
+        emailAddress: own,
+        name: organizer.name,
         role: "organizer",
         rsvp: "accepted",
         rsvpSource: "meetingos",
         rsvpAt: new Date(),
       },
     });
-    emails.push(organizerEmail);
-  } else {
-    const organizerRow = await prisma.eventParticipant.findFirst({
-      where: { eventId, emailAddress: organizerEmail },
-    });
-    if (organizerRow && organizerRow.role !== "organizer") {
-      await prisma.eventParticipant.update({
-        where: { id: organizerRow.id },
-        data: { role: "organizer", rsvp: "accepted", rsvpSource: "meetingos", rsvpAt: new Date() },
+  }
+  return {
+    added: added.map((guest) => guest.emailAddress),
+    removed: removed.map((person) => ({
+      emailAddress: person.emailAddress,
+      name: person.name,
+      wasInvited: person.inviteStatus !== "none",
+    })),
+  };
+}
+
+async function contactsFor(userId: string, guests: { emailAddress: string; name?: string }[]) {
+  const entries = guests.map(
+    async (guest) =>
+      [guest.emailAddress, await resolveOrCreateContact(userId, guest.emailAddress, guest.name).catch(() => null)] as const,
+  );
+  return new Map<string, KnownContact | null>(await Promise.all(entries));
+}
+
+/** The canonical meeting behind an event: agenda, workspace and native room. */
+export async function saveMeetingRecord(
+  tx: Prisma.TransactionClient,
+  event: { id: string; orgId: string; ownerUserId: string; title: string; description: string; startUtc: Date; videoProvider: string; status: string },
+  options: { agenda?: string[]; hasGuests?: boolean; source?: string; /** Guests wait to be let in, unless this is false. */ waitingRoom?: boolean; /** The event was just created, so there is nothing to look up. */ fresh?: boolean },
+): Promise<string | null> {
+  const existing = options.fresh
+    ? null
+    : await tx.meetingRecord.findUnique({
+        where: { calendarEventId: event.id },
+        include: { agendaItems: true, room: { select: { id: true } } },
       });
+  const native = event.videoProvider === "meetingos";
+  let id = existing?.id ?? null;
+  if (existing) {
+    await tx.meetingRecord.update({
+      where: { id: existing.id },
+      data: {
+        title: event.title,
+        scheduledStartUtc: event.startUtc,
+        ...(options.agenda ? { agendaJson: JSON.stringify(options.agenda) } : {}),
+      },
+    });
+    if (options.agenda && existing.agendaItems.length > 0) {
+      // The workspace turned the list into items with notes and owners: keep
+      // those that are still on the list, and never drop one already started.
+      const kept = new Map(existing.agendaItems.map((item) => [item.title, item]));
+      const gone = existing.agendaItems.filter((item) => item.status === "planned" && !options.agenda!.includes(item.title));
+      if (gone.length) await tx.meetingAgendaItem.deleteMany({ where: { id: { in: gone.map((item) => item.id) } } });
+      for (const [position, title] of options.agenda.entries()) {
+        const item = kept.get(title);
+        if (!item) await tx.meetingAgendaItem.create({ data: { meetingRecordId: existing.id, position, title } });
+        else if (item.position !== position) await tx.meetingAgendaItem.update({ where: { id: item.id }, data: { position } });
+      }
+    }
+  } else if (native || options.hasGuests || options.agenda?.length || options.source === "inbox") {
+    const created = await tx.meetingRecord.create({
+      data: {
+        userId: event.ownerUserId,
+        organizationId: event.orgId,
+        calendarEventId: event.id,
+        title: event.title,
+        purpose: event.description.slice(0, 2000),
+        scheduledStartUtc: event.startUtc,
+        agendaJson: JSON.stringify(options.agenda ?? []),
+        source: options.source ?? "calendar",
+      },
+    });
+    id = created.id;
+  }
+  if (native && id && !existing?.room) {
+    await tx.meetingAccessPolicy.upsert({
+      where: { meetingRecordId: id },
+      create: { meetingRecordId: id, waitingRoomEnabled: options.waitingRoom ?? true },
+      update: {},
+    });
+  }
+  return id;
+}
+
+/**
+ * Tells the outside world about a committed change and reports honestly what
+ * happened. Google and Outlook invite guests themselves; everything else goes
+ * out as mail from the user's mailbox.
+ */
+async function announce(
+  userId: string,
+  event: { id: string; title: string; calendarId: string | null },
+  options: {
+    kind: InvitationKind;
+    invite: boolean;
+    memberEmails?: string[];
+    removed?: GuestChanges["removed"];
+    occurrenceStartUtc?: Date | null;
+  },
+): Promise<{ warnings: ConflictWarning[]; invited: number }> {
+  const warnings: ConflictWarning[] = [];
+  let invited = 0;
+  // First, so that the calendar entry and the invitations carry the link.
+  const conference = await syncConference(event.id).catch(() => "pending" as const);
+  if (options.kind !== "cancel" && (conference === "pending" || conference === "failed")) {
+    warnings.push({ message: "Saved, but Zoom hasn't made the link yet. You'll find it under Scheduling, Bookings and in the event once it exists." });
+  }
+  const pushed = event.calendarId ? await pushEvent(userId, event.id) : { ok: true as const };
+  if (!pushed.ok) warnings.push({ message: `Saved here, but not in the connected calendar yet. ${pushed.message}` });
+
+  if (options.memberEmails?.length) {
+    const label = { invite: "Invitation", update: "Updated", cancel: "Cancelled" } as const;
+    await notifyMembers({ ...event, ownerUserId: userId }, options.memberEmails, label[options.kind]);
+  }
+  const calendar = event.calendarId
+    ? await prisma.calendar.findUnique({ where: { id: event.calendarId }, select: { account: { select: { provider: true } } } })
+    : null;
+  const providerInvites = calendar ? getCalendarAdapter(calendar.account.provider).invites !== "never" : false;
+  if (providerInvites) {
+    if (options.invite && pushed.ok) {
+      invited = await prisma.eventParticipant.count({ where: { eventId: event.id, inviteStatus: "sent" } });
+    }
+    return { warnings, invited };
+  }
+  if (options.invite) {
+    const result = await sendInvitations(userId, event.id, options.kind, { occurrenceStartUtc: options.occurrenceStartUtc });
+    if (!result.ok) warnings.push({ message: `Guests weren't emailed. ${result.message}` });
+    else {
+      invited = result.sent;
+      if (result.sample > 0) warnings.push({ message: "Your mailbox is a sample, so no guest was emailed." });
+      if (result.failed > 0) warnings.push({ message: `${result.failed} invitation${result.failed === 1 ? "" : "s"} couldn't be sent.` });
     }
   }
-
-  // Remaining rows (removed participants) are deleted.
-  const removed = [...existingByEmail.values()].filter((participant) => participant.role !== "organizer");
-  if (removed.length) {
-    await prisma.eventParticipant.deleteMany({ where: { id: { in: removed.map((r) => r.id) } } });
+  const uninvite = options.removed?.filter((person) => person.wasInvited) ?? [];
+  if (uninvite.length) {
+    const result = await sendInvitations(userId, event.id, "cancel", { only: uninvite });
+    if (!result.ok || result.sent < uninvite.length) warnings.push({ message: "Removed guests couldn't be told by email." });
   }
-
-  void event;
-  return emails;
+  return { warnings, invited };
 }
+
+const bookings = () => import("@/lib/server/booking/service");
 
 /* ─── Create ──────────────────────────────────────────────────────────────── */
 
 export async function createEvent(
   userId: string,
   rawInput: unknown,
-): Promise<OpResult<{ eventId: string; warnings: ConflictWarning[]; invitationsQueued: boolean }>> {
+  options: { source?: "user" | "inbox" | "assistant" } = {},
+): Promise<OpResult<{ eventId: string; warnings: ConflictWarning[]; invitationsSent: number }>> {
   const parsed = eventInputSchema.safeParse(rawInput);
-  if (!parsed.success) {
-    return { ok: false, code: "invalid", message: parsed.error.issues[0]?.message ?? "Invalid input" };
-  }
+  if (!parsed.success) return issueOf(parsed.error);
   const input = parsed.data;
-  const context = await validateCommon(userId, input);
-  if (!context.ok) return context;
+  let times = { startUtc: new Date(input.startUtc), endUtc: new Date(input.endUtc) };
+  if (input.isAllDay) times = normalizeAllDay(times, input.timeZone);
+  const problem = checkTimes(times.startUtc, times.endUtc, input.recurrence, input.timeZone);
+  if (problem) return invalid(problem);
+  // Independent reads go out together: each is a round trip to the database.
+  const [reference, orgId, user, overlaps] = await Promise.all([
+    checkReferences(userId, input),
+    getOrgId(userId),
+    prisma.user.findUnique({ where: { id: userId } }),
+    input.isAllDay || input.showAs === "free" ? [] : overlapWarnings(userId, times.startUtc, times.endUtc, input.timeZone),
+  ]);
+  if (reference) return reference;
+  if (!orgId || !user) return invalid("Your workspace wasn't found.");
+  const warnings: ConflictWarning[] = overlaps;
+  const contacts = await contactsFor(userId, input.participants);
 
-  // Duplicate-submit guard: an identical event created seconds ago.
-  const duplicate = await prisma.calendarEvent.findFirst({
-    where: {
-      ownerUserId: userId,
-      title: input.title,
-      startUtc: new Date(input.startUtc),
-      deletedAt: null,
-      createdAt: { gte: new Date(Date.now() - 15_000) },
-    },
-    select: { id: true },
+  const result = await prisma.$transaction(async (tx) => {
+    // A double click arrives as two requests: serialize them per user.
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${"calendar-create:" + userId}))`;
+    const duplicate = await tx.calendarEvent.findFirst({
+      where: { ownerUserId: userId, title: input.title, ...times, deletedAt: null, createdAt: { gte: new Date(Date.now() - 10_000) } },
+      select: { id: true },
+    });
+    if (duplicate) return null;
+    const event = await tx.calendarEvent.create({
+      data: {
+        orgId,
+        ownerUserId: userId,
+        calendarId: input.calendarId,
+        title: input.title,
+        description: input.description,
+        location: input.location,
+        meetingKind: input.meetingKind,
+        videoProvider: input.videoProvider,
+        videoUrl: input.videoProvider === "meetingos" ? null : input.videoUrl,
+        ...times,
+        isAllDay: input.isAllDay,
+        timeZone: input.timeZone,
+        showAs: input.showAs,
+        visibility: input.visibility,
+        status: input.status,
+        recurrenceFreq: input.recurrence?.freq ?? null,
+        recurrenceInterval: input.recurrence?.interval ?? 1,
+        recurrenceByDay: input.recurrence?.byDay?.join(",") || null,
+        recurrenceCount: input.recurrence?.count ?? null,
+        recurrenceUntil: input.recurrence?.until ?? null,
+        conversationId: input.conversationId,
+        source: options.source ?? "user",
+      },
+    });
+    const guests = await saveGuests(tx, user, event.id, input.participants, contacts);
+    if (input.sendInvitations) {
+      await tx.eventParticipant.updateMany({ where: { eventId: event.id, role: { not: "organizer" } }, data: { inviteStatus: "queued" } });
+    }
+    // Only a series or a past event needs its next occurrence worked out.
+    if (event.recurrenceFreq || event.startUtc <= new Date()) await replaceReminders(tx, event, input.reminders);
+    else await createReminders(tx, event, input.reminders);
+    await saveMeetingRecord(tx, event, {
+      fresh: true,
+      agenda: input.agenda,
+      hasGuests: input.participants.length > 0,
+      source: options.source === "inbox" || options.source === "assistant" ? options.source : "calendar",
+    });
+    await queueConference(tx, event.id);
+    await queuePush(tx, event);
+    return { event, guests };
   });
-  if (duplicate) {
-    return { ok: false, code: "duplicate", message: "That event was just created — refresh to see it." };
-  }
+  if (!result) return { ok: false, code: "duplicate", message: "This event was just created." };
 
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (!user) return { ok: false, code: "not-found", message: "Account not found." };
-
-  const warnings = await conflictWarnings(userId, new Date(input.startUtc), new Date(input.endUtc));
-
-  const event = await prisma.calendarEvent.create({
-    data: {
-      orgId: context.data.orgId,
-      ownerUserId: userId,
-      calendarId: context.data.calendarId,
-      provider: context.data.calendarId ? "dev" : "meetingos", // external calendar pushes sync later
-      title: input.title,
-      description: input.description,
-      location: input.location,
-      meetingKind: input.meetingKind,
-      videoProvider: input.videoProvider,
-      startUtc: new Date(input.startUtc),
-      endUtc: new Date(input.endUtc),
-      isAllDay: input.isAllDay,
-      timeZone: input.timeZone,
-      showAs: input.showAs,
-      visibility: input.visibility,
-      recurrenceFreq: input.recurrence?.freq ?? null,
-      recurrenceInterval: input.recurrence?.interval ?? 1,
-      recurrenceByDay: input.recurrence?.byDay?.join(",") ?? null,
-      recurrenceCount: input.recurrence?.count ?? null,
-      recurrenceUntil: input.recurrence?.until ?? null,
-      conversationId: input.conversationId ?? null,
-      source: "user",
-    },
-  });
-
-  const emails = await syncParticipants(userId, event.id, event, input.participants, user.email, user.name);
-  await writeReminders(userId, event.id, event, input.reminders);
-  await upsertMeetingRecord(userId, event, {
-    agenda: input.agenda,
-    description: input.description,
-    meetingKind: input.meetingKind,
-    source: input.participants.length > 0 || input.agenda.length > 0 ? "calendar" : undefined,
-  });
-  await notifyUserParticipants(event, emails, "invited");
-
-  let invitationsQueued = false;
-  if (input.sendInvitations && input.participants.length > 0) {
-    const result = await queueInvitations(userId, event.id, "invite");
-    invitationsQueued = result.ok;
-    if (!result.ok) warnings.push({ message: `Invitations could not be sent: ${result.message}` });
-  }
-
-  // Push to a connected external calendar when one was selected.
-  if (context.data.calendarId) {
-    const { pushEventToProvider } = await import("./sync");
-    await pushEventToProvider(userId, event.id);
-  }
-
-  await writeAudit({
+  const { event, guests } = result;
+  // A tentative draft is private until it is confirmed or invitations go out.
+  const tell = input.status === "confirmed" || input.sendInvitations;
+  const audited = writeAudit({
     userId,
     action: "calendar.event.create",
     targetType: "calendarEvent",
     targetId: event.id,
-    metadata: { title: input.title, recurring: Boolean(input.recurrence), participants: input.participants.length },
+    metadata: { recurring: Boolean(input.recurrence), participants: input.participants.length, source: event.source },
   });
-
-  return { ok: true, data: { eventId: event.id, warnings, invitationsQueued } };
+  const announced = await announce(userId, event, {
+    kind: "invite",
+    invite: input.sendInvitations && input.participants.length > 0,
+    memberEmails: tell ? guests.added : [],
+  });
+  await audited;
+  return {
+    ok: true,
+    data: { eventId: event.id, warnings: [...warnings, ...announced.warnings], invitationsSent: announced.invited },
+  };
 }
 
 /* ─── Update ──────────────────────────────────────────────────────────────── */
 
-const patchSchema = eventInputSchema.partial();
+const updateInclude = { exceptions: true, participants: true, reminders: true, meetingRecord: true } satisfies Prisma.CalendarEventInclude;
+type UpdateRow = Prisma.CalendarEventGetPayload<{ include: typeof updateInclude }>;
+
+async function loadOwned(userId: string, eventId: string): Promise<{ ok: true; row: UpdateRow } | { ok: false; code: string; message: string }> {
+  const where = { id: eventId, ...ownedEventsWhere(userId), deletedAt: null };
+  const [event, exceptions, participants, reminders, meetingRecord] = await Promise.all([
+    prisma.calendarEvent.findFirst({ where, include: { calendar: { select: { isWritable: true } } } }),
+    prisma.eventException.findMany({ where: { seriesEvent: where } }),
+    prisma.eventParticipant.findMany({ where: { event: where } }),
+    prisma.eventReminder.findMany({ where: { event: where } }),
+    prisma.meetingRecord.findFirst({ where: { calendarEvent: where } }),
+  ]);
+  if (!event) return notFound;
+  const { calendar, ...columns } = event;
+  if (calendar && !calendar.isWritable) {
+    return { ok: false, code: "read-only", message: "This calendar is shared with you read-only." };
+  }
+  return { ok: true, row: { ...columns, exceptions, participants, reminders, meetingRecord } };
+}
+
+const seriesOf = (row: UpdateRow, recurrence: RecurrenceSpec) => ({
+  startUtc: row.startUtc,
+  endUtc: row.endUtc,
+  timeZone: row.timeZone,
+  recurrence,
+});
+
+/** The occurrence as it is now, with any earlier change applied. */
+function currentOccurrence(row: UpdateRow, recurrence: RecurrenceSpec, original: Date) {
+  if (!isOccurrence(seriesOf(row, recurrence), original)) return null;
+  const exception = row.exceptions.find((item) => item.occurrenceStartUtc.getTime() === original.getTime());
+  if (exception?.kind === "cancelled") return null;
+  const patch = exception ? parsePatch(exception.patchJson) : {};
+  const startUtc = patch.startUtc ? new Date(patch.startUtc) : original;
+  const lengthMs = row.endUtc.getTime() - row.startUtc.getTime();
+  const endUtc = patch.endUtc
+    ? new Date(patch.endUtc)
+    : row.isAllDay
+      ? addDaysInZone(startUtc, Math.max(1, Math.round(lengthMs / 86_400_000)), row.timeZone)
+      : new Date(startUtc.getTime() + lengthMs);
+  return { startUtc, endUtc, patch };
+}
+
+const WEEKDAY_CODES = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"] as const;
+
+/** Moving a weekly series from Tuesday to Thursday moves the rule with it. */
+function shiftByDay(byDay: string | null, fromKey: string, toKey: string): string | null {
+  const days = daysBetween(fromKey, toKey);
+  if (!byDay || days === 0) return byDay;
+  const from = WEEKDAY_CODES[weekdayOfDayKey(fromKey)]!;
+  const to = WEEKDAY_CODES[weekdayOfDayKey(toKey)]!;
+  return [...new Set(byDay.split(",").map((code) => (code === from ? to : code)))].join(",");
+}
+
+const recurrenceColumns = (recurrence: RecurrenceSpec | null) => ({
+  recurrenceFreq: recurrence?.freq ?? null,
+  recurrenceInterval: recurrence?.interval ?? 1,
+  recurrenceByDay: recurrence?.byDay?.join(",") || null,
+  recurrenceCount: recurrence?.count ?? null,
+  recurrenceUntil: recurrence?.until ?? null,
+});
+
+function plainColumns(patch: EventPatch): Prisma.CalendarEventUncheckedUpdateInput {
+  const { title, description, location, meetingKind, videoProvider, videoUrl, isAllDay, timeZone, showAs, visibility, status, conversationId } =
+    patch;
+  return {
+    title,
+    description,
+    location,
+    meetingKind,
+    videoProvider,
+    // Changing the provider drops the link that belonged to the old one.
+    videoUrl: videoUrl !== undefined ? videoUrl : videoProvider !== undefined ? null : undefined,
+    isAllDay,
+    timeZone,
+    showAs,
+    visibility,
+    status,
+    conversationId,
+  };
+}
 
 export async function updateEvent(
   userId: string,
@@ -432,429 +599,470 @@ export async function updateEvent(
   occurrenceStartUtc: string | null,
   scope: EventScope,
   rawPatch: unknown,
-  options: { notifyParticipants?: boolean; sendInvitations?: boolean } = {},
-): Promise<OpResult<{ warnings: ConflictWarning[]; invitationsQueued: boolean }>> {
+  options: { sendInvitations?: boolean } = {},
+): Promise<OpResult<{ eventId: string; warnings: ConflictWarning[]; invitationsSent: number }>> {
   const parsed = patchSchema.safeParse(rawPatch);
-  if (!parsed.success) {
-    return { ok: false, code: "invalid", message: parsed.error.issues[0]?.message ?? "Invalid input" };
-  }
+  if (!parsed.success) return issueOf(parsed.error);
   const patch = parsed.data;
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
-  if (!row) return { ok: false, code: "not-found", message: "Event not found." };
+  const loaded = await loadOwned(userId, eventId);
+  if (!loaded.ok) return loaded;
+  const { row } = loaded;
+  if (row.source === "booking" && row.status === "tentative") {
+    return invalid("This is a booking request. Accept, decline or move it under Scheduling, Bookings.");
+  }
+  if (patch.calendarId !== undefined && patch.calendarId !== row.calendarId) {
+    return invalid("Moving an event to another calendar isn't supported. Duplicate it there instead.");
+  }
+  if (patch.videoProvider === row.videoProvider && patch.videoUrl === undefined) delete patch.videoProvider;
+  const reference = await checkReferences(userId, {
+    conversationId: patch.conversationId,
+    calendarId: row.calendarId,
+    videoProvider: patch.videoProvider,
+    videoUrl: patch.videoUrl,
+  });
+  if (reference) return reference;
 
-  const isSeries = row.recurrenceFreq !== null;
-  const editingOccurrence = isSeries && occurrenceStartUtc !== null && scope !== "all";
-
-  // Merge the patch over current values for validation.
-  const merged = {
-    title: patch.title ?? row.title,
-    description: patch.description ?? row.description,
-    location: patch.location ?? row.location,
-    meetingKind: patch.meetingKind ?? (row.meetingKind as EventInput["meetingKind"]),
-    videoProvider: patch.videoProvider ?? (row.videoProvider as EventInput["videoProvider"]),
-    isAllDay: patch.isAllDay ?? row.isAllDay,
-    startUtc: patch.startUtc ?? row.startUtc.toISOString(),
-    endUtc: patch.endUtc ?? row.endUtc.toISOString(),
-    timeZone: patch.timeZone ?? row.timeZone,
-    showAs: patch.showAs ?? (row.showAs as EventInput["showAs"]),
-    visibility: patch.visibility ?? (row.visibility as EventInput["visibility"]),
-    recurrence: "recurrence" in patch ? patch.recurrence : undefined,
-    participants: patch.participants,
-    agenda: patch.agenda,
-    reminders: patch.reminders,
-    conversationId: "conversationId" in patch ? patch.conversationId : undefined,
-    calendarId: "calendarId" in patch ? patch.calendarId : undefined,
-    sendInvitations: patch.sendInvitations ?? false,
+  const recurrence = decodeRecurrence(row);
+  const original = recurrence && occurrenceStartUtc ? new Date(occurrenceStartUtc) : null;
+  const occurrence = recurrence && original ? currentOccurrence(row, recurrence, original) : null;
+  if (original && !occurrence) return { ok: false, code: "not-found", message: "This date is no longer part of the series." };
+  const timeZone = patch.timeZone ?? row.timeZone;
+  const isAllDay = patch.isAllDay ?? row.isAllDay;
+  const base = occurrence ?? row;
+  const timesChanged = patch.startUtc !== undefined || patch.endUtc !== undefined || patch.isAllDay !== undefined || patch.timeZone !== undefined;
+  let next = {
+    startUtc: patch.startUtc ? new Date(patch.startUtc) : base.startUtc,
+    endUtc: patch.endUtc
+      ? new Date(patch.endUtc)
+      : patch.startUtc
+        ? new Date(new Date(patch.startUtc).getTime() + base.endUtc.getTime() - base.startUtc.getTime())
+        : base.endUtc,
   };
-  const context = await validateCommon(userId, merged as EventInput);
-  if (!context.ok) return context;
-  if (new Date(merged.endUtc) <= new Date(merged.startUtc)) {
-    return { ok: false, code: "invalid", message: "The end time must be after the start time." };
-  }
+  if (isAllDay && timesChanged) next = normalizeAllDay(next, timeZone);
+  const problem = checkTimes(next.startUtc, next.endUtc, null, timeZone);
+  if (problem) return invalid(problem);
+  const moved = next.startUtc.getTime() !== base.startUtc.getTime() || next.endUtc.getTime() !== base.endUtc.getTime();
+  const [overlaps, contacts, user] = await Promise.all([
+    moved && !isAllDay && (patch.showAs ?? row.showAs) === "busy"
+      ? overlapWarnings(userId, next.startUtc, next.endUtc, timeZone, [row.id])
+      : [],
+    contactsFor(userId, patch.participants ?? []),
+    prisma.user.findUniqueOrThrow({ where: { id: userId } }),
+  ]);
+  const warnings: ConflictWarning[] = overlaps;
 
-  const warnings = await conflictWarnings(
-    userId,
-    new Date(merged.startUtc),
-    new Date(merged.endUtc),
-    eventId,
-  );
+  // "This and following" from the first occurrence is the whole series.
+  const effective: EventScope =
+    !recurrence || !original
+      ? "all"
+      : scope === "series" && original.getTime() === row.startUtc.getTime()
+        ? "all"
+        : scope;
 
-  if (editingOccurrence && scope === "single") {
-    // Patch one occurrence through an EventException row.
-    const occurrence = new Date(occurrenceStartUtc!);
-    const patchPayload: Record<string, string> = {};
-    if (patch.startUtc) patchPayload.startUtc = patch.startUtc;
-    if (patch.endUtc) patchPayload.endUtc = patch.endUtc;
-    if (patch.title) patchPayload.title = patch.title;
-    if (patch.location !== undefined) patchPayload.location = patch.location;
-    if (patch.description !== undefined) patchPayload.description = patch.description;
-    await prisma.eventException.upsert({
-      where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: occurrence } },
-      create: { seriesEventId: row.id, occurrenceStartUtc: occurrence, kind: "modified", patchJson: JSON.stringify(patchPayload) },
-      update: {
-        kind: "modified",
-        patchJson: JSON.stringify({
-          ...JSON.parse(
-            (
-              await prisma.eventException.findUnique({
-                where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: occurrence } },
-              })
-            )?.patchJson ?? "{}",
-          ),
-          ...patchPayload,
-        }),
-      },
-    });
-  } else if (editingOccurrence && scope === "series") {
-    // "This and future": truncate the original series and continue as a new one.
-    const splitInstant = new Date(occurrenceStartUtc!);
-    const splitKey = dayKeyInZone(splitInstant, row.timeZone);
-    const [y, m, d] = splitKey.split("-").map(Number);
-    const untilDate = new Date(Date.UTC(y!, m! - 1, d! - 1));
-    const untilKey = `${untilDate.getUTCFullYear()}-${String(untilDate.getUTCMonth() + 1).padStart(2, "0")}-${String(untilDate.getUTCDate()).padStart(2, "0")}`;
+  let targetId = row.id;
+  let guests: GuestChanges = { added: [], removed: [] };
 
-    await prisma.eventException.deleteMany({
-      where: { seriesEventId: row.id, occurrenceStartUtc: { gte: splitInstant } },
-    });
-    await prisma.calendarEvent.update({
-      where: { id: row.id },
-      data: { recurrenceUntil: untilKey },
-    });
-
-    const seriesPatch: Record<string, unknown> = {
-      title: merged.title,
-      description: merged.description,
-      location: merged.location,
-      startUtc: new Date(merged.startUtc),
-      endUtc: new Date(new Date(merged.startUtc).getTime() + (new Date(merged.endUtc).getTime() - new Date(row.startUtc).getTime())),
-      timeZone: merged.timeZone,
-    };
-    const newSeries = await prisma.calendarEvent.create({
-      data: {
-        orgId: row.orgId,
-        ownerUserId: row.ownerUserId,
-        calendarId: row.calendarId,
-        provider: row.provider,
-        title: seriesPatch.title as string,
-        description: seriesPatch.description as string,
-        location: seriesPatch.location as string,
-        meetingKind: merged.meetingKind,
-        videoProvider: merged.videoProvider,
-        startUtc: seriesPatch.startUtc as Date,
-        endUtc: seriesPatch.endUtc as Date,
-        isAllDay: merged.isAllDay,
-        timeZone: merged.timeZone,
-        showAs: merged.showAs,
-        visibility: merged.visibility,
-        recurrenceFreq: row.recurrenceFreq,
-        recurrenceInterval: row.recurrenceInterval,
-        recurrenceByDay: row.recurrenceByDay,
-        recurrenceCount: row.recurrenceCount,
-        recurrenceUntil: row.recurrenceUntil === untilKey ? null : row.recurrenceUntil,
-        conversationId: row.conversationId,
-        source: row.source,
-      },
-    });
-    // Carry participants/reminders/meeting record links to the continuation.
-    const participants = await prisma.eventParticipant.findMany({ where: { eventId: row.id } });
-    if (participants.length) {
-      await prisma.eventParticipant.createMany({
-        data: participants.map((participant) => ({
-          eventId: newSeries.id,
-          emailAddress: participant.emailAddress,
-          name: participant.name,
-          role: participant.role,
-          rsvp: participant.rsvp,
-          rsvpSource: participant.rsvpSource,
-          rsvpAt: participant.rsvpAt,
-          contactId: participant.contactId,
-        })),
+  if (effective === "single") {
+    const unsupported = (["recurrence", "participants", "reminders", "agenda", "showAs", "visibility", "status", "meetingKind", "videoProvider", "timeZone", "isAllDay"] as const).filter(
+      (key) => patch[key] !== undefined,
+    );
+    if (unsupported.length > 0) {
+      return invalid("Guests, reminders, repeat and similar settings apply to the whole series. Choose “All events” to change them.");
+    }
+    const change: OccurrencePatch = { ...occurrence!.patch };
+    if (patch.title !== undefined) change.title = patch.title;
+    if (patch.location !== undefined) change.location = patch.location;
+    if (patch.description !== undefined) change.description = patch.description;
+    if (patch.videoUrl !== undefined) change.videoUrl = patch.videoUrl;
+    if (timesChanged) {
+      change.startUtc = next.startUtc.toISOString();
+      change.endUtc = next.endUtc.toISOString();
+    }
+    await prisma.$transaction(async (tx) => {
+      const patchJson = JSON.stringify(change);
+      await tx.eventException.upsert({
+        where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: original! } },
+        create: { seriesEventId: row.id, occurrenceStartUtc: original!, kind: "modified", patchJson },
+        update: { kind: "modified", patchJson },
       });
-    }
-    if (patch.reminders) await writeReminders(userId, newSeries.id, newSeries, patch.reminders);
-
-    await writeAudit({
-      userId,
-      action: "calendar.event.reschedule-series",
-      targetType: "calendarEvent",
-      targetId: newSeries.id,
-      metadata: { fromSeries: row.id, from: occurrenceStartUtc },
+      await tx.calendarEvent.update({ where: { id: row.id }, data: { icsSequence: { increment: 1 } } });
+      await scheduleReminders(tx, row.id);
+      await queuePush(tx, row);
     });
+  } else if (effective === "series") {
+    const splitKey = dayKeyInZone(original!, row.timeZone);
+    const before = occurrencesBefore(seriesOf(row, recurrence!), original!);
+    const continued: RecurrenceSpec | null =
+      patch.recurrence !== undefined
+        ? patch.recurrence
+        : { ...recurrence!, count: recurrence!.count ? recurrence!.count - before : undefined };
+    const columns = recurrenceColumns(continued);
+    if (patch.recurrence === undefined) {
+      columns.recurrenceByDay = shiftByDay(row.recurrenceByDay, splitKey, dayKeyInZone(next.startUtc, timeZone));
+    }
+    const rule = decodeRecurrence(columns);
+    const ruleProblem = checkTimes(next.startUtc, next.endUtc, rule, timeZone);
+    if (ruleProblem) return invalid(ruleProblem);
+    const keepsDates = !timesChanged && patch.recurrence === undefined;
+
+    targetId = await prisma.$transaction(async (tx) => {
+      const { id: _id, createdAt: _c, updatedAt: _u, exceptions: _e, participants: _p, reminders: _r, meetingRecord: _m, calendar: _cal, ...copy } =
+        row as UpdateRow & { calendar?: unknown };
+      const created = await tx.calendarEvent.create({
+        data: {
+          ...copy,
+          ...(Object.fromEntries(Object.entries(plainColumns(patch)).filter(([, value]) => value !== undefined)) as object),
+          ...next,
+          ...columns,
+          providerEventId: null,
+          providerEtag: null,
+          icsSequence: 0,
+        },
+      });
+      await tx.calendarEvent.update({
+        where: { id: row.id },
+        data: { recurrenceUntil: shiftDayKey(splitKey, -1), recurrenceCount: null, icsSequence: { increment: 1 } },
+      });
+      const later = { seriesEventId: row.id, occurrenceStartUtc: { gte: original! } };
+      if (keepsDates) await tx.eventException.updateMany({ where: later, data: { seriesEventId: created.id } });
+      else await tx.eventException.deleteMany({ where: later });
+      if (row.participants.length) {
+        await tx.eventParticipant.createMany({
+          data: row.participants.map(({ id: _pid, eventId: _eid, ...person }) => ({
+            ...person,
+            eventId: created.id,
+            ...(person.role === "organizer" || keepsDates ? {} : { rsvp: "pending", rsvpAt: null, rsvpSource: "unknown" }),
+          })),
+        });
+      }
+      if (patch.participants) guests = await saveGuests(tx, user, created.id, patch.participants, contacts);
+      await replaceReminders(tx, created, patch.reminders ?? row.reminders.map((item) => (item.kind === "at-start" ? 0 : (item.minutesBefore ?? 0))));
+      const agenda = patch.agenda ?? (row.meetingRecord ? (JSON.parse(row.meetingRecord.agendaJson) as string[]) : undefined);
+      await saveMeetingRecord(tx, created, { agenda, hasGuests: row.participants.length > 1 });
+      if (options.sendInvitations) {
+        await tx.eventParticipant.updateMany({ where: { eventId: created.id, role: { not: "organizer" } }, data: { inviteStatus: "queued" } });
+      }
+      await scheduleReminders(tx, row.id);
+      await queuePush(tx, row);
+      await queuePush(tx, created);
+      return created.id;
+    });
+    await pushEvent(userId, row.id);
   } else {
-    // Single event, or the entire series.
-    const data: Record<string, unknown> = {};
-    if (patch.title !== undefined) data.title = patch.title;
-    if (patch.description !== undefined) data.description = patch.description;
-    if (patch.location !== undefined) data.location = patch.location;
-    if (patch.meetingKind !== undefined) data.meetingKind = patch.meetingKind;
-    if (patch.videoProvider !== undefined) data.videoProvider = patch.videoProvider;
-    if (patch.isAllDay !== undefined) data.isAllDay = patch.isAllDay;
-    if (patch.startUtc !== undefined) data.startUtc = new Date(patch.startUtc);
-    if (patch.endUtc !== undefined) data.endUtc = new Date(patch.endUtc);
-    if (patch.timeZone !== undefined) data.timeZone = patch.timeZone;
-    if (patch.showAs !== undefined) data.showAs = patch.showAs;
-    if (patch.visibility !== undefined) data.visibility = patch.visibility;
-    if (patch.conversationId !== undefined) data.conversationId = patch.conversationId;
-    if ("recurrence" in patch) {
-      data.recurrenceFreq = patch.recurrence?.freq ?? null;
-      data.recurrenceInterval = patch.recurrence?.interval ?? 1;
-      data.recurrenceByDay = patch.recurrence?.byDay?.join(",") ?? null;
-      data.recurrenceCount = patch.recurrence?.count ?? null;
-      data.recurrenceUntil = patch.recurrence?.until ?? null;
+    // The whole series moves by as much as the edited occurrence did.
+    let seriesTimes = next;
+    const fromKey = dayKeyInZone(base.startUtc, row.timeZone);
+    const toKey = dayKeyInZone(next.startUtc, timeZone);
+    const dayShift = daysBetween(fromKey, toKey);
+    const minute = isAllDay ? 0 : minutesOfDayInZone(next.startUtc, timeZone);
+    const lengthMs = next.endUtc.getTime() - next.startUtc.getTime();
+    const place = (instant: Date) => dayKeyMinuteToUtc(shiftDayKey(dayKeyInZone(instant, row.timeZone), dayShift), minute, timeZone);
+    if (original) {
+      const startUtc = timesChanged ? place(row.startUtc) : row.startUtc;
+      seriesTimes = { startUtc, endUtc: timesChanged ? new Date(startUtc.getTime() + lengthMs) : row.endUtc };
+      if (isAllDay && timesChanged) seriesTimes.endUtc = addDaysInZone(startUtc, Math.max(1, Math.round(lengthMs / 86_400_000)), timeZone);
     }
-    await prisma.calendarEvent.update({ where: { id: row.id }, data });
+    const columns =
+      patch.recurrence !== undefined
+        ? recurrenceColumns(patch.recurrence)
+        : recurrence && dayShift !== 0
+          ? {
+              recurrenceByDay: shiftByDay(row.recurrenceByDay, fromKey, toKey),
+              ...(row.recurrenceUntil ? { recurrenceUntil: shiftDayKey(row.recurrenceUntil, dayShift) } : {}),
+            }
+          : {};
+    const rule = decodeRecurrence({ ...row, ...columns });
+    const ruleProblem = checkTimes(seriesTimes.startUtc, seriesTimes.endUtc, rule, timeZone);
+    if (ruleProblem) return invalid(ruleProblem);
 
-    if (patch.reminders) {
-      await writeReminders(userId, row.id, { startUtc: new Date(merged.startUtc), recurrenceFreq: patch.recurrence ? patch.recurrence.freq : row.recurrenceFreq } as CalendarEvent, patch.reminders);
-    }
-    await upsertMeetingRecord(userId, { id: row.id, orgId: row.orgId, title: merged.title, startUtc: new Date(merged.startUtc), conversationId: row.conversationId }, {
-      agenda: patch.agenda,
-      description: patch.description,
-      meetingKind: merged.meetingKind,
+    await prisma.$transaction(async (tx) => {
+      const updated = await tx.calendarEvent.update({
+        where: { id: row.id },
+        data: { ...plainColumns(patch), ...seriesTimes, ...columns, icsSequence: { increment: 1 } },
+      });
+      if (recurrence && timesChanged && row.exceptions.length > 0) {
+        // Exceptions are addressed by the original start: move the address too.
+        await tx.eventException.deleteMany({ where: { seriesEventId: row.id } });
+        await tx.eventException.createMany({
+          data: row.exceptions.map(({ kind, patchJson, occurrenceStartUtc: at }) => ({
+            seriesEventId: row.id,
+            kind,
+            patchJson,
+            occurrenceStartUtc: place(at),
+          })),
+          skipDuplicates: true,
+        });
+      }
+      if (patch.participants) guests = await saveGuests(tx, user, row.id, patch.participants, contacts);
+      if (moved) {
+        // Yes to one time isn't yes to another.
+        await tx.eventParticipant.updateMany({
+          where: { eventId: row.id, role: { not: "organizer" } },
+          data: { rsvp: "pending", rsvpAt: null, rsvpSource: "unknown" },
+        });
+        const booking = await tx.booking.findFirst({ where: { eventId: row.id, status: "confirmed" }, include: { meetingType: true } });
+        if (booking) {
+          await tx.booking.update({ where: { id: booking.id }, data: { eventStartUtc: seriesTimes.startUtc } });
+          await planGuestMessages(tx, booking, updated, booking.meetingType);
+        }
+      }
+      if (options.sendInvitations) {
+        await tx.eventParticipant.updateMany({ where: { eventId: row.id, role: { not: "organizer" } }, data: { inviteStatus: "queued" } });
+      }
+      if (patch.reminders) await replaceReminders(tx, updated, patch.reminders);
+      else await scheduleReminders(tx, row.id);
+      await saveMeetingRecord(tx, updated, {
+        agenda: patch.agenda,
+        hasGuests: Boolean(patch.participants?.length),
+      });
+      await queueConference(tx, updated.id);
+      await queuePush(tx, updated);
     });
   }
 
-  // Participants are shared across the series (documented limitation).
-  if (patch.participants) {
-    const user = await prisma.user.findUnique({ where: { id: userId } });
-    if (user) {
-      await syncParticipants(userId, row.id, row, patch.participants, user.email, user.name);
-      await notifyUserParticipants({ id: row.id, title: merged.title }, patch.participants.map((p) => p.emailAddress), "updated");
-    }
-  }
-
-  let invitationsQueued = false;
-  if (options.sendInvitations ?? patch.sendInvitations) {
-    const result = await queueInvitations(userId, row.id, patch.endUtc ? "reschedule" : "update");
-    invitationsQueued = result.ok;
-    if (!result.ok) warnings.push({ message: `Invitations could not be sent: ${result.message}` });
-  } else if (options.notifyParticipants) {
-    const participants = await prisma.eventParticipant.findMany({ where: { eventId: row.id } });
-    await notifyUserParticipants({ id: row.id, title: merged.title }, participants.map((p) => p.emailAddress), "updated");
-  }
-
-  // Provider mapping refresh when the event lives on a connected calendar.
-  if (row.calendarId) {
-    const { pushEventToProvider } = await import("./sync");
-    await pushEventToProvider(userId, row.id);
-  }
-
-  await writeAudit({
+  const participants =
+    row.participants.length || patch.participants
+      ? await prisma.eventParticipant.findMany({ where: { eventId: targetId, role: { not: "organizer" } } })
+      : [];
+  // Whoever was taken off the list can't come in with their own link any more.
+  const record = guests.removed.length ? await prisma.meetingRecord.findUnique({ where: { calendarEventId: targetId }, select: { id: true } }) : null;
+  if (record) for (const person of guests.removed) await revokePersonalLink(record.id, person.emailAddress);
+  const target = { id: targetId, title: patch.title ?? row.title, calendarId: row.calendarId };
+  const booked = moved && row.source === "booking";
+  const visible = moved || patch.title !== undefined || patch.location !== undefined || patch.videoUrl !== undefined || patch.videoProvider !== undefined;
+  const audited = writeAudit({
     userId,
     action: "calendar.event.update",
     targetType: "calendarEvent",
-    targetId: row.id,
-    metadata: { scope, occurrenceStartUtc, fields: Object.keys(patch).slice(0, 12) },
+    targetId,
+    metadata: { scope: effective, fields: Object.keys(patch).slice(0, 16) },
   });
-
-  return { ok: true, data: { warnings, invitationsQueued } };
+  const announced = await announce(userId, target, {
+    kind: row.participants.some((person) => person.inviteStatus !== "none") ? "update" : "invite",
+    invite: Boolean(options.sendInvitations) && participants.length > 0 && !booked,
+    memberEmails: row.status === "tentative" && patch.status !== "confirmed" && !options.sendInvitations
+      ? []
+      : visible || patch.status
+        ? participants.map((person) => person.emailAddress)
+        : guests.added,
+    removed: guests.removed,
+    occurrenceStartUtc: effective === "single" ? next.startUtc : null,
+  });
+  // The guest of a booking always hears about a new time.
+  if (booked) {
+    const outcome = await (await bookings()).emailBookingGuest(row.id, "reschedule");
+    if (outcome !== "sent") warnings.push({ message: "The guest who booked couldn't be told by email. Let them know about the new time." });
+  }
+  await audited;
+  return { ok: true, data: { eventId: targetId, warnings: [...warnings, ...announced.warnings], invitationsSent: announced.invited } };
 }
 
-/* ─── Move / resize (drag interactions) ───────────────────────────────────── */
-
+/** Drag and resize: only the time changes. */
 export async function moveEvent(
   userId: string,
   eventId: string,
   occurrenceStartUtc: string | null,
   newStartUtc: string,
   newEndUtc: string,
-): Promise<OpResult<{ warnings: ConflictWarning[] }>> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
-  if (!row) return { ok: false, code: "not-found", message: "Event not found." };
-  if (new Date(newEndUtc) <= new Date(newStartUtc)) {
-    return { ok: false, code: "invalid", message: "The event would have a non-positive duration." };
-  }
-  if (row.recurrenceFreq && occurrenceStartUtc) {
-    return updateEvent(userId, eventId, occurrenceStartUtc, "single", {
-      startUtc: newStartUtc,
-      endUtc: newEndUtc,
-    });
-  }
-  const warnings = await conflictWarnings(userId, new Date(newStartUtc), new Date(newEndUtc), eventId);
-  await prisma.calendarEvent.update({
-    where: { id: row.id },
-    data: { startUtc: new Date(newStartUtc), endUtc: new Date(newEndUtc) },
-  });
-  await prisma.eventReminder.updateMany({
-    where: { eventId: row.id },
-    data: { deliveredAt: null },
-  });
-  await writeRemindersForMove(userId, row.id, new Date(newStartUtc));
-  await writeAudit({
+  options: { scope?: EventScope; sendInvitations?: boolean } = {},
+) {
+  return updateEvent(
     userId,
-    action: "calendar.event.move",
+    eventId,
+    occurrenceStartUtc,
+    options.scope ?? (occurrenceStartUtc ? "single" : "all"),
+    { startUtc: newStartUtc, endUtc: newEndUtc },
+    { sendInvitations: options.sendInvitations },
+  );
+}
+
+/* ─── Cancel and delete ───────────────────────────────────────────────────── */
+
+async function endEvent(
+  userId: string,
+  eventId: string,
+  occurrenceStartUtc: string | null,
+  scope: EventScope,
+  mode: "cancel" | "delete",
+  options: { notifyParticipants?: boolean },
+): Promise<OpResult<{ warnings: ConflictWarning[] }>> {
+  const loaded = await loadOwned(userId, eventId);
+  if (!loaded.ok) return loaded;
+  const { row } = loaded;
+  const recurrence = decodeRecurrence(row);
+  const original = recurrence && occurrenceStartUtc ? new Date(occurrenceStartUtc) : null;
+  const occurrence = recurrence && original ? currentOccurrence(row, recurrence, original) : null;
+  if (original && !occurrence) return { ok: false, code: "not-found", message: "This date is no longer part of the series." };
+  const effective: EventScope =
+    !recurrence || !original ? "all" : scope === "series" && original.getTime() === row.startUtc.getTime() ? "all" : scope;
+
+  await prisma.$transaction(async (tx) => {
+    if (effective === "single") {
+      await tx.eventException.upsert({
+        where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: original! } },
+        create: { seriesEventId: row.id, occurrenceStartUtc: original!, kind: "cancelled" },
+        update: { kind: "cancelled", patchJson: "{}" },
+      });
+      await tx.calendarEvent.update({ where: { id: row.id }, data: { icsSequence: { increment: 1 } } });
+    } else if (effective === "series") {
+      await tx.eventException.deleteMany({ where: { seriesEventId: row.id, occurrenceStartUtc: { gte: original! } } });
+      await tx.calendarEvent.update({
+        where: { id: row.id },
+        data: {
+          recurrenceUntil: shiftDayKey(dayKeyInZone(original!, row.timeZone), -1),
+          recurrenceCount: null,
+          icsSequence: { increment: 1 },
+        },
+      });
+    } else {
+      await tx.calendarEvent.update({
+        where: { id: row.id },
+        data: { status: "cancelled", icsSequence: { increment: 1 }, ...(mode === "delete" ? { deletedAt: new Date() } : {}) },
+      });
+      await tx.booking.updateMany({ where: { eventId: row.id, status: { in: ["pending", "confirmed"] } }, data: { status: "cancelled", cancelledBy: "host", linkOwed: false } });
+      await queueConference(tx, row.id);
+      await tx.meetingRecord.updateMany({ where: { calendarEventId: row.id, status: "scheduled" }, data: { status: "cancelled" } });
+    }
+    await scheduleReminders(tx, row.id);
+    await queuePush(tx, row);
+  });
+
+  if (effective === "all") {
+    const { closeCancelledRoom } = await import("@/lib/server/meetings/lifecycle");
+    await closeCancelledRoom(row.id).catch(() => undefined);
+  }
+
+  const guests = row.participants.filter((person) => person.role !== "organizer");
+  const wasInvited = guests.some((person) => person.inviteStatus !== "none");
+  const booked = row.source === "booking" && effective === "all";
+  const audited = writeAudit({
+    userId,
+    action: `calendar.event.${mode}`,
     targetType: "calendarEvent",
     targetId: row.id,
-    metadata: { newStartUtc, occurrenceStartUtc },
+    metadata: { scope: effective },
   });
+  const { warnings } = await announce(userId, row, {
+    kind: effective === "all" || effective === "single" ? "cancel" : "update",
+    // People who were never invited have nothing to be told.
+    invite: Boolean(options.notifyParticipants) && wasInvited && !booked,
+    memberEmails: row.status === "tentative" && !wasInvited ? [] : guests.map((person) => person.emailAddress),
+    occurrenceStartUtc: effective === "single" ? occurrence!.startUtc : null,
+  });
+  if (booked) {
+    const outcome = await (await bookings()).emailBookingGuest(row.id, "cancel");
+    if (outcome !== "sent") warnings.push({ message: "The guest who booked couldn't be told by email. Let them know yourself." });
+  }
+  await audited;
   return { ok: true, data: { warnings } };
 }
 
-async function writeRemindersForMove(userId: string, eventId: string, newStart: Date): Promise<void> {
-  const reminders = await prisma.eventReminder.findMany({ where: { eventId } });
-  for (const reminder of reminders) {
-    await prisma.eventReminder.update({
-      where: { id: reminder.id },
-      data: { dueAt: reminderDueAt(newStart, reminder.kind, reminder.minutesBefore ?? undefined) },
-    });
-  }
-  void userId;
-}
-
-/* ─── Cancel / delete / duplicate ─────────────────────────────────────────── */
-
-export async function cancelEvent(
+/** Cancelled events leave the calendar but stay on record. */
+export function cancelEvent(
   userId: string,
   eventId: string,
   occurrenceStartUtc: string | null,
   scope: EventScope,
   options: { notifyParticipants?: boolean } = {},
-): Promise<OpResult> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
-  if (!row) return { ok: false, code: "not-found", message: "Event not found." };
-
-  if (row.recurrenceFreq && occurrenceStartUtc && scope === "single") {
-    await prisma.eventException.upsert({
-      where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: new Date(occurrenceStartUtc) } },
-      create: { seriesEventId: row.id, occurrenceStartUtc: new Date(occurrenceStartUtc), kind: "cancelled", patchJson: "{}" },
-      update: { kind: "cancelled" },
-    });
-  } else {
-    await prisma.calendarEvent.update({ where: { id: row.id }, data: { status: "cancelled" } });
-    await prisma.booking.updateMany({ where: { eventId: row.id, status: "confirmed" }, data: { status: "cancelled" } });
-    await prisma.meetingRecord.updateMany({ where: { calendarEventId: row.id }, data: { status: "cancelled" } });
-  }
-
-  if (options.notifyParticipants) {
-    const participants = await prisma.eventParticipant.findMany({ where: { eventId: row.id } });
-    await notifyUserParticipants({ id: row.id, title: row.title }, participants.map((p) => p.emailAddress), "cancelled");
-    await queueInvitations(userId, row.id, "cancel").catch(() => undefined);
-  }
-
-  await writeAudit({
-    userId,
-    action: "calendar.event.cancel",
-    targetType: "calendarEvent",
-    targetId: row.id,
-    metadata: { scope, occurrenceStartUtc },
-  });
-  return { ok: true, data: undefined };
+) {
+  return endEvent(userId, eventId, occurrenceStartUtc, scope, "cancel", options);
 }
 
-export async function deleteEvent(
+export function deleteEvent(
   userId: string,
   eventId: string,
   occurrenceStartUtc: string | null,
   scope: EventScope,
-): Promise<OpResult> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
-  if (!row) return { ok: false, code: "not-found", message: "Event not found." };
+  options: { notifyParticipants?: boolean } = {},
+) {
+  return endEvent(userId, eventId, occurrenceStartUtc, scope, "delete", options);
+}
 
-  if (row.recurrenceFreq && occurrenceStartUtc && scope === "single") {
-    await prisma.eventException.upsert({
-      where: { seriesEventId_occurrenceStartUtc: { seriesEventId: row.id, occurrenceStartUtc: new Date(occurrenceStartUtc) } },
-      create: { seriesEventId: row.id, occurrenceStartUtc: new Date(occurrenceStartUtc), kind: "cancelled", patchJson: "{}" },
-      update: { kind: "cancelled" },
-    });
-  } else {
-    await prisma.calendarEvent.update({ where: { id: row.id }, data: { deletedAt: new Date(), status: "cancelled" } });
-    await prisma.booking.updateMany({ where: { eventId: row.id, status: "confirmed" }, data: { status: "cancelled" } });
-    await prisma.meetingRecord.updateMany({ where: { calendarEventId: row.id }, data: { status: "cancelled" } });
+/* ─── Duplicate ───────────────────────────────────────────────────────────── */
+
+/**
+ * Copies one event to the same time a week later, or to `startUtc`. Guests
+ * are copied but nobody is told; repeat, booking and conversation stay behind.
+ */
+export async function duplicateEvent(
+  userId: string,
+  eventId: string,
+  options: { occurrenceStartUtc?: string | null; startUtc?: string } = {},
+): Promise<OpResult<{ eventId: string }>> {
+  const row = await prisma.calendarEvent.findFirst({
+    where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null },
+    include: updateInclude,
+  });
+  if (!row) return notFound;
+  const at = options.occurrenceStartUtc ? new Date(options.occurrenceStartUtc) : row.startUtc;
+  const source = expandRows([row], row.exceptions, at, new Date(at.getTime() + 1)).find(
+    (item) => item.occurrenceStartUtc.getTime() === at.getTime(),
+  );
+  const base = source ?? { startUtc: row.startUtc, endUtc: row.endUtc, patch: {} as OccurrencePatch };
+  const weekLater = shiftDayKey(dayKeyInZone(base.startUtc, row.timeZone), 7);
+  const startUtc = options.startUtc
+    ? new Date(options.startUtc)
+    : dayKeyMinuteToUtc(weekLater, minutesOfDayInZone(base.startUtc, row.timeZone), row.timeZone);
+  if (Number.isNaN(startUtc.getTime())) return invalid("Choose a valid time.");
+  const result = await createEvent(userId, {
+    title: base.patch.title ?? row.title,
+    description: base.patch.description ?? row.description,
+    location: base.patch.location ?? row.location,
+    meetingKind: row.meetingKind,
+    // A copied link would send both meetings to the same call.
+    videoProvider: row.videoProvider === "meetingos" ? "meetingos" : "none",
+    startUtc: startUtc.toISOString(),
+    endUtc: new Date(startUtc.getTime() + base.endUtc.getTime() - base.startUtc.getTime()).toISOString(),
+    isAllDay: row.isAllDay,
+    timeZone: row.timeZone,
+    showAs: row.showAs,
+    visibility: row.visibility,
+    status: "tentative",
+    participants: row.participants
+      .filter((person) => person.role !== "organizer")
+      .map((person) => ({ emailAddress: person.emailAddress, name: person.name, role: person.role as "required" | "optional" })),
+    agenda: row.meetingRecord ? (JSON.parse(row.meetingRecord.agendaJson) as string[]) : [],
+    reminders: row.reminders.map((item) => ({ kind: item.kind, minutesBefore: item.minutesBefore ?? undefined })),
+    calendarId: row.calendarId,
+  });
+  return result.ok ? { ok: true, data: { eventId: result.data.eventId } } : result;
+}
+
+/* ─── Replies ─────────────────────────────────────────────────────────────── */
+
+/** Records a guest's answer and tells the organizer. */
+export async function recordRsvp(
+  participantId: string,
+  response: "accepted" | "declined" | "tentative",
+): Promise<OpResult<{ title: string }>> {
+  const participant = await prisma.eventParticipant.findUnique({ where: { id: participantId }, include: { event: true } });
+  if (!participant || participant.role === "organizer" || participant.event.deletedAt) return notFound;
+  const { event } = participant;
+  if (event.status === "cancelled") return invalid("This meeting was cancelled.");
+  const changed = await prisma.eventParticipant.updateMany({
+    where: { id: participantId, NOT: { rsvp: response, rsvpSource: "meetingos" } },
+    data: { rsvp: response, rsvpSource: "meetingos", rsvpAt: new Date() },
+  });
+  if (changed.count === 1) {
+    const verb = { accepted: "accepted", declined: "declined", tentative: "might attend" }[response];
+    await notifyPeople("responses", [{ userId: event.ownerUserId, kind: "calendar", title: `${participant.name} ${verb}: ${event.title}`, href: `/calendar?event=${event.id}` }]);
+    await writeAudit({ action: "calendar.event.rsvp", targetType: "calendarEvent", targetId: event.id, metadata: { response } });
   }
-
-  await writeAudit({
-    userId,
-    action: "calendar.event.delete",
-    targetType: "calendarEvent",
-    targetId: row.id,
-    metadata: { scope, occurrenceStartUtc },
-  });
-  return { ok: true, data: undefined };
+  return { ok: true, data: { title: event.title } };
 }
-
-export async function duplicateEvent(userId: string, eventId: string): Promise<OpResult<{ eventId: string }>> {
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, ...ownedEventsWhere(userId), deletedAt: null } });
-  if (!row) return { ok: false, code: "not-found", message: "Event not found." };
-
-  const duration = row.endUtc.getTime() - row.startUtc.getTime();
-  const dayLater = new Date(row.startUtc.getTime() + 86_400_000);
-  const copy = await prisma.calendarEvent.create({
-    data: {
-      orgId: row.orgId,
-      ownerUserId: row.ownerUserId,
-      calendarId: row.calendarId,
-      provider: "meetingos",
-      title: `${row.title} (copy)`,
-      description: row.description,
-      location: row.location,
-      meetingKind: row.meetingKind,
-      videoProvider: row.videoProvider,
-      startUtc: dayLater,
-      endUtc: new Date(dayLater.getTime() + duration),
-      isAllDay: row.isAllDay,
-      timeZone: row.timeZone,
-      showAs: row.showAs,
-      visibility: row.visibility,
-      source: "user",
-    },
-  });
-  await writeAudit({
-    userId,
-    action: "calendar.event.duplicate",
-    targetType: "calendarEvent",
-    targetId: copy.id,
-    metadata: { source: row.id },
-  });
-  return { ok: true, data: { eventId: copy.id } };
-}
-
-/* ─── RSVP (in-app participants) ──────────────────────────────────────────── */
 
 export async function setRsvp(
   userId: string,
   eventId: string,
   response: "accepted" | "declined" | "tentative",
-): Promise<OpResult> {
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  const row = await prisma.calendarEvent.findFirst({ where: { id: eventId, deletedAt: null } });
-  if (!user || !row) return { ok: false, code: "not-found", message: "Event not found." };
-
-  const participant = await prisma.eventParticipant.findFirst({
-    where: { eventId, emailAddress: user.email },
-  });
-  if (!participant) {
-    return { ok: false, code: "forbidden", message: "You are not a participant of this event." };
-  }
-  await prisma.eventParticipant.update({
-    where: { id: participant.id },
-    data: { rsvp: response, rsvpSource: "meetingos", rsvpAt: new Date() },
-  });
-  await writeAudit({
-    userId,
-    action: "calendar.event.rsvp",
-    targetType: "calendarEvent",
-    targetId: eventId,
-    metadata: { response },
-  });
-  return { ok: true, data: undefined };
-}
-
-/** Refreshes reminder delivery on authenticated activity (calendar/home load). */
-export async function refreshReminders(userId: string): Promise<number> {
-  return deliverDueReminders(userId);
-}
-
-/** Convenience wrapper for the event drawer. */
-export async function getEventView(userId: string, eventId: string): Promise<CalendarEventView | null> {
-  return getEventDetail(userId, eventId);
-}
-
-/* Local time of the series start in its zone — used by the split logic. */
-export function seriesLocalDayKey(row: { startUtc: Date; timeZone: string }): string {
-  return dayKeyInZone(row.startUtc, row.timeZone);
-}
-
-export function localWeekdayLabel(row: { startUtc: Date; timeZone: string }): string {
-  const parts = localParts(row.startUtc, row.timeZone);
-  return ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][parts.weekday] ?? "";
+): Promise<OpResult<{ title: string }>> {
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
+  const participant = user
+    ? await prisma.eventParticipant.findFirst({
+        where: { eventId, emailAddress: user.email.toLowerCase(), event: { deletedAt: null } },
+        select: { id: true },
+      })
+    : null;
+  if (!participant) return { ok: false, code: "forbidden", message: "You aren't invited to this event." };
+  return recordRsvp(participant.id, response);
 }

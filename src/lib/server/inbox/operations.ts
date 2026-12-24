@@ -1,24 +1,30 @@
-import { prisma } from "@/lib/server/db";
+import { promises as fs } from "node:fs";
+import type { ComposeKind, DraftView } from "@/lib/inbox/model";
+import { findInvalidAddresses } from "@/lib/inbox/addresses";
+import type { AdapterParticipant, AdapterStateChange, OutgoingAttachment } from "@/lib/inbox/providers/types";
 import { writeAudit } from "@/lib/server/audit";
 import { randomKey } from "@/lib/server/crypto";
-import { getAdapter, runSync } from "@/lib/server/inbox/sync";
-import { recomputePriority } from "@/lib/server/inbox/priority";
-import type { ComposeKind, DraftView } from "@/lib/inbox/model";
+import { prisma } from "@/lib/server/db";
+import { getAdapter } from "@/lib/server/inbox/providers";
+import { describeProviderError, ProviderError } from "@/lib/server/inbox/providers/errors";
+import { mapLimited } from "@/lib/server/inbox/providers/http";
+import { parseAddressList } from "@/lib/server/inbox/providers/mime";
+import { accountContext } from "@/lib/server/inbox/providers/tokens";
 import { draftToView } from "@/lib/server/inbox/queries";
-import type { AdapterParticipant } from "@/lib/inbox/providers/types";
+import { refreshThread, type SyncAccount } from "@/lib/server/inbox/sync";
 
 /**
- * Inbox write operations (Parts 3.4, 6.4): triage state, drafts, idempotent
- * sending, follow-ups. Every function re-checks ownership with `userId`.
- *
- * Local-first state: read/star/archive/snooze live in InboxState and apply
- * instantly; when the account's adapter supports pushing state back to the
- * provider, we do so best-effort (never blocking the local update).
+ * Inbox write operations: triage state, drafts, sending, follow-ups. Every
+ * function starts from `userId` and checks ownership of each id it is given.
  */
 
 export type OpResult<T = undefined> =
   | { ok: true; data?: T }
-  | { ok: false; code: "not-found" | "invalid" | "send-failed" | "error"; message: string };
+  | {
+      ok: false;
+      code: "not-found" | "invalid" | "send-failed" | "unconfirmed" | "error";
+      message: string;
+    };
 
 /* ─── Triage state ────────────────────────────────────────────────────────── */
 
@@ -28,65 +34,93 @@ interface TriagePatch {
   archivedAt?: Date | null;
   snoozedUntil?: Date | null;
   priorityOverride?: "boost" | "mute" | null;
-  markViewed?: boolean;
+  lastViewedAt?: Date;
 }
 
+const MAX_BULK = 200;
+
+/**
+ * Applies a change locally, then pushes the part the provider owns. When the
+ * provider rejects it, the previous local state is restored and reported, so
+ * MeetingOS never shows a state the mailbox doesn't have.
+ */
 async function applyTriage(
   userId: string,
   conversationIds: string[],
   patch: TriagePatch,
-): Promise<number> {
-  const owned = await prisma.conversation.findMany({
-    where: { id: { in: conversationIds }, userId },
-    select: { id: true },
+): Promise<OpResult<{ count: number }>> {
+  const states = await prisma.inboxState.findMany({
+    where: { userId, conversationId: { in: conversationIds.slice(0, MAX_BULK) }, conversation: { userId } },
+    include: { conversation: { select: { externalThreadId: true, account: true } } },
   });
-  const ownedIds = owned.map((row) => row.id);
-  if (ownedIds.length === 0) return 0;
+  if (states.length === 0) return { ok: false, code: "not-found", message: "Conversation not found." };
 
-  const result = await prisma.inboxState.updateMany({
-    where: { userId, conversationId: { in: ownedIds } },
-    data: {
-      ...(patch.isRead !== undefined ? { isRead: patch.isRead } : {}),
-      ...(patch.isStarred !== undefined ? { isStarred: patch.isStarred } : {}),
-      ...(patch.archivedAt !== undefined ? { archivedAt: patch.archivedAt } : {}),
-      ...(patch.snoozedUntil !== undefined ? { snoozedUntil: patch.snoozedUntil } : {}),
-      ...(patch.priorityOverride !== undefined ? { priorityOverride: patch.priorityOverride } : {}),
-      ...(patch.markViewed ? { lastViewedAt: new Date() } : {}),
-    },
-  });
+  await prisma.inboxState.updateMany({ where: { id: { in: states.map((state) => state.id) } }, data: patch });
 
-  if (patch.priorityOverride !== undefined) {
-    await recomputePriority(ownedIds);
+  const change: AdapterStateChange = {
+    ...(patch.isRead !== undefined ? { isRead: patch.isRead } : {}),
+    ...(patch.isStarred !== undefined ? { isStarred: patch.isStarred } : {}),
+    ...(patch.archivedAt !== undefined ? { isArchived: patch.archivedAt !== null } : {}),
+  };
+  const remote =
+    Object.keys(change).length > 0
+      ? states.filter((state) => getAdapter(state.conversation.account.provider).capabilities.pushState)
+      : [];
+  if (remote.length === 0) return { ok: true, data: { count: states.length } };
+
+  const contexts = new Map(
+    remote.map((state) => [state.conversation.account.id, accountContext(state.conversation.account)]),
+  );
+  const failures = (
+    await mapLimited(remote, 4, async (state) => {
+      const { account, externalThreadId } = state.conversation;
+      try {
+        await getAdapter(account.provider).modifyThread!(contexts.get(account.id)!, externalThreadId, change);
+        return null;
+      } catch (error) {
+        return { state, error };
+      }
+    })
+  ).filter((item) => item !== null);
+  if (failures.length === 0) return { ok: true, data: { count: states.length } };
+
+  await prisma.$transaction(
+    failures.map(({ state }) =>
+      prisma.inboxState.update({
+        where: { id: state.id },
+        data: { isRead: state.isRead, isStarred: state.isStarred, archivedAt: state.archivedAt },
+      }),
+    ),
+  );
+  const reason = describeProviderError(failures[0]!.error);
+  return {
+    ok: false,
+    code: "error",
+    message: failures.length === states.length ? reason : `${failures.length} of ${states.length} not updated. ${reason}`,
+  };
+}
+
+export function setReadState(userId: string, conversationIds: string[], isRead: boolean) {
+  return applyTriage(userId, conversationIds, { isRead, ...(isRead ? { lastViewedAt: new Date() } : {}) });
+}
+
+export function setStarred(userId: string, conversationIds: string[], isStarred: boolean) {
+  return applyTriage(userId, conversationIds, { isStarred });
+}
+
+export function setArchived(userId: string, conversationIds: string[], archived: boolean) {
+  return applyTriage(userId, conversationIds, { archivedAt: archived ? new Date() : null, snoozedUntil: null });
+}
+
+export async function setSnoozed(userId: string, conversationId: string, until: Date | null) {
+  if (until && !(until.getTime() > Date.now())) {
+    return { ok: false, code: "invalid", message: "Choose a time in the future." } as const;
   }
-  return result.count;
+  return applyTriage(userId, [conversationId], { snoozedUntil: until });
 }
 
-export async function setReadState(userId: string, conversationIds: string[], isRead: boolean): Promise<number> {
-  return applyTriage(userId, conversationIds, { isRead });
-}
-
-export async function setStarred(userId: string, conversationId: string, isStarred: boolean): Promise<void> {
-  await applyTriage(userId, [conversationId], { isStarred });
-}
-
-export async function setArchived(userId: string, conversationIds: string[], archived: boolean): Promise<number> {
-  return applyTriage(userId, conversationIds, { archivedAt: archived ? new Date() : null });
-}
-
-export async function setSnoozed(userId: string, conversationId: string, until: Date | null): Promise<void> {
-  await applyTriage(userId, [conversationId], { snoozedUntil: until });
-}
-
-export async function setPriorityOverride(
-  userId: string,
-  conversationId: string,
-  override: "boost" | "mute" | null,
-): Promise<void> {
-  await applyTriage(userId, [conversationId], { priorityOverride: override });
-}
-
-export async function markOpened(userId: string, conversationId: string): Promise<void> {
-  await applyTriage(userId, [conversationId], { isRead: true, markViewed: true });
+export function setPriorityOverride(userId: string, conversationId: string, override: "boost" | "mute" | null) {
+  return applyTriage(userId, [conversationId], { priorityOverride: override });
 }
 
 export async function deleteConversation(userId: string, conversationId: string): Promise<OpResult> {
@@ -97,39 +131,38 @@ export async function deleteConversation(userId: string, conversationId: string)
   if (!conversation) return { ok: false, code: "not-found", message: "Conversation not found." };
 
   try {
-    const adapter = getAdapter(conversation.provider as never);
-    await adapter.removeThread(
-      {
-        userId,
-        connectedAccountId: conversation.account.id,
-        externalAccountId: conversation.account.externalAccountId,
-        emailAddress: conversation.account.emailAddress,
-        displayName: conversation.account.displayName,
-      },
+    await getAdapter(conversation.provider).removeThread(
+      accountContext(conversation.account),
       conversation.externalThreadId,
     );
   } catch (error) {
-    await writeAudit({
-      userId,
-      action: "message.delete",
-      outcome: "error",
-      targetType: "conversation",
-      targetId: conversationId,
-      metadata: { step: "provider", message: error instanceof Error ? error.message.slice(0, 120) : "unknown" },
-    });
-    return { ok: false, code: "error", message: "The provider refused the delete. Nothing was removed." };
+    // Already gone at the provider: finish the local removal.
+    if (!(error instanceof ProviderError && error.code === "not-found")) {
+      await writeAudit({
+        userId,
+        action: "message.delete",
+        outcome: "error",
+        targetType: "conversation",
+        targetId: conversationId,
+        metadata: { code: error instanceof ProviderError ? error.code : "internal" },
+      });
+      return { ok: false, code: "error", message: `${describeProviderError(error)} Nothing was deleted.` };
+    }
   }
 
-  await prisma.conversation.delete({ where: { id: conversation.id } });
+  await prisma.conversation.deleteMany({ where: { id: conversation.id, userId } });
   await writeAudit({ userId, action: "message.delete", targetType: "conversation", targetId: conversationId });
   return { ok: true };
 }
 
-/* ─── Drafts & sending ────────────────────────────────────────────────────── */
+/* ─── Drafts ──────────────────────────────────────────────────────────────── */
 
 export interface DraftInput {
   draftId?: string;
+  /** Sending account. Replies always use the account that holds the thread. */
+  accountId?: string | null;
   conversationId?: string | null;
+  /** The message being answered or forwarded. */
   replyToMessageId?: string | null;
   composeKind: ComposeKind;
   to: string[];
@@ -140,39 +173,71 @@ export interface DraftInput {
   scheduledAt?: Date | null;
 }
 
-function parseAddresses(values: string[]): AdapterParticipant[] {
-  const seen = new Set<string>();
-  const participants: AdapterParticipant[] = [];
-  for (const raw of values) {
-    const email = raw.trim().toLowerCase();
-    if (!email || seen.has(email)) continue;
-    seen.add(email);
-    const match = email.match(/^(.*)<(.+@.+)>$/);
-    if (match) {
-      participants.push({ name: match[1]!.trim().replace(/["']/g, "") || match[2]!, email: match[2]!.trim().toLowerCase() });
-    } else {
-      participants.push({ name: email.split("@")[0] ?? email, email });
-    }
+const EDITABLE = ["draft", "scheduled", "failed"];
+
+const parseStored = (json: string): string[] => {
+  try {
+    const value: unknown = JSON.parse(json);
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
   }
-  return participants;
-}
+};
+
+const invalidAddressMessage = (invalid: string[]) =>
+  `${invalid.length === 1 ? "This address isn't" : "These addresses aren't"} valid: ${invalid.join(", ").slice(0, 160)}`;
 
 export async function saveDraft(userId: string, input: DraftInput): Promise<OpResult<DraftView>> {
-  if (input.to.length === 0 && input.composeKind !== "forward") {
-    return { ok: false, code: "invalid", message: "Add at least one recipient." };
+  if (input.scheduledAt) {
+    if (!(input.scheduledAt.getTime() > Date.now())) {
+      return { ok: false, code: "invalid", message: "Choose a send time in the future." };
+    }
+    if (input.to.length === 0) return { ok: false, code: "invalid", message: "Add at least one recipient." };
+    const invalid = findInvalidAddresses([...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])]);
+    if (invalid.length > 0) return { ok: false, code: "invalid", message: invalidAddressMessage(invalid) };
   }
 
-  const account = input.draftId
-    ? (await prisma.draft.findFirst({ where: { id: input.draftId, userId }, select: { connectedAccountId: true } }))
-    : (await prisma.connectedAccount.findFirst({ where: { userId }, orderBy: { createdAt: "asc" } }));
+  const [existing, conversation, accounts] = await Promise.all([
+    input.draftId ? prisma.draft.findFirst({ where: { id: input.draftId, userId } }) : null,
+    input.conversationId
+      ? prisma.conversation.findFirst({
+          where: { id: input.conversationId, userId },
+          select: {
+            id: true,
+            connectedAccountId: true,
+            messages: { where: { id: input.replyToMessageId ?? "" }, select: { id: true } },
+          },
+        })
+      : null,
+    prisma.connectedAccount.findMany({
+      where: { userId, status: { not: "disconnected" } },
+      orderBy: { createdAt: "asc" },
+      select: { id: true },
+    }),
+  ]);
+  if (input.draftId && !existing) return { ok: false, code: "not-found", message: "Draft not found." };
+  if (existing && !EDITABLE.includes(existing.state)) {
+    return { ok: false, code: "invalid", message: "This message is already being sent and can't be edited." };
+  }
+  if (input.conversationId && !conversation) {
+    return { ok: false, code: "not-found", message: "Conversation not found." };
+  }
+  if (input.replyToMessageId && !conversation?.messages.length) {
+    return { ok: false, code: "not-found", message: "The original message is no longer available." };
+  }
 
-  if (!account) return { ok: false, code: "not-found", message: "No connected account to draft from." };
-  const connectedAccountId = "connectedAccountId" in account ? account.connectedAccountId : account.id;
+  const isReply = input.composeKind === "reply" || input.composeKind === "reply-all";
+  const accountId =
+    isReply && conversation
+      ? conversation.connectedAccountId
+      : (input.accountId ?? existing?.connectedAccountId ?? conversation?.connectedAccountId ?? accounts[0]?.id);
+  if (!accountId || !accounts.some((account) => account.id === accountId)) {
+    return { ok: false, code: "not-found", message: "Choose a connected account to send from." };
+  }
 
   const data = {
-    userId,
-    connectedAccountId,
-    conversationId: input.conversationId ?? null,
+    connectedAccountId: accountId,
+    conversationId: conversation?.id ?? null,
     replyToMessageId: input.replyToMessageId ?? null,
     composeKind: input.composeKind,
     toAddresses: JSON.stringify(input.to),
@@ -180,116 +245,227 @@ export async function saveDraft(userId: string, input: DraftInput): Promise<OpRe
     bccAddresses: JSON.stringify(input.bcc ?? []),
     subject: input.subject,
     bodyPlain: input.bodyPlain,
-    state: input.scheduledAt ? ("scheduled" as const) : ("draft" as const),
+    state: input.scheduledAt ? "scheduled" : "draft",
     scheduledAt: input.scheduledAt ?? null,
+    errorMessage: null,
   };
+  if (!existing) {
+    return { ok: true, data: draftToView(await prisma.draft.create({ data: { userId, ...data } })) };
+  }
+  // The state condition stops an edit from landing after a send has started.
+  const updated = await prisma.draft.updateMany({
+    where: { id: existing.id, userId, state: { in: EDITABLE } },
+    data,
+  });
+  if (updated.count === 0) {
+    return { ok: false, code: "invalid", message: "This message is already being sent and can't be edited." };
+  }
+  return { ok: true, data: draftToView(await prisma.draft.findUniqueOrThrow({ where: { id: existing.id } })) };
+}
 
-  const draft = input.draftId
-    ? await prisma.draft.updateMany({ where: { id: input.draftId, userId }, data: {} }).then(async () => {
-        return prisma.draft.update({ where: { id: input.draftId! }, data });
-      })
-    : await prisma.draft.create({ data });
+export async function deleteDraft(userId: string, draftId: string): Promise<OpResult> {
+  const deleted = await prisma.draft.deleteMany({
+    where: { id: draftId, userId, state: { in: [...EDITABLE, "unconfirmed"] } },
+  });
+  return deleted.count === 1
+    ? { ok: true }
+    : { ok: false, code: "not-found", message: "This draft was already sent or removed." };
+}
 
-  return { ok: true, data: draftToView(draft) };
+/* ─── Sending ─────────────────────────────────────────────────────────────── */
+
+type SendResult = OpResult<{ conversationId: string | null; alreadySent: boolean }>;
+
+const SEND_TIMEOUT_MS = 3 * 60_000;
+const MAX_RECIPIENTS = 100;
+const MAX_ATTACHMENTS_BYTES = 18 * 1024 * 1024; // Gmail's limit is 25 MB after encoding
+
+/** One address list per draft, so a retry produces the same Message-ID. */
+function messageIdFor(sendKey: string, emailAddress: string): string {
+  const domain = emailAddress.split("@")[1]?.replace(/[^\w.-]/g, "") || "meetingos.local";
+  return `<meetingos.${sendKey.replace(/[^\w-]/g, "")}@${domain}>`;
+}
+
+function toParticipants(values: string[], seen: Set<string>): AdapterParticipant[] {
+  return values.flatMap((value) => parseAddressList(value)).filter((participant) => {
+    if (seen.has(participant.email)) return false;
+    seen.add(participant.email);
+    return true;
+  });
+}
+
+export async function readAttachment(attachment: {
+  externalId: string | null;
+  storageKey: string;
+  message: { externalMessageId: string; connectedAccount: SyncAccount };
+}): Promise<Buffer> {
+  const { connectedAccount: account, externalMessageId } = attachment.message;
+  const adapter = getAdapter(account.provider);
+  if (attachment.externalId && adapter.fetchAttachment) {
+    return adapter.fetchAttachment(accountContext(account), externalMessageId, attachment.externalId);
+  }
+  if (!attachment.storageKey) throw new ProviderError("not-found", "Attachment content is missing");
+  // Sample messages stored by earlier versions kept their files on this disk.
+  return fs.readFile(attachment.storageKey);
+}
+
+/** Forwarding includes the files of the forwarded message. */
+async function forwardedAttachments(userId: string, messageId: string): Promise<OutgoingAttachment[]> {
+  const attachments = await prisma.attachment.findMany({
+    where: { messageId, isInline: false, message: { conversation: { userId } } },
+    include: { message: { include: { connectedAccount: true } } },
+  });
+  if (attachments.reduce((total, item) => total + item.sizeBytes, 0) > MAX_ATTACHMENTS_BYTES) {
+    throw new ProviderError("rejected", "The attachments are too large to forward");
+  }
+  return mapLimited(attachments, 3, async (attachment) => ({
+    filename: attachment.filename,
+    mimeType: attachment.mimeType,
+    content: await readAttachment(attachment),
+  }));
+}
+
+async function markSent(
+  draft: { id: string; userId: string; conversationId: string | null; connectedAccount: SyncAccount },
+  sent: { externalId: string; threadExternalId: string },
+): Promise<SendResult> {
+  // Record the outcome before anything else can fail.
+  await prisma.draft.update({
+    where: { id: draft.id },
+    data: { state: "sent", sentAt: new Date(), sentMessageId: sent.externalId, errorMessage: null },
+  });
+  await writeAudit({
+    userId: draft.userId,
+    action: "message.send",
+    targetType: "draft",
+    targetId: draft.id,
+    metadata: { provider: draft.connectedAccount.provider },
+  });
+  // Showing the sent message is a convenience; the next sync also brings it.
+  const conversationId = await refreshThread(draft.connectedAccount, sent.threadExternalId).catch(() => null);
+  return { ok: true, data: { conversationId: conversationId ?? draft.conversationId, alreadySent: false } };
 }
 
 /**
- * Sends a draft with duplicate protection (Part 3.4, Part 10): the draft
- * carries a unique sendKey set before the provider call; retries return the
- * original outcome instead of sending twice.
+ * Sends a draft at most once.
+ *
+ * One conditional update claims the draft, so of two simultaneous requests
+ * only one reaches the provider. When the provider's answer is lost, the draft
+ * becomes "unconfirmed": the next attempt first looks the message up by its
+ * Message-ID, and sends again only when the user explicitly asks for it.
  */
-export async function sendDraft(userId: string, draftId: string): Promise<
-  OpResult<{ conversationId: string | null; alreadySent: boolean }>
-> {
+export async function sendDraft(
+  userId: string,
+  draftId: string,
+  options: { resendUnconfirmed?: boolean; attachments?: OutgoingAttachment[] } = {},
+): Promise<SendResult> {
   const draft = await prisma.draft.findFirst({
     where: { id: draftId, userId },
     include: { connectedAccount: true, conversation: true },
   });
   if (!draft) return { ok: false, code: "not-found", message: "Draft not found." };
-
   if (draft.state === "sent") {
     return { ok: true, data: { conversationId: draft.conversationId, alreadySent: true } };
   }
-  if (draft.state === "sending") {
-    return { ok: false, code: "send-failed", message: "This draft is already being sent. Refresh in a moment." };
-  }
-  if (draft.toAddresses === "[]" && draft.composeKind !== "forward") {
-    return { ok: false, code: "invalid", message: "Add at least one recipient before sending." };
-  }
 
-  const sendKey = draft.sendKey ?? randomKey();
-  if (!draft.sendKey) {
-    await prisma.draft.update({ where: { id: draft.id }, data: { sendKey, state: "sending" } });
-  } else {
-    await prisma.draft.update({ where: { id: draft.id }, data: { state: "sending" } });
-  }
-
-  const to = parseAddresses(JSON.parse(draft.toAddresses) as string[]);
-  const cc = parseAddresses(JSON.parse(draft.ccAddresses) as string[]);
-  const bcc = parseAddresses(JSON.parse(draft.bccAddresses) as string[]);
-
-  // Reply threading: attach to the conversation's provider thread.
-  let threadExternalId: string | undefined;
-  let inReplyToHeader: string | undefined;
-  if (draft.conversation) {
-    threadExternalId = draft.conversation.externalThreadId;
-    const lastMessage = await prisma.message.findFirst({
-      where: { conversationId: draft.conversation.id },
-      orderBy: { sentAt: "desc" },
-    });
-    inReplyToHeader = lastMessage?.headerMessageId ?? undefined;
+  const seen = new Set<string>();
+  const [toList, ccList, bccList] = [draft.toAddresses, draft.ccAddresses, draft.bccAddresses].map(parseStored);
+  const invalid = findInvalidAddresses([...toList!, ...ccList!, ...bccList!]);
+  if (invalid.length > 0) return { ok: false, code: "invalid", message: invalidAddressMessage(invalid) };
+  const to = toParticipants(toList!, seen);
+  const cc = toParticipants(ccList!, seen);
+  const bcc = toParticipants(bccList!, seen);
+  if (to.length === 0) return { ok: false, code: "invalid", message: "Add at least one recipient before sending." };
+  if (seen.size > MAX_RECIPIENTS) {
+    return { ok: false, code: "invalid", message: `A message can have up to ${MAX_RECIPIENTS} recipients.` };
   }
 
   const account = draft.connectedAccount;
+  const adapter = getAdapter(account.provider);
+  const context = accountContext(account);
+
+  /* An earlier attempt may have gone through: find out before doing anything. */
+  const stalled =
+    draft.state === "sending" && Date.now() - (draft.sendStartedAt?.getTime() ?? 0) > SEND_TIMEOUT_MS;
+  if (draft.state === "unconfirmed" || stalled) {
+    try {
+      const found = draft.sendKey
+        ? await adapter.findSent(context, messageIdFor(draft.sendKey, account.emailAddress))
+        : null;
+      if (found) return markSent({ ...draft, connectedAccount: account }, found);
+    } catch (error) {
+      return { ok: false, code: "unconfirmed", message: describeProviderError(error) };
+    }
+    if (!options.resendUnconfirmed) {
+      await prisma.draft.updateMany({
+        where: { id: draft.id, state: { in: ["sending", "unconfirmed"] } },
+        data: { state: "unconfirmed" },
+      });
+      return {
+        ok: false,
+        code: "unconfirmed",
+        message: "The provider didn't confirm this message. Check your Sent folder before sending it again.",
+      };
+    }
+  } else if (draft.state === "sending") {
+    return { ok: false, code: "send-failed", message: "This message is being sent right now." };
+  }
+
+  const sendKey = draft.sendKey ?? randomKey(18);
+  const claimed = await prisma.draft.updateMany({
+    where: { id: draft.id, userId, state: draft.state, updatedAt: draft.updatedAt },
+    data: { state: "sending", sendKey, sendStartedAt: new Date(), errorMessage: null },
+  });
+  if (claimed.count !== 1) {
+    const current = await prisma.draft.findUnique({ where: { id: draft.id }, select: { state: true } });
+    return current?.state === "sent"
+      ? { ok: true, data: { conversationId: draft.conversationId, alreadySent: true } }
+      : { ok: false, code: "send-failed", message: "This message is being sent right now." };
+  }
+
+  let sent;
   try {
-    const adapter = getAdapter(account.provider as never);
-    const result = await adapter.send(
-      {
-        userId,
-        connectedAccountId: account.id,
-        externalAccountId: account.externalAccountId,
-        emailAddress: account.emailAddress,
-        displayName: account.displayName,
-      },
-      {
-        to,
-        cc,
-        bcc,
-        subject: draft.subject,
-        bodyPlain: draft.bodyPlain,
-        threadExternalId,
-        inReplyToHeader,
-      },
-    );
-
-    // Pull the sent thread through the sync pipeline so the local model and
-    // the provider stay identical.
-    await runSync(account, "incremental");
-
-    const sentConversation = await prisma.conversation.findFirst({
-      where: { connectedAccountId: account.id, externalThreadId: result.threadExternalId },
-      select: { id: true },
+    const isReply = draft.composeKind === "reply" || draft.composeKind === "reply-all";
+    const thread = isReply && draft.conversation?.connectedAccountId === account.id ? draft.conversation : null;
+    const history = thread
+      ? await prisma.message.findMany({
+          where: { conversationId: thread.id },
+          orderBy: { sentAt: "asc" },
+          select: { id: true, externalMessageId: true, headerMessageId: true },
+        })
+      : [];
+    const target = history.find((message) => message.id === draft.replyToMessageId) ?? history[history.length - 1];
+    const attachments =
+      draft.composeKind === "forward" && draft.replyToMessageId
+        ? await forwardedAttachments(userId, draft.replyToMessageId)
+        : (options.attachments ?? []);
+    sent = await adapter.send(context, {
+      to,
+      cc,
+      bcc,
+      subject: draft.subject,
+      bodyPlain: draft.bodyPlain,
+      attachments,
+      messageIdHeader: messageIdFor(sendKey, account.emailAddress),
+      ...(thread
+        ? {
+            threadExternalId: thread.externalThreadId,
+            replyToExternalId: target?.externalMessageId,
+            inReplyToHeader: target?.headerMessageId ?? undefined,
+            references: history.flatMap((message) => (message.headerMessageId ? [message.headerMessageId] : [])).slice(-20),
+          }
+        : {}),
     });
-
-    await prisma.draft.update({
-      where: { id: draft.id },
-      data: { state: "sent", sentAt: new Date(), sentMessageId: result.externalId, errorMessage: null },
-    });
-
-    await writeAudit({
-      userId,
-      action: "message.send",
-      targetType: "draft",
-      targetId: draft.id,
-      metadata: { provider: account.provider, recipients: to.length },
-    });
-
-    return { ok: true, data: { conversationId: sentConversation?.id ?? draft.conversationId ?? null, alreadySent: false } };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "The provider send failed.";
+    const unclear = error instanceof ProviderError && error.ambiguous;
+    const message = unclear
+      ? "The provider didn't confirm this message. Check your Sent folder before sending it again."
+      : error instanceof ProviderError && error.code === "rejected"
+        ? error.message
+        : describeProviderError(error);
     await prisma.draft.update({
       where: { id: draft.id },
-      data: { state: "failed", errorMessage: message.slice(0, 300) },
+      data: { state: unclear ? "unconfirmed" : "failed", errorMessage: message.slice(0, 300) },
     });
     await writeAudit({
       userId,
@@ -297,45 +473,43 @@ export async function sendDraft(userId: string, draftId: string): Promise<
       outcome: "error",
       targetType: "draft",
       targetId: draft.id,
-      metadata: { message: message.slice(0, 120) },
+      metadata: { code: error instanceof ProviderError ? error.code : "internal", unclear },
     });
-    const retryable = (error as { retryable?: boolean }).retryable !== false;
-    return {
-      ok: false,
-      code: "send-failed",
-      message: retryable
-        ? `Send failed (${message.slice(0, 120)}). Your draft is saved — retry when ready.`
-        : `Send rejected: ${message.slice(0, 120)}`,
-    };
+    return { ok: false, code: unclear ? "unconfirmed" : "send-failed", message: `${message} Your draft is saved.` };
   }
+  return markSent({ ...draft, connectedAccount: account }, sent);
 }
 
-export async function deleteDraft(userId: string, draftId: string): Promise<OpResult> {
-  const draft = await prisma.draft.findFirst({ where: { id: draftId, userId } });
-  if (!draft) return { ok: false, code: "not-found", message: "Draft not found." };
-  if (draft.state === "sending") {
-    return { ok: false, code: "invalid", message: "This draft is mid-send and can't be deleted." };
-  }
-  await prisma.draft.delete({ where: { id: draft.id } });
-  return { ok: true };
-}
-
-/**
- * Dispatches due scheduled drafts. Called on inbox activity — a real
- * deployment moves this to a durable background worker; the pipeline is
- * identical.
- */
-export async function dispatchDueScheduledDrafts(userId: string): Promise<number> {
+/** Sends scheduled drafts that are due, for one user or for everyone. */
+export async function dispatchDueScheduledDrafts(userId?: string): Promise<number> {
   const due = await prisma.draft.findMany({
-    where: { userId, state: "scheduled", scheduledAt: { lte: new Date() } },
-    select: { id: true },
+    where: { ...(userId ? { userId } : {}), state: "scheduled", scheduledAt: { lte: new Date() } },
+    orderBy: { scheduledAt: "asc" },
+    take: 50,
+    select: { id: true, userId: true },
   });
-  let sent = 0;
-  for (const draft of due) {
-    const result = await sendDraft(userId, draft.id);
-    if (result.ok) sent += 1;
-  }
-  return sent;
+  const results = await mapLimited(due, 3, async (draft) => {
+    const result = await sendDraft(draft.userId, draft.id);
+    if (!result.ok) {
+      if (result.code === "invalid") {
+        await prisma.draft.updateMany({
+          where: { id: draft.id, state: "scheduled" },
+          data: { state: "failed", errorMessage: result.message },
+        });
+      }
+      await prisma.notification.create({
+        data: {
+          userId: draft.userId,
+          kind: "system",
+          title: "A scheduled message wasn't sent",
+          body: result.message.slice(0, 200),
+          href: "/inbox?view=drafts",
+        },
+      });
+    }
+    return result.ok;
+  });
+  return results.filter(Boolean).length;
 }
 
 /* ─── Follow-ups (Part 6.4) ───────────────────────────────────────────────── */
@@ -345,16 +519,29 @@ export async function confirmFollowUp(userId: string, followUpId: string): Promi
   if (!record) return { ok: false, code: "not-found", message: "Follow-up not found." };
   await prisma.followUp.update({
     where: { id: record.id },
-    data: { origin: "confirmed" },
+    data: { origin: "confirmed", status: "open", snoozedUntil: null },
   });
   return { ok: true };
 }
 
 export async function createFollowUp(
   userId: string,
-  input: { title: string; detail?: string | null; dueAt?: Date | null; conversationId?: string | null },
+  input: {
+    title: string;
+    detail?: string | null;
+    dueAt?: Date | null;
+    conversationId?: string | null;
+    /** The caller checked that this contact is the user's. */
+    contactId?: string | null;
+    reminderAt?: Date | null;
+    direction?: "mine" | "theirs" | "waiting";
+  },
 ): Promise<OpResult> {
   if (!input.title.trim()) return { ok: false, code: "invalid", message: "Give the follow-up a title." };
+  if (input.conversationId) {
+    const owned = await prisma.conversation.count({ where: { id: input.conversationId, userId } });
+    if (owned === 0) return { ok: false, code: "not-found", message: "Conversation not found." };
+  }
   await prisma.followUp.create({
     data: {
       userId,
@@ -363,6 +550,9 @@ export async function createFollowUp(
       detail: input.detail?.trim() || null,
       dueAt: input.dueAt ?? null,
       conversationId: input.conversationId ?? null,
+      contactId: input.contactId ?? null,
+      reminderAt: input.reminderAt ?? null,
+      direction: input.direction ?? "mine",
       status: "open",
     },
   });
@@ -372,7 +562,7 @@ export async function createFollowUp(
 export async function updateFollowUp(
   userId: string,
   followUpId: string,
-  patch: { status?: "open" | "done" | "dismissed" | "snoozed"; completionNotes?: string; snoozedUntil?: Date | null; dueAt?: Date | null; title?: string; detail?: string | null },
+  patch: { status?: "open" | "done" | "dismissed" | "snoozed"; completionNotes?: string; snoozedUntil?: Date | null; dueAt?: Date | null; reminderAt?: Date | null; direction?: "mine" | "theirs" | "waiting"; title?: string; detail?: string | null },
 ): Promise<OpResult> {
   const record = await prisma.followUp.findFirst({ where: { id: followUpId, userId } });
   if (!record) return { ok: false, code: "not-found", message: "Follow-up not found." };
@@ -388,6 +578,10 @@ export async function updateFollowUp(
         : {}),
       ...(patch.completionNotes !== undefined ? { completionNotes: patch.completionNotes } : {}),
       ...(patch.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
+      ...(patch.reminderAt !== undefined ? { reminderAt: patch.reminderAt } : {}),
+      ...(patch.direction !== undefined ? { direction: patch.direction } : {}),
+      // A new time deserves a new reminder.
+      ...(patch.dueAt !== undefined || patch.reminderAt !== undefined || patch.status === "snoozed" || patch.status === "open" ? { reminderNotifiedAt: null } : {}),
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.detail !== undefined ? { detail: patch.detail } : {}),
     },

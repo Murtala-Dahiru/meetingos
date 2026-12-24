@@ -17,7 +17,7 @@ export function Command({
 }: React.ComponentPropsWithRef<typeof CommandPrimitive>) {
   return (
     <CommandPrimitive
-      className={cn("overflow-hidden rounded-xl bg-background text-foreground", className)}
+      className={cn("overflow-hidden rounded-xl bg-elevated text-foreground", className)}
       {...props}
     />
   );
@@ -70,7 +70,7 @@ export function CommandGroup({
     <CommandPrimitive.Group
       className={cn(
         "overflow-hidden py-1",
-        "[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-2xs [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:uppercase [&_[cmdk-group-heading]]:tracking-wider [&_[cmdk-group-heading]]:text-subtle-foreground",
+        "[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-caption [&_[cmdk-group-heading]]:font-semibold [&_[cmdk-group-heading]]:text-muted-foreground",
         className,
       )}
       {...props}
@@ -112,23 +112,28 @@ export function CommandDialog({
   children,
   title = "Search",
   className,
+  selected,
+  onSelectedChange,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   children: React.ReactNode;
   title?: string;
+  /** The highlighted row, for lists that arrive later. */
+  selected?: string;
+  onSelectedChange?: (value: string) => void;
   className?: string;
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         aria-describedby={undefined}
-        className={cn("top-[18%] translate-y-0 gap-0 overflow-hidden p-0", className)}
+        className={cn("top-[18%] translate-y-0 gap-0 overflow-hidden p-0 [&>button:last-child]:right-3 [&>button:last-child]:top-2", className)}
       >
         <span className="sr-only">
           <DialogTitle>{title}</DialogTitle>
         </span>
-        <Command>{children}</Command>
+        <Command value={selected} onValueChange={onSelectedChange}>{children}</Command>
       </DialogContent>
     </Dialog>
   );

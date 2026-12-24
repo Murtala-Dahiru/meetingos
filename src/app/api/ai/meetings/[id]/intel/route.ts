@@ -1,9 +1,10 @@
+import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUser } from "@/lib/server/session";
 import { rateLimit } from "@/lib/server/rate-limit";
 import { prisma } from "@/lib/server/db";
-import { aiAvailable } from "@/lib/server/ai/gateway";
+import { AI_STATE_MESSAGE, aiState, type AiState } from "@/lib/server/ai/gateway";
 import {
   buildBrief,
   buildCatchup,
@@ -20,6 +21,12 @@ import {
  * the meeting (the AI never widens access). Signed-out guests get a clear
  * unavailable state, not a 500.
  */
+
+/** The organization the meeting belongs to decides too, not only the one the person has open. */
+async function meetingAiState(id: string): Promise<AiState> {
+  const [state, meeting] = await Promise.all([aiState(), prisma.meetingRecord.findUnique({ where: { id }, select: { organizationId: true } })]);
+  return state === "ready" && meeting && !(await getOrgPolicy(meeting.organizationId)).aiEnabled ? "organization-off" : state;
+}
 
 const postSchema = z.object({
   action: z.enum(["brief", "summary", "catchup"]),
@@ -38,7 +45,7 @@ export async function GET(
   if (intel.error) {
     return NextResponse.json({ ok: false, message: "You don't have access to this meeting." }, { status: 403 });
   }
-  return NextResponse.json({ ok: true, intel: { ...intel, providerAvailable: await aiAvailable() } });
+  return NextResponse.json({ ok: true, intel: { ...intel, providerAvailable: (await meetingAiState(id)) === "ready" } });
 }
 
 export async function POST(
@@ -55,9 +62,10 @@ export async function POST(
   if (!limit.allowed) {
     return NextResponse.json({ ok: false, message: "Too many AI requests — try again in a minute." }, { status: 429 });
   }
-  if (!(await aiAvailable())) {
+  const state = await meetingAiState(id);
+  if (state !== "ready") {
     return NextResponse.json(
-      { ok: false, code: "ai-unavailable", message: "The AI provider is not configured on this server." },
+      { ok: false, code: "ai-unavailable", message: AI_STATE_MESSAGE[state] },
       { status: 503 },
     );
   }

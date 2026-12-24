@@ -9,9 +9,8 @@
  * - inside the Live Room (compact, beside the video stages), and
  * - the persistent meeting workspace page (preparation / after the call).
  *
- * Tabs keep their components mounted (hidden via CSS) while the panel is
- * open so switching tabs never unmounts collaborative state — the
- * whiteboard, notes and unsaved drafts survive exactly as they are.
+ * A tab is mounted when it is first opened and then stays, so drafts, scroll
+ * position and the whiteboard survive switching between tabs.
  */
 
 import * as React from "react";
@@ -30,6 +29,7 @@ import {
   HelpCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { EmptyHint, MiniInput, NoticeRow, PanelHeader } from "@/components/workspace/panel-primitives";
 import { useWorkspace } from "@/components/workspace/workspace-provider";
 import { AgendaPanel } from "@/components/workspace/agenda-panel";
 import { NotesPanel } from "@/components/workspace/notes-panel";
@@ -42,6 +42,8 @@ import {
   TimelinePanel,
 } from "@/components/workspace/participation-panels";
 import { DocumentsPanel } from "@/components/workspace/documents-panel";
+import { showTime } from "@/lib/display-clock";
+import type { ChatMessageView } from "@/lib/meetings/signals";
 import type { WorkspaceState } from "@/lib/workspace/protocol";
 
 const CanvasBoard = dynamic(() => import("@/components/workspace/canvas-excalidraw"), {
@@ -90,9 +92,21 @@ export function useWorkspaceTabs(state: WorkspaceState): WorkspaceTab[] {
   }, [state.agenda.length, state.documents.length, state.decisions.length, state.actions.length, state.questions, state.polls, state.parking]);
 }
 
+const TAB_GROUPS: { label: string; ids: WorkspaceTabId[] }[] = [
+  { label: "Plan", ids: ["agenda", "documents"] },
+  { label: "Capture", ids: ["notes", "canvas"] },
+  { label: "Outcomes", ids: ["decisions", "actions"] },
+  { label: "Engage", ids: ["chat", "questions", "polls", "parking"] },
+  { label: "Record", ids: ["activity"] },
+];
+
 /**
  * The workspace surface. `chatSlot` injects the meeting chat (the live room
  * passes the engine-backed panel; the page passes the persisted history).
+ *
+ * layout "rail" (Meeting Passport page, ≥ lg): a grouped vertical tool rail
+ * beside the panel. layout "tabs" (live room side panel, narrow screens): a
+ * compact horizontal strip.
  */
 export function WorkspacePanels({
   activeTab,
@@ -100,21 +114,79 @@ export function WorkspacePanels({
   chatSlot,
   className,
   onStageDocument,
+  layout = "tabs",
 }: {
-  activeTab: WorkspaceTabId | "chat";
-  onTabChange: (tab: WorkspaceTabId | "chat") => void;
+  activeTab: WorkspaceTabId;
+  onTabChange: (tab: WorkspaceTabId) => void;
   chatSlot?: React.ReactNode;
   className?: string;
   onStageDocument?: (document: WorkspaceState["documents"][number]) => void;
+  layout?: "tabs" | "rail";
 }) {
-  const { state } = useWorkspace();
+  const { state, notice, setNotice, status } = useWorkspace();
   const tabs = useWorkspaceTabs(state);
+  const allTabs: WorkspaceTab[] = chatSlot
+    ? [...tabs, { id: "chat", label: "Chat", icon: MessageSquare }]
+    : tabs;
+  const byId = new Map(allTabs.map((tab) => [tab.id as string, tab]));
 
   return (
-    <div className={cn("flex min-h-0 flex-1 flex-col bg-background", className)}>
-      {/* tab strip */}
-      <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b bg-slate-50 px-1.5" role="tablist">
-        {tabs.map((tab) => (
+    <div className={cn("flex min-h-0 flex-1 bg-background", layout === "rail" ? "flex-col lg:flex-row" : "flex-col", className)}>
+      {/* grouped tool rail (wide screens) */}
+      {layout === "rail" ? (
+        <nav
+          aria-label="Meeting tools"
+          className="hidden w-48 shrink-0 flex-col gap-4 overflow-y-auto border-r px-2 py-3 lg:flex"
+        >
+          {TAB_GROUPS.map((group) => {
+            const items = group.ids.map((id) => byId.get(id)).filter((tab): tab is WorkspaceTab => Boolean(tab));
+            if (items.length === 0) return null;
+            return (
+              <div key={group.label}>
+                <p className="eyebrow px-2.5 pb-1">{group.label}</p>
+                <ul role="tablist" aria-orientation="vertical" aria-label={group.label}>
+                  {items.map((tab) => {
+                    const active = activeTab === tab.id;
+                    return (
+                      <li key={tab.id} role="presentation">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          onClick={() => onTabChange(tab.id)}
+                          className={cn(
+                            "flex h-8 w-full items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60",
+                            active
+                              ? "bg-surface-strong font-medium text-foreground"
+                              : "text-muted-foreground hover:bg-surface hover:text-foreground",
+                          )}
+                        >
+                          <tab.icon className={cn("size-4", active ? "text-brand-600" : "text-subtle-foreground")} aria-hidden="true" />
+                          <span className="flex-1 truncate text-left">{tab.label}</span>
+                          {tab.badge ? (
+                            <span className="text-[11px] tabular-nums text-subtle-foreground">{tab.badge}</span>
+                          ) : null}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            );
+          })}
+        </nav>
+      ) : null}
+
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {/* compact strip (narrow screens, live room) */}
+      <div
+        className={cn(
+          "flex shrink-0 items-center gap-0.5 overflow-x-auto border-b px-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          layout === "rail" && "lg:hidden",
+        )}
+        role="tablist"
+      >
+        {allTabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -124,35 +196,32 @@ export function WorkspacePanels({
             className={cn(
               "flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-xs font-medium transition-colors",
               activeTab === tab.id
-                ? "border-brand-600 text-brand-700"
+                ? "border-foreground text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             <tab.icon className="size-3.5" aria-hidden="true" />
             {tab.label}
             {tab.badge ? (
-              <span className="rounded-full bg-muted px-1.5 text-[10px] font-semibold tabular-nums">{tab.badge}</span>
+              <span className="rounded-full bg-surface-strong px-1.5 text-[10px] font-semibold tabular-nums text-muted-foreground">{tab.badge}</span>
             ) : null}
           </button>
         ))}
-        {chatSlot ? (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "chat"}
-            onClick={() => onTabChange("chat")}
-            className={cn(
-              "flex shrink-0 items-center gap-1.5 border-b-2 px-2.5 py-2 text-xs font-medium transition-colors",
-              activeTab === "chat" ? "border-brand-600 text-brand-700" : "border-transparent text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <MessageSquare className="size-3.5" aria-hidden="true" />
-            Chat
-          </button>
-        ) : null}
       </div>
 
-      {/* panels — mounted once, kept alive while the surface is open */}
+      {status === "reconnecting" ? <NoticeRow>The connection was lost. Changes by others show up once it is back.</NoticeRow> : null}
+      {notice ? (
+        <NoticeRow>
+          <span className="flex items-start gap-2">
+            <span className="flex-1">{notice}</span>
+            <button type="button" onClick={() => setNotice(null)} className="font-semibold hover:underline">
+              Dismiss
+            </button>
+          </span>
+        </NoticeRow>
+      ) : null}
+
+      {/* panels, mounted when first opened */}
       <div className="relative min-h-0 flex-1">
         <PanelLayer visible={activeTab === "agenda"}>
           <AgendaPanel />
@@ -188,15 +257,19 @@ export function WorkspacePanels({
           <PanelLayer visible={activeTab === "chat"}>{chatSlot}</PanelLayer>
         ) : null}
       </div>
+      </div>
     </div>
   );
 }
 
-/** Keeps children mounted when hidden — collaborative state survives tab switches. */
+/** Mounts its panel when first shown and keeps it after that. */
 function PanelLayer({ visible, children }: { visible: boolean; children: React.ReactNode }) {
+  const [opened, setOpened] = React.useState(visible);
+  if (visible && !opened) setOpened(true);
+  if (!opened) return null;
   return (
     <div
-      className={cn("absolute inset-0 flex min-h-0 flex-col", visible ? "flex" : "hidden")}
+      className={cn("absolute inset-0 min-h-0 flex-col", visible ? "flex" : "hidden")}
       aria-hidden={!visible}
     >
       {children}
@@ -204,73 +277,115 @@ function PanelLayer({ visible, children }: { visible: boolean; children: React.R
   );
 }
 
-/** The chat surface for the persistent workspace page (persisted history). */
-export function WorkspaceChatPanel({ meetingId }: { meetingId: string }) {
-  const [messages, setMessages] = React.useState<
-    { id: string; name: string; body: string; createdAt: string }[] | null
-  >(null);
+/** The meeting's chat outside the call: the same messages, before and after. */
+export function WorkspaceChatPanel({ meetingId, visible }: { meetingId: string; visible: boolean }) {
+  const { state, setNotice } = useWorkspace();
+  const [messages, setMessages] = React.useState<ChatMessageView[] | null>(null);
+  const [canWrite, setCanWrite] = React.useState(false);
+  const [text, setText] = React.useState("");
+  const [sending, setSending] = React.useState(false);
+  const lastSeq = React.useRef(0);
+  const endRef = React.useRef<HTMLDivElement | null>(null);
 
+  const add = React.useCallback((incoming: ChatMessageView[]) => {
+    lastSeq.current = Math.max(lastSeq.current, ...incoming.map((message) => message.seq));
+    setMessages((current) => {
+      const known = new Set(current?.map((message) => message.id));
+      const fresh = incoming.filter((message) => !known.has(message.id));
+      return current && fresh.length === 0 ? current : [...(current ?? []), ...fresh].sort((a, b) => a.seq - b.seq);
+    });
+  }, []);
+
+  const live = state.meeting.state === "live";
   React.useEffect(() => {
+    if (!visible) return;
     let active = true;
-    void (async () => {
-      try {
-        const response = await fetch(`/api/meetings/${meetingId}/chat`, { cache: "no-store" });
-        if (!response.ok) return;
-        const data = (await response.json()) as {
-          ok: boolean;
-          messages?: { id: string; body: string; createdAt: string; participant: { name: string } | null }[];
-        };
-        if (active && data.ok && data.messages) {
-          setMessages(
-            data.messages.map((message) => ({
-              id: message.id,
-              name: message.participant?.name ?? "Participant",
-              body: message.body,
-              createdAt: message.createdAt,
-            })),
-          );
-        }
-      } catch {
-        if (active) setMessages([]);
-      }
-    })();
+    const load = async () => {
+      const response = await fetch(`/api/meetings/${meetingId}/chat${lastSeq.current ? `?afterSeq=${lastSeq.current}` : ""}`, { cache: "no-store" }).catch(() => null);
+      const data = (await response?.json().catch(() => null)) as { ok?: boolean; messages?: ChatMessageView[]; canWrite?: boolean } | null;
+      if (!active) return;
+      if (data?.ok && data.messages) {
+        setCanWrite(Boolean(data.canWrite));
+        add(data.messages);
+      } else if (response && [403, 404].includes(response.status)) add([]);
+    };
+    void load();
+    const timer = window.setInterval(() => document.visibilityState === "visible" && void load(), live ? 4000 : 15_000);
     return () => {
       active = false;
+      window.clearInterval(timer);
     };
-  }, [meetingId]);
+  }, [add, live, meetingId, visible]);
+
+  const count = messages?.length ?? 0;
+  React.useEffect(() => {
+    if (visible) endRef.current?.scrollIntoView({ block: "nearest" });
+  }, [count, visible]);
+
+  async function send() {
+    const body = text.trim();
+    if (!body || sending) return;
+    setSending(true);
+    const response = await fetch(`/api/meetings/${meetingId}/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ body }),
+    }).catch(() => null);
+    const data = (await response?.json().catch(() => null)) as { ok?: boolean; message?: ChatMessageView | string } | null;
+    setSending(false);
+    if (data?.ok && typeof data.message === "object") {
+      add([data.message]);
+      setText("");
+    } else setNotice(typeof data?.message === "string" ? data.message : "Your message wasn't sent. Check your connection.");
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-11 shrink-0 items-center gap-2 border-b px-3">
-        <MessageSquare className="size-4 text-brand-600" aria-hidden="true" />
-        <h2 className="text-sm font-semibold tracking-tight">Meeting chat</h2>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+      <PanelHeader icon={<MessageSquare className="size-4 text-brand-600" aria-hidden="true" />} title="Chat" />
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         {!messages ? (
           <p className="py-4 text-center text-xs text-muted-foreground">Loading chat…</p>
         ) : messages.length === 0 ? (
-          <p className="py-4 text-center text-xs text-muted-foreground">
-            No chat yet — messages sent during the live meeting are kept here.
-          </p>
+          <EmptyHint icon={<MessageSquare className="size-7" aria-hidden="true" />}>
+            No messages yet. What is written during the meeting stays here.
+          </EmptyHint>
         ) : (
-          <ul className="space-y-2.5">
+          <ul className="space-y-3">
             {messages.map((message) => (
               <li key={message.id} className="text-sm">
                 <p className="text-[11px] font-semibold text-muted-foreground">
-                  {message.name}
+                  {message.participant.name}
                   <span className="ml-1.5 font-normal">
-                    {new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                    {showTime(message.createdAt, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
                   </span>
                 </p>
-                <p className="whitespace-pre-wrap leading-snug">{message.body}</p>
+                <p className="whitespace-pre-wrap break-words leading-snug">{message.body}</p>
               </li>
             ))}
           </ul>
         )}
+        <div ref={endRef} />
       </div>
-      <p className="border-t px-3 py-2 text-[11px] text-muted-foreground">
-        Chat continues with the participants in the live room — this is the persistent record.
-      </p>
+      {canWrite ? (
+        <form
+          className="flex items-center gap-2 border-t px-3 py-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void send();
+          }}
+        >
+          <MiniInput value={text} onChange={(event) => setText(event.target.value)} placeholder="Write a message" aria-label="Message" maxLength={1000} />
+          <button
+            type="submit"
+            disabled={!text.trim() || sending}
+            className="shrink-0 rounded-md bg-ink px-3 py-1.5 text-xs font-semibold text-ink-foreground hover:bg-ink-hover disabled:opacity-50"
+          >
+            Send
+          </button>
+        </form>
+      ) : messages ? (
+        <p className="border-t px-4 py-2 text-[11px] text-muted-foreground">Only people who were in the meeting can write here.</p>
+      ) : null}
     </div>
   );
 }

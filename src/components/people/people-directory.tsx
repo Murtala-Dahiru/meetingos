@@ -3,576 +3,238 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  Archive,
-  ArchiveRestore,
-  CalendarClock,
-  Copy,
-  Mail,
-  Phone,
-  Search,
-  Star,
-  UserPlus,
-  Users,
-} from "lucide-react";
+import { Archive, ArchiveRestore, CalendarPlus, LayoutGrid, List, Mail, MoreHorizontal, Search, SlidersHorizontal, Star, Users, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { EmptyState } from "@/components/ui/empty-state";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
-import { SegmentedControl } from "@/components/ui/segmented";
-import { Skeleton } from "@/components/ui/skeleton";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/components/ui/toast";
+import type { DirectoryCard, DirectoryOptions, DirectoryPage } from "@/lib/server/people/directory";
+import type { PersonHit } from "@/lib/server/people/search";
+import { useLocalState } from "@/lib/use-local-state";
 import { cn } from "@/lib/utils";
-import type { DirectoryCard } from "@/lib/server/people/directory";
-import { ContactAvatar, TagChip, contactOp, relativeDay } from "./shared";
-import { ContactFormDialog } from "./contact-form-dialog";
+import { Pager } from "./pager";
+import { PersonFace } from "./person-identity";
+import { PersonTrigger } from "./person-popover";
+import { contactOp, Day, linkClass, PersonMark, Section, TagChip } from "./shared";
+import { useFilters, useSearchText } from "./use-filters";
 
-/**
- * All People — the premium directory: search, filters, sorting, card and list
- * views, favorites, archive, and contact creation. Search hits the server
- * API (indexed); filters compose.
- */
+const ALL = "all";
+const SORTS = [["recent", "Last contact"], ["name", "Name"], ["added", "Date added"]] as const;
 
-export interface DirectoryFilterOptions {
-  organizations: { id: string; name: string }[];
-  tags: { id: string; label: string; colorToken: string; count: number }[];
-  duplicateCount?: number;
-}
+export const composeHref = (email: string) => `/inbox?compose=1&to=${encodeURIComponent(email)}`;
+export const scheduleHref = (person: { name: string; emailAddress: string }) => `/calendar?new=1&with=${encodeURIComponent(person.emailAddress)}&title=${encodeURIComponent(`Meeting with ${person.name}`)}`;
 
-export function PeopleDirectory({
-  initialContacts,
-  filterOptions,
-  initialQuery = "",
-}: {
-  initialContacts: DirectoryCard[];
-  filterOptions: DirectoryFilterOptions;
-  initialQuery?: string;
-}) {
-  const router = useRouter();
-  const { toast } = useToast();
-  const [query, setQuery] = React.useState(initialQuery);
-  const [debouncedQ, setDebouncedQ] = React.useState(initialQuery);
-  const [orgId, setOrgId] = React.useState<string>("");
-  const [tagId, setTagId] = React.useState<string>("");
-  const [starredOnly, setStarredOnly] = React.useState(false);
-  const [archivedOnly, setArchivedOnly] = React.useState(false);
-  const [sort, setSort] = React.useState<"recent" | "name" | "added">("recent");
-  const [view, setView] = React.useState<"cards" | "list">("cards");
-  const [contacts, setContacts] = React.useState(initialContacts);
-  const [loading, setLoading] = React.useState(false);
-  const [createOpen, setCreateOpen] = React.useState(false);
-  const [duplicatesOpen, setDuplicatesOpen] = React.useState(false);
-  const [duplicatesCount, setDuplicatesCount] = React.useState<number>(filterOptions.duplicateCount ?? 0);
-  const firstLoad = React.useRef(true);
-
-  React.useEffect(() => {
-    const timer = setTimeout(() => setDebouncedQ(query.trim()), 250);
-    return () => clearTimeout(timer);
-  }, [query]);
-
-  React.useEffect(() => {
-    if (firstLoad.current && !debouncedQ && !orgId && !tagId && !starredOnly && !archivedOnly && sort === "recent") {
-      firstLoad.current = false;
-      return;
-    }
-    firstLoad.current = false;
-    let cancelled = false;
-    setLoading(true);
-    const params = new URLSearchParams();
-    if (debouncedQ) params.set("q", debouncedQ);
-    if (orgId) params.set("org", orgId);
-    if (tagId) params.set("tag", tagId);
-    if (starredOnly) params.set("starred", "1");
-    if (archivedOnly) params.set("archived", "1");
-    params.set("sort", sort);
-    fetch(`/api/people?${params.toString()}`)
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data.ok) setContacts(data.contacts as DirectoryCard[]);
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [debouncedQ, orgId, tagId, starredOnly, archivedOnly, sort]);
-
-  async function toggleStar(contact: DirectoryCard) {
-    const result = await contactOp(contact.id, { op: "star", value: !contact.isStarred });
-    if (result.ok) {
-      setContacts((rows) => rows.map((c) => (c.id === contact.id ? { ...c, isStarred: !contact.isStarred } : c)));
-      router.refresh();
-    } else {
-      toast({ title: "Couldn't update favorite", description: result.message, variant: "danger" });
-    }
-  }
-
-  async function toggleArchive(contact: DirectoryCard) {
-    const result = await contactOp(contact.id, { op: "archive", value: !contact.archived });
-    if (result.ok) {
-      toast({
-        title: contact.archived ? "Contact restored" : "Contact archived",
-        description: contact.archived ? undefined : "Find it any time under the Archived filter.",
-        variant: "success",
-      });
-      setContacts((rows) => rows.filter((c) => c.id !== contact.id || archivedOnly));
-      router.refresh();
-    } else {
-      toast({ title: "Couldn't archive", description: result.message, variant: "danger" });
-    }
-  }
+export function PeopleDirectory({ result, options, others = [] }: { result: DirectoryPage; options: DirectoryOptions; others?: PersonHit[] }) {
+  const { params, pending, set } = useFilters();
+  const applied = params.get("q") ?? "";
+  const [text, setText] = useSearchText(set, applied);
+  const [view, setView] = useLocalState<"cards" | "list">("meetingos:people-view", "list");
+  const [showFilters, setShowFilters] = React.useState(false);
+  const archived = params.get("archived") === "1";
+  const starred = params.get("starred") === "1";
+  const active = ["org", "tag", "starred", "archived"].filter((key) => params.get(key)).length;
+  const clear = () => {
+    setText("");
+    set({ q: null, org: null, tag: null, starred: null, archived: null });
+  };
+  const pick = (key: "org" | "tag", label: string, all: string, items: { id: string; name: string }[]) => (
+    <Select value={params.get(key) ?? ALL} onValueChange={(value) => set({ [key]: value === ALL ? null : value })}>
+      <SelectTrigger aria-label={label} className="w-full sm:w-44"><SelectValue /></SelectTrigger>
+      <SelectContent>
+        <SelectItem value={ALL}>{all}</SelectItem>
+        {items.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
+      </SelectContent>
+    </Select>
+  );
+  const toggle = (key: "starred" | "archived", on: boolean, icon: React.ReactNode, label: string) => (
+    <Button variant={on ? "secondary" : "ghost"} size="md" aria-pressed={on} onClick={() => set({ [key]: on ? null : "1" })}>{icon} {label}</Button>
+  );
 
   return (
     <div>
-      {/* Controls */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
-        <div className="relative flex-1 lg:max-w-md">
-          <Input
-            type="search"
-            aria-label="Search people"
-            placeholder="Search by name, email, organization, title or tag…"
-            leadingIcon={<Search />}
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
+      <div className="flex flex-col gap-2 lg:flex-row lg:items-center">
+        <div className="flex gap-2 lg:w-80">
+          <Input type="search" aria-label="Search people" placeholder="Name, @username, email, title, team" leadingIcon={<Search />} value={text} onChange={(event) => setText(event.target.value)} />
+          <Button variant="outline" size="md" className="sm:hidden" aria-expanded={showFilters} onClick={() => setShowFilters((value) => !value)}>
+            <SlidersHorizontal aria-hidden="true" /> Filters{active ? ` (${active})` : ""}
+          </Button>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Select value={orgId || "__all__"} onValueChange={(v) => setOrgId(v === "__all__" ? "" : v)}>
-            <SelectTrigger aria-label="Filter by organization" className="w-44">
-              {orgId ? filterOptions.organizations.find((o) => o.id === orgId)?.name : "All organizations"}
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__all__">All organizations</SelectItem>
-              {filterOptions.organizations.map((org) => (
-                <SelectItem key={org.id} value={org.id}>
-                  {org.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select value={tagId || "__all__"} onValueChange={(v) => setTagId(v === "__all__" ? "" : v)}>
-            <SelectTrigger aria-label="Filter by tag" className="w-36">
-              {tagId ? filterOptions.tags.find((t) => t.id === tagId)?.label : "All tags"}
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="__all__">All tags</SelectItem>
-              {filterOptions.tags.map((tag) => (
-                <SelectItem key={tag.id} value={tag.id}>
-                  {tag.label} ({tag.count})
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select value={sort} onValueChange={(v) => setSort(v as typeof sort)}>
-            <SelectTrigger aria-label="Sort people" className="w-44">
-              {sort === "recent" ? "Recently contacted" : sort === "name" ? "Name (A–Z)" : "Recently added"}
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="recent">Recently contacted</SelectItem>
-              <SelectItem value="added">Recently added</SelectItem>
-              <SelectItem value="name">Name (A–Z)</SelectItem>
-            </SelectContent>
-          </Select>
-          <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-            <Checkbox checked={starredOnly} onCheckedChange={(v) => setStarredOnly(v === true)} aria-label="Favorites only" />
-            Favorites
-          </label>
-          <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-2.5 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-            <Checkbox checked={archivedOnly} onCheckedChange={(v) => setArchivedOnly(v === true)} aria-label="Archived only" />
-            Archived
-          </label>
-          <SegmentedControl
-            aria-label="View mode"
-            size="sm"
-            value={view}
-            onValueChange={(v) => setView(v as "cards" | "list")}
-            options={[
-              { value: "cards", label: "Cards" },
-              { value: "list", label: "List" },
-            ]}
-          />
+        <div className={cn("flex-wrap items-center gap-2 sm:flex lg:flex-1", showFilters ? "flex" : "hidden")}>
+          {pick("org", "Organization", "All organizations", options.organizations)}
+          {pick("tag", "Tag", "All tags", options.tags.map((tag) => ({ id: tag.id, name: tag.label })))}
+          {toggle("starred", starred, <Star aria-hidden="true" className={cn(starred && "fill-warning-500 text-warning-500")} />, "Favorites")}
+          {toggle("archived", archived, <Archive aria-hidden="true" />, "Archived")}
+          {active || applied ? <Button variant="ghost" size="md" onClick={clear}><X aria-hidden="true" /> Clear</Button> : null}
+          <div className="flex items-center gap-2 lg:ml-auto">
+            <Select value={params.get("sort") ?? "recent"} onValueChange={(value) => set({ sort: value === "recent" ? null : value })}>
+              <SelectTrigger aria-label="Sort by" className="w-36"><SelectValue /></SelectTrigger>
+              <SelectContent>{SORTS.map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
+            </Select>
+            <Button variant="ghost" size="icon" aria-label={view === "list" ? "Show as cards" : "Show as list"} title={view === "list" ? "Show as cards" : "Show as list"} onClick={() => setView(view === "list" ? "cards" : "list")}>
+              {view === "list" ? <LayoutGrid aria-hidden="true" /> : <List aria-hidden="true" />}
+            </Button>
+          </div>
         </div>
       </div>
 
-      {/* Duplicate suggestions entry */}
-      {duplicatesCount > 0 && !archivedOnly && (
-        <button
-          type="button"
-          onClick={() => setDuplicatesOpen(true)}
-          className="mt-4 flex w-full items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-left text-sm transition-colors hover:bg-amber-100/70"
-        >
-          <Copy className="size-4 shrink-0 text-amber-700" aria-hidden="true" />
-          <span className="flex-1 text-amber-900">
-            <span className="font-medium">
-              {duplicatesCount} possible duplicate{duplicatesCount === 1 ? "" : "s"} to review
-            </span>
-            <span className="text-amber-800/80"> — same-name contacts that may be one person.</span>
-          </span>
-          <span className="text-xs font-medium text-amber-800">Review →</span>
-        </button>
-      )}
+      <p role="status" className="mt-4 text-caption text-muted-foreground">{pending ? "Searching…" : `${result.total.toLocaleString()} ${result.total === 1 ? "person" : "people"}${applied ? ` for “${applied}”` : ""}`}</p>
 
-      <DuplicateBannerDialog
-        open={duplicatesOpen}
-        onOpenChange={setDuplicatesOpen}
-        onResolved={() => {
-          setDuplicatesCount((n) => Math.max(0, n - 1));
-          router.refresh();
-        }}
-      />
-
-      {/* Results */}
-      <div className="mt-5">
-        {loading && contacts.length === 0 ? (
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
-            {[1, 2, 3, 4, 5, 6].map((i) => (
-              <Card key={i}>
-                <CardContent className="flex gap-3 pt-5">
-                  <Skeleton className="size-10 rounded-full" />
-                  <div className="flex-1 space-y-2">
-                    <Skeleton className="h-4 w-1/2" />
-                    <Skeleton className="h-3 w-2/3" />
-                    <Skeleton className="h-3 w-1/3" />
-                  </div>
-                </CardContent>
-              </Card>
-            ))}
-          </div>
-        ) : contacts.length === 0 ? (
+      <div className={cn("mt-2 transition-opacity", pending && "opacity-60")} aria-busy={pending}>
+        {result.contacts.length === 0 && others.length > 0 ? null : result.contacts.length === 0 ? (
           <EmptyState
             icon={Users}
-            title={query.trim() ? `No one matching “${query.trim()}”` : archivedOnly ? "No archived contacts" : "No contacts yet"}
-            description={
-              query.trim()
-                ? "Try a different name, company, email or tag."
-                : archivedOnly
-                  ? "Contacts you archive will collect here, out of the way but searchable."
-                  : "People appear automatically as you exchange emails and schedule meetings — or add someone yourself."
-            }
-            actions={
-              !query.trim() && !archivedOnly ? (
-                <Button size="sm" onClick={() => setCreateOpen(true)}>
-                  <UserPlus aria-hidden="true" />
-                  Add a contact
-                </Button>
-              ) : undefined
-            }
+            title={applied || active ? (archived && !applied && active === 1 ? "Nobody is archived" : "No matches") : "No people yet"}
+            description={applied || active ? (archived && !applied && active === 1 ? "People you archive are kept here, with their history." : "Check the spelling, or remove a filter.") : "People you exchange mail with or invite to meetings appear here."}
+            actions={applied || active ? <Button size="sm" variant="outline" onClick={clear}>Clear search and filters</Button> : undefined}
           />
         ) : view === "cards" ? (
-          <div className={cn("grid gap-4", contacts.some((c) => c.nextMeetingAt) ? "sm:grid-cols-2 xl:grid-cols-3" : "sm:grid-cols-2 xl:grid-cols-3")}>
-            {contacts.map((contact) => (
-              <ContactCardView
-                key={contact.id}
-                contact={contact}
-                onStar={() => void toggleStar(contact)}
-                onArchive={() => void toggleArchive(contact)}
-              />
-            ))}
-          </div>
+          <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{result.contacts.map((person) => <Card key={person.id} person={person} />)}</ul>
         ) : (
-          <Card>
-            <CardContent className="pt-2">
-              <ul className="divide-y">
-                {contacts.map((contact) => (
-                  <ContactRowView
-                    key={contact.id}
-                    contact={contact}
-                    onStar={() => void toggleStar(contact)}
-                    onArchive={() => void toggleArchive(contact)}
-                  />
-                ))}
-              </ul>
-            </CardContent>
-          </Card>
+          <>
+            <div aria-hidden="true" className="hidden grid-cols-[minmax(0,1.5fr)_minmax(0,1.3fr)_8rem_11rem_4.5rem] gap-5 border-b px-2 pb-2 text-caption text-muted-foreground lg:grid">
+              <span>Name</span><span>Role</span><span>Last contact</span><span>Next meeting</span><span />
+            </div>
+            <ul className="divide-y">{result.contacts.map((person) => <Row key={person.id} person={person} />)}</ul>
+          </>
         )}
+        {others.length > 0 ? <Others people={others} className={result.contacts.length ? "mt-9" : "mt-4"} /> : null}
+        <Pager page={result.page} pageSize={result.pageSize} total={result.total} disabled={pending} onPage={(page) => set({ page: page === 1 ? null : String(page) })} />
       </div>
-
-      <ContactFormDialog
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        filterOptions={filterOptions}
-        onSaved={() => {
-          setCreateOpen(false);
-          router.refresh();
-          // Refetch with current filters.
-          setContacts((rows) => rows);
-          firstLoad.current = false;
-          setLoading(true);
-          const params = new URLSearchParams();
-          if (debouncedQ) params.set("q", debouncedQ);
-          if (orgId) params.set("org", orgId);
-          if (tagId) params.set("tag", tagId);
-          if (starredOnly) params.set("starred", "1");
-          if (archivedOnly) params.set("archived", "1");
-          params.set("sort", sort);
-          fetch(`/api/people?${params.toString()}`)
-            .then((r) => r.json())
-            .then((data) => {
-              if (data.ok) setContacts(data.contacts as DirectoryCard[]);
-            })
-            .finally(() => setLoading(false));
-        }}
-      />
     </div>
   );
 }
 
-/* ─── Card view ─────────────────────────────────────────────────────────── */
+const KIND: Record<PersonHit["kind"], string> = { contact: "Contact", colleague: "Colleague", connection: "Connected", guest: "In a conversation with you", shared: "Shared contact", found: "On MeetingOS" };
 
-function ContactCardView({
-  contact,
-  onStar,
-  onArchive,
-}: {
-  contact: DirectoryCard;
-  onStar: () => void;
-  onArchive: () => void;
-}) {
+/** People who match but are not in the viewer's own list. */
+function Others({ people, className }: { people: PersonHit[]; className: string }) {
   return (
-    <Card className="group transition-colors hover:border-brand-200">
-      <CardContent className="pt-5">
-        <div className="flex items-start gap-3">
-          <Link href={`/people/${contact.id}`} className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">
-            <ContactAvatar name={contact.name} token={contact.avatarToken} />
-          </Link>
-          <div className="min-w-0 flex-1">
-            <div className="flex items-start justify-between gap-2">
-              <Link
-                href={`/people/${contact.id}`}
-                className="truncate text-sm font-semibold text-foreground hover:text-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
-              >
-                {contact.name}
-              </Link>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={contact.isStarred ? `Remove ${contact.name} from favorites` : `Add ${contact.name} to favorites`}
-                  title={contact.isStarred ? "Remove from favorites" : "Add to favorites"}
-                  onClick={onStar}
-                >
-                  <Star className={cn(contact.isStarred ? "fill-amber-400 text-amber-400" : "text-muted-foreground")} aria-hidden="true" />
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={contact.archived ? `Restore ${contact.name}` : `Archive ${contact.name}`}
-                  title={contact.archived ? "Restore" : "Archive"}
-                  onClick={onArchive}
-                  className="opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
-                >
-                  {contact.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
-                </Button>
-              </div>
-            </div>
-            {contact.title || contact.organization ? (
-              <p className="truncate text-xs text-muted-foreground">
-                {contact.title || "—"}
-                {contact.organization ? ` · ${contact.organization}` : ""}
-              </p>
-            ) : null}
-            <div className="mt-2 space-y-1">
-              <p className="flex items-center gap-1.5 truncate text-xs text-subtle-foreground">
-                <Mail className="size-3 shrink-0" aria-hidden="true" />
-                {contact.emailAddress}
-              </p>
-              {contact.phone ? (
-                <p className="flex items-center gap-1.5 text-xs text-subtle-foreground">
-                  <Phone className="size-3 shrink-0" aria-hidden="true" />
-                  {contact.phone}
-                </p>
-              ) : null}
-            </div>
-            {contact.tags.length > 0 && (
-              <div className="mt-2.5 flex flex-wrap gap-1">
-                {contact.tags.slice(0, 3).map((tag) => (
-                  <TagChip key={tag.id} label={tag.label} colorToken={tag.colorToken} />
-                ))}
-              </div>
-            )}
-            <div className="mt-3 flex items-center justify-between gap-2 border-t border-border pt-2.5 text-xs text-muted-foreground">
-              <span title="Last recorded interaction">
-                {contact.lastInteractionAt ? `Last contact ${relativeDay(contact.lastInteractionAt)}` : "No interaction yet"}
+    <Section title="Not in your people yet" className={className}>
+      <ul className="divide-y">
+        {people.map((person) => (
+          <li key={person.ref} className="flex items-center gap-4 px-2 py-2.5">
+            <PersonTrigger person={person.ref} name={person.name} className="group flex min-w-0 flex-1 items-center gap-3">
+              <PersonFace name={person.name} photo={person.photo} avatarToken={person.avatarToken} userId={person.userId} size="md" />
+              <span className="min-w-0">
+                <span className="block truncate text-body font-medium text-foreground underline-offset-4 group-hover:underline">{person.name}</span>
+                <span className="block truncate text-caption text-muted-foreground">{[person.handle ? `@${person.handle}` : null, person.title, person.organization].filter(Boolean).join(", ") || person.email}</span>
               </span>
-              {contact.nextMeetingAt ? (
-                <span className="flex items-center gap-1 font-medium text-brand-700">
-                  <CalendarClock className="size-3" aria-hidden="true" />
-                  {relativeDay(contact.nextMeetingAt)}
-                </span>
-              ) : null}
-            </div>
-          </div>
-        </div>
-      </CardContent>
-    </Card>
+            </PersonTrigger>
+            <span className="shrink-0 text-[13px] text-muted-foreground">{KIND[person.kind]}</span>
+          </li>
+        ))}
+      </ul>
+    </Section>
   );
 }
 
-/* ─── List view ─────────────────────────────────────────────────────────── */
+function usePerson(person: DirectoryCard) {
+  const router = useRouter();
+  const { toast } = useToast();
+  const [starred, setStarred] = React.useState({ from: person.isStarred, value: person.isStarred });
+  // Newer data from the server replaces what was assumed here.
+  if (starred.from !== person.isStarred) setStarred({ from: person.isStarred, value: person.isStarred });
 
-function ContactRowView({
-  contact,
-  onStar,
-  onArchive,
-}: {
-  contact: DirectoryCard;
-  onStar: () => void;
-  onArchive: () => void;
-}) {
+  async function run(body: Record<string, unknown>, title: string | null, undo?: Record<string, unknown>) {
+    const result = await contactOp(person.id, body);
+    if (result.ok && title) toast({ title, variant: "success", ...(undo ? { action: { label: "Undo", onClick: () => void run(undo, null) } } : {}) });
+    if (!result.ok) toast({ title: "That didn't work", description: result.message, variant: "danger" });
+    router.refresh();
+    return result.ok;
+  }
+  return {
+    starred: starred.value,
+    star: async () => {
+      const value = !starred.value;
+      setStarred({ from: person.isStarred, value });
+      if (!(await run({ op: "star", value }, null))) setStarred({ from: person.isStarred, value: !value });
+    },
+    archive: () => void run({ op: "archive", value: !person.archived }, `${person.name} ${person.archived ? "restored" : "archived"}`, { op: "archive", value: person.archived }),
+  };
+}
+
+function PersonActions({ person }: { person: DirectoryCard }) {
+  const router = useRouter();
+  const { starred, star, archive } = usePerson(person);
   return (
-    <li className="group flex items-center gap-3 py-3">
-      <Link href={`/people/${contact.id}`} className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60">
-        <ContactAvatar name={contact.name} token={contact.avatarToken} size="sm" />
-      </Link>
-      <div className="min-w-0 flex-1">
-        <Link
-          href={`/people/${contact.id}`}
-          className="truncate text-sm font-medium text-foreground hover:text-brand-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
-        >
-          {contact.name}
-        </Link>
-        <p className="truncate text-xs text-subtle-foreground">
-          {contact.emailAddress}
-          {contact.organization ? ` · ${contact.organization}` : ""}
-          {contact.title ? ` · ${contact.title}` : ""}
-        </p>
-      </div>
-      {contact.tags.length > 0 && (
-        <div className="hidden shrink-0 gap-1 md:flex">
-          {contact.tags.slice(0, 2).map((tag) => (
-            <TagChip key={tag.id} label={tag.label} colorToken={tag.colorToken} />
-          ))}
-        </div>
-      )}
-      <div className="shrink-0 text-right text-xs text-muted-foreground">
-        {contact.lastInteractionAt ? <p>{relativeDay(contact.lastInteractionAt)}</p> : <p>—</p>}
-        {contact.nextMeetingAt ? <p className="text-brand-700">Next: {relativeDay(contact.nextMeetingAt)}</p> : null}
-      </div>
-      <div className="flex shrink-0 items-center gap-0.5">
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={contact.isStarred ? `Remove ${contact.name} from favorites` : `Add ${contact.name} to favorites`}
-          onClick={onStar}
-        >
-          <Star className={cn(contact.isStarred ? "fill-amber-400 text-amber-400" : "text-muted-foreground")} aria-hidden="true" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          aria-label={contact.archived ? `Restore ${contact.name}` : `Archive ${contact.name}`}
-          onClick={onArchive}
-          className="opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
-        >
-          {contact.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
-        </Button>
-      </div>
+    <span className="flex shrink-0 items-center justify-end gap-0.5">
+      <Button size="icon-xs" variant="ghost" aria-pressed={starred} aria-label={`${starred ? "Remove" : "Add"} ${person.name} ${starred ? "from" : "to"} favorites`} onClick={() => void star()}>
+        <Star aria-hidden="true" className={cn(starred && "fill-warning-500 text-warning-500")} />
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button size="icon-xs" variant="ghost" aria-label={`Actions for ${person.name}`}><MoreHorizontal aria-hidden="true" /></Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuItem onSelect={() => router.push(composeHref(person.emailAddress))}><Mail aria-hidden="true" /> Send message</DropdownMenuItem>
+          <DropdownMenuItem onSelect={() => router.push(scheduleHref(person))}><CalendarPlus aria-hidden="true" /> Schedule meeting</DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={archive}>{person.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />} {person.archived ? "Restore" : "Archive"}</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </span>
+  );
+}
+
+const Tags = ({ person, max }: { person: DirectoryCard; max: number }) =>
+  person.tags.length === 0 ? null : (
+    <span className="flex min-w-0 flex-wrap gap-1">
+      {person.tags.slice(0, max).map((tag) => <TagChip key={tag.id} label={tag.label} colorToken={tag.colorToken} />)}
+      {person.tags.length > max ? <span className="text-2xs leading-5 text-muted-foreground">+{person.tags.length - max}</span> : null}
+    </span>
+  );
+
+/** The whole row opens the profile; the controls sit above that link. */
+const cover = "after:absolute after:inset-0 after:rounded-lg";
+
+function Row({ person }: { person: DirectoryCard }) {
+  return (
+    <li className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-5 gap-y-1 px-2 py-2.5 transition-colors hover:bg-surface lg:grid-cols-[minmax(0,1.5fr)_minmax(0,1.3fr)_8rem_11rem_4.5rem]">
+      <span className="flex min-w-0 items-center gap-3">
+        <PersonMark name={person.name} token={person.avatarToken} />
+        <span className="min-w-0">
+          <Link href={`/people/${person.id}`} className={cn("block truncate text-body", linkClass, cover)}>{person.name}</Link>
+          <span className="block truncate text-caption text-muted-foreground">
+            <span className="lg:hidden">{person.organization ?? person.emailAddress}</span>
+            <span className="hidden lg:inline">{person.emailAddress}</span>
+          </span>
+        </span>
+      </span>
+      <span className="hidden min-w-0 lg:block">
+        <span className="block truncate text-[13px] text-foreground">{[person.title, person.organization].filter(Boolean).join(", ")}</span>
+        <Tags person={person} max={2} />
+      </span>
+      <span className="hidden text-[13px] text-muted-foreground lg:block">{person.lastInteractionAt ? <Day iso={person.lastInteractionAt} /> : "None yet"}</span>
+      <span className="hidden min-w-0 text-[13px] text-muted-foreground lg:block">
+        {person.nextMeeting ? <Link href={person.nextMeeting.href} title={person.nextMeeting.title} className={cn("relative z-10 block truncate", linkClass)}><Day iso={person.nextMeeting.startUtc} time /></Link> : null}
+      </span>
+      <span className="relative z-10"><PersonActions person={person} /></span>
     </li>
   );
 }
 
-/* ─── Duplicate banner dialog (lightweight pointer to the full review) ──── */
-
-function DuplicateBannerDialog({
-  open,
-  onOpenChange,
-  onResolved,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onResolved: () => void;
-}) {
-  const [suggestions, setSuggestions] = React.useState<
-    { key: string; reason: string; contacts: { id: string; name: string; emailAddress: string }[] }[]
-  >([]);
-  const [busy, setBusy] = React.useState(false);
-
-  React.useEffect(() => {
-    if (!open) return;
-    fetch("/api/people/merge")
-      .then((r) => r.json())
-      .then((data) => {
-        if (data.ok) setSuggestions(data.suggestions);
-      })
-      .catch(() => undefined);
-  }, [open]);
-
-  async function merge(survivorId: string, mergedId: string) {
-    setBusy(true);
-    try {
-      const response = await fetch("/api/people/merge", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "execute", survivorId, mergedId }),
-      });
-      const data = await response.json();
-      if (data.ok) {
-        onResolved();
-        setSuggestions((rows) =>
-          rows
-            .map((row) => ({ ...row, contacts: row.contacts.filter((c) => c.id !== mergedId) }))
-            .filter((row) => row.contacts.length >= 2),
-        );
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
-
+function Card({ person }: { person: DirectoryCard }) {
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-lg">
-        <DialogHeader>
-          <DialogTitle>Possible duplicates</DialogTitle>
-          <DialogDescription>
-            Contacts with matching names. Merging is manual and reversible — nothing merges automatically.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-3">
-          {suggestions.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No suggestions right now.</p>
-          ) : (
-            suggestions.map((suggestion) => (
-              <div key={suggestion.key} className="rounded-lg border bg-surface p-3">
-                <p className="text-xs font-medium text-muted-foreground">{suggestion.reason}</p>
-                <ul className="mt-2 space-y-2">
-                  {suggestion.contacts.map((contact) => (
-                    <li key={contact.id} className="flex items-center gap-2 text-sm">
-                      <ContactAvatar name={contact.name} size="sm" />
-                      <span className="min-w-0 flex-1 truncate">
-                        <span className="font-medium">{contact.name}</span>
-                        <span className="block truncate text-xs text-subtle-foreground">{contact.emailAddress}</span>
-                      </span>
-                      {suggestion.contacts
-                        .filter((other) => other.id !== contact.id)
-                        .map((other) => (
-                          <Button
-                            key={other.id}
-                            variant="outline"
-                            size="sm"
-                            disabled={busy}
-                            onClick={() => void merge(contact.id, other.id)}
-                            title={`Merge ${other.name} into ${contact.name}`}
-                          >
-                            Merge into this
-                          </Button>
-                        ))}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ))
-          )}
-          <p className="text-xs text-subtle-foreground">
-            For a side-by-side comparison before merging, open the Duplicates tab under All People → Review duplicates.
-          </p>
+    <li className="relative flex min-w-0 flex-col gap-3 rounded-xl border bg-background p-4 transition-colors hover:border-border-strong">
+      <div className="flex items-start gap-3">
+        <PersonMark name={person.name} token={person.avatarToken} size="lg" />
+        <div className="min-w-0 flex-1">
+          <Link href={`/people/${person.id}`} className={cn("block truncate text-body", linkClass, cover, "after:rounded-xl")}>{person.name}</Link>
+          <p className="truncate text-[13px] text-muted-foreground">{[person.title, person.organization].filter(Boolean).join(", ") || "No role recorded"}</p>
         </div>
-      </DialogContent>
-    </Dialog>
+        <span className="relative z-10 -mr-1.5 -mt-1"><PersonActions person={person} /></span>
+      </div>
+      <div className="min-w-0 space-y-0.5 text-[13px] text-muted-foreground">
+        <p className="truncate">{person.emailAddress}</p>
+        {person.phone ? <p className="truncate">{person.phone}</p> : null}
+      </div>
+      <Tags person={person} max={3} />
+      <dl className="mt-auto grid grid-cols-2 gap-3 border-t pt-3 text-caption">
+        <div className="min-w-0"><dt className="text-muted-foreground">Last contact</dt><dd className="truncate text-foreground">{person.lastInteractionAt ? <Day iso={person.lastInteractionAt} /> : "None yet"}</dd></div>
+        <div className="min-w-0"><dt className="text-muted-foreground">Next meeting</dt><dd className="truncate text-foreground">{person.nextMeeting ? <Day iso={person.nextMeeting.startUtc} /> : "None planned"}</dd></div>
+      </dl>
+    </li>
   );
 }

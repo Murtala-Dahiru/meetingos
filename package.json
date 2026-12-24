@@ -2,27 +2,29 @@
   "name": "meetingos",
   "version": "0.1.0",
   "private": true,
-  "description": "MeetingOS — the AI-native professional communication and meeting operating system. Phase 1: product foundation.",
+  "description": "MeetingOS: chat, video meetings, scheduling, people and meeting records in one workspace.",
   "scripts": {
+    "predev": "node scripts/copy-whiteboard-fonts.mjs",
     "dev": "next dev",
+    "prebuild": "prisma generate && node scripts/copy-whiteboard-fonts.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:pure": "vitest run --config vitest.pure.config.ts",
+    "test:watch": "vitest",
+    "check:secrets": "node scripts/check-secrets.mjs",
+    "check:audit": "node scripts/check-audit.mjs"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "^0.18.1",
-    "@livekit/components-react": "^2.9.25",
-    "@livekit/components-styles": "^1.2.0",
     "@prisma/client": "^6.19.3",
     "@radix-ui/react-accordion": "^1.3.1",
     "@radix-ui/react-avatar": "^1.3.1",
     "@radix-ui/react-checkbox": "^1.4.1",
     "@radix-ui/react-dialog": "^1.3.1",
     "@radix-ui/react-dropdown-menu": "^2.2.1",
-    "@radix-ui/react-label": "^2.1.17",
     "@radix-ui/react-popover": "^1.3.1",
     "@radix-ui/react-radio-group": "^1.5.1",
     "@radix-ui/react-select": "^2.4.1",
@@ -45,6 +47,7 @@
     "sanitize-html": "^2.18.2",
     "server-only": "^0.0.1",
     "tailwind-merge": "^3.7.0",
+    "web-push": "^4.0.0",
     "z-ai-web-dev-sdk": "^0.0.18",
     "zod": "^4.6.7"
   },
@@ -61,5 +64,19 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
     "vitest": "^5.1.0"
+  },
+  "overrides": {
+    "lodash-es": "^4.18.1",
+    "katex": "^0.19.1",
+    "effect": "^3.22.6",
+    "@excalidraw/excalidraw": {
+      "nanoid": "^3.3.20"
+    },
+    "@excalidraw/mermaid-to-excalidraw": {
+      "nanoid": "^5.1.16"
+    }
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

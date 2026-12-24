@@ -23,115 +23,58 @@ export interface IndexResult {
   skippedExcluded: number;
 }
 
-/** Upsert one doc (preserving user "excluded" status). */
-async function upsertDoc(ownerId: string, doc: SourceDoc, result: IndexResult): Promise<void> {
-  const existing = await prisma.aiMemoryDoc.findUnique({
-    where: { ownerId_sourceType_sourceId: { ownerId, sourceType: doc.sourceType, sourceId: doc.sourceId } },
-    select: { id: true, status: true, contentHash: true },
-  });
-  if (existing?.status === "excluded") {
-    result.skippedExcluded++;
-    return;
-  }
-  if (existing && existing.contentHash === doc.contentHash) {
-    result.unchanged++;
-    // Still refresh indexedAt so staleness detection stays honest.
-    await prisma.aiMemoryDoc.update({
-      where: { id: existing.id },
-      data: { indexedAt: new Date(), sourceUpdatedAt: doc.sourceUpdatedAt, status: "ok" },
-    });
-    return;
-  }
-  await prisma.aiMemoryDoc.upsert({
-    where: { ownerId_sourceType_sourceId: { ownerId, sourceType: doc.sourceType, sourceId: doc.sourceId } },
-    create: {
-      ownerId,
-      sourceType: doc.sourceType,
-      sourceId: doc.sourceId,
-      meetingRecordId: doc.meetingRecordId,
-      title: doc.title,
-      excerpt: doc.excerpt,
-      searchText: doc.searchText,
-      metaJson: JSON.stringify(doc.meta),
-      contentHash: doc.contentHash,
-      status: "ok",
-      sourceUpdatedAt: doc.sourceUpdatedAt,
-      indexedAt: new Date(),
-    },
-    update: {
-      meetingRecordId: doc.meetingRecordId,
-      title: doc.title,
-      excerpt: doc.excerpt,
-      searchText: doc.searchText,
-      metaJson: JSON.stringify(doc.meta),
-      contentHash: doc.contentHash,
-      status: "ok",
-      sourceUpdatedAt: doc.sourceUpdatedAt,
-      indexedAt: new Date(),
-    },
-  });
-  result.indexed++;
-}
+const rowOf = (doc: SourceDoc) => ({
+  meetingRecordId: doc.meetingRecordId,
+  title: doc.title,
+  excerpt: doc.excerpt,
+  searchText: doc.searchText,
+  metaJson: JSON.stringify(doc.meta),
+  contentHash: doc.contentHash,
+  status: "ok",
+  sourceUpdatedAt: doc.sourceUpdatedAt,
+});
 
-/** Remove rows whose source disappeared (deletion sync), per source type. */
-async function deleteOrphans(ownerId: string, docs: SourceDoc[], result: IndexResult): Promise<void> {
-  const byType = new Map<string, Set<string>>();
-  for (const d of docs) {
-    if (!byType.has(d.sourceType)) byType.set(d.sourceType, new Set());
-    byType.get(d.sourceType)!.add(d.sourceId);
-  }
-  const existing = await prisma.aiMemoryDoc.findMany({
-    where: { ownerId },
-    select: { id: true, sourceType: true, sourceId: true, status: true },
-  });
-  const orphans = existing.filter(
-    (row) => !byType.get(row.sourceType)?.has(row.sourceId),
-  );
-  for (const row of orphans) {
-    // "excluded" rows are user decisions, not enumeration state. If the source
-    // itself is gone the exclusion is moot — delete it too.
-    await prisma.aiMemoryDoc.delete({ where: { id: row.id } }).catch(() => {});
-    result.deleted++;
-  }
+/**
+ * Brings the rows `where` selects in line with `docs`, reading them once and
+ * writing only what differs. "excluded" rows are the person's decision: they
+ * stay as they are until their source is gone, which makes them moot.
+ */
+async function applyDocs(ownerId: string, where: { meetingRecordId?: string }, docs: SourceDoc[]): Promise<IndexResult> {
+  const now = new Date();
+  const keyOf = (row: { sourceType: string; sourceId: string }) => `${row.sourceType}:${row.sourceId}`;
+  const wanted = new Map(docs.map((doc) => [keyOf(doc), doc]));
+  const known = await prisma.aiMemoryDoc.findMany({ where: { ownerId, ...where }, select: { id: true, sourceType: true, sourceId: true, status: true, contentHash: true } });
+  const existing = new Map(known.map((row) => [keyOf(row), row]));
+
+  const orphans = known.filter((row) => !wanted.has(keyOf(row)));
+  const fresh = [...wanted].filter(([key]) => !existing.has(key)).map(([, doc]) => doc);
+  const excluded = known.filter((row) => row.status === "excluded" && wanted.has(keyOf(row)));
+  const changed = known.filter((row) => row.status !== "excluded" && wanted.has(keyOf(row)) && wanted.get(keyOf(row))!.contentHash !== row.contentHash);
+
+  await prisma.aiMemoryDoc.deleteMany({ where: { ownerId, id: { in: orphans.map((row) => row.id) } } });
+  // Somebody else's run may have made the same rows meanwhile.
+  if (fresh.length > 0) await prisma.aiMemoryDoc.createMany({ data: fresh.map((doc) => ({ ownerId, sourceType: doc.sourceType, sourceId: doc.sourceId, ...rowOf(doc), indexedAt: now })), skipDuplicates: true });
+  for (const row of changed) await prisma.aiMemoryDoc.updateMany({ where: { id: row.id, status: { not: "excluded" } }, data: { ...rowOf(wanted.get(keyOf(row))!), indexedAt: now } });
+  // Says when they were last looked at, so that a stale index shows.
+  await prisma.aiMemoryDoc.updateMany({ where: { ownerId, ...where, status: "ok", indexedAt: { lt: now } }, data: { indexedAt: now } });
+
+  const written = fresh.length + changed.length;
+  return { indexed: written, unchanged: wanted.size - written - excluded.length, deleted: orphans.length, skippedExcluded: excluded.length };
 }
 
 export async function reindexUser(user: { id: string; email: string }): Promise<IndexResult> {
-  const result: IndexResult = { indexed: 0, unchanged: 0, deleted: 0, skippedExcluded: 0 };
-  const docs = await enumerateUserSources(user);
-  for (const doc of docs) {
-    await upsertDoc(user.id, doc, result);
-  }
-  await deleteOrphans(user.id, docs, result);
-  return result;
+  return applyDocs(user.id, {}, await enumerateUserSources(user));
 }
 
-export async function reindexMeetingForUser(
-  user: { id: string; email: string },
-  meetingRecordId: string,
-): Promise<IndexResult> {
-  const result: IndexResult = { indexed: 0, unchanged: 0, deleted: 0, skippedExcluded: 0 };
-  const docs = await enumerateMeetingSourcesForUser(user, meetingRecordId);
-  for (const doc of docs) {
-    await upsertDoc(user.id, doc, result);
-  }
-  // Deletion sync scoped to this meeting's docs (other sources untouched).
-  const existing = await prisma.aiMemoryDoc.findMany({
-    where: { ownerId: user.id, meetingRecordId },
-    select: { id: true, sourceType: true, sourceId: true },
-  });
-  const live = new Set(docs.map((d) => `${d.sourceType}:${d.sourceId}`));
-  for (const row of existing) {
-    if (!live.has(`${row.sourceType}:${row.sourceId}`)) {
-      await prisma.aiMemoryDoc.delete({ where: { id: row.id } }).catch(() => {});
-      result.deleted++;
-    }
-  }
-  return result;
+export async function reindexMeetingForUser(user: { id: string; email: string }, meetingRecordId: string): Promise<IndexResult> {
+  return applyDocs(user.id, { meetingRecordId }, await enumerateMeetingSourcesForUser(user, meetingRecordId));
 }
 
 /* ─── Durable job queue ────────────────────────────────────────────────────── */
 
 const MAX_ATTEMPTS = 3;
+/** A run takes seconds. One that began this long ago belonged to a server that stopped. */
+const ABANDONED_MS = 10 * 60_000;
 
 /** Enqueue an indexing job (deduped: one pending job per owner+kind+param). */
 export async function enqueueIndexJob(
@@ -140,7 +83,7 @@ export async function enqueueIndexJob(
   paramId?: string,
 ): Promise<void> {
   const pending = await prisma.aiIndexJob.findFirst({
-    where: { ownerId, kind, paramId: paramId ?? null, status: { in: ["pending", "running"] } },
+    where: { ownerId, kind, paramId: paramId ?? null, OR: [{ status: "pending" }, { status: "running", updatedAt: { gte: new Date(Date.now() - ABANDONED_MS) } }] },
   });
   if (pending) return;
   await prisma.aiIndexJob.create({ data: { ownerId, kind, paramId: paramId ?? null } });
@@ -151,6 +94,12 @@ export async function drainIndexJobs(limit: number, userId?: string): Promise<{ 
   let processed = 0;
   let failed = 0;
 
+  // Without this, one crash would keep somebody's memory from ever being updated again.
+  await prisma.aiIndexJob.updateMany({
+    where: { status: "running", updatedAt: { lt: new Date(Date.now() - ABANDONED_MS) }, ...(userId ? { ownerId: userId } : {}) },
+    data: { status: "pending" },
+  });
+
   for (let i = 0; i < limit; i++) {
     const job = await prisma.aiIndexJob.findFirst({
       where: { status: "pending", ...(userId ? { ownerId: userId } : {}) },
@@ -158,7 +107,9 @@ export async function drainIndexJobs(limit: number, userId?: string): Promise<{ 
     });
     if (!job) break;
 
-    await prisma.aiIndexJob.update({ where: { id: job.id }, data: { status: "running" } });
+    // Two requests may have picked the same job; only one gets it.
+    const claimed = await prisma.aiIndexJob.updateMany({ where: { id: job.id, status: "pending" }, data: { status: "running" } });
+    if (claimed.count === 0) continue;
 
     try {
       const owner = await prisma.user.findUnique({ where: { id: job.ownerId } });

@@ -1,54 +1,44 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import {
-  resolveWorkspaceViewer,
-  resolveWorkspaceAccess,
-  WorkspaceAccessError,
-} from "@/lib/server/meetings/workspace-access";
+import { rateLimit } from "@/lib/server/rate-limit";
+import { resolveWorkspaceAccess, resolveWorkspaceViewer, workspaceErrorResponse } from "@/lib/server/meetings/workspace-access";
 import { publishWorkspaceEvent } from "@/lib/server/meetings/workspace-bus";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import type { WorkspacePermissions } from "@/lib/workspace/protocol";
 
-/**
- * Ephemeral canvas presence relay — participant cursors and viewports.
- * Nothing is persisted; the payload is relayed over SSE only. Rate limited
- * well above the client's 8/s throttle.
- */
+const coordinate = z.number().finite().min(-1e7).max(1e7);
 const bodySchema = z.object({
-  x: z.number(),
-  y: z.number(),
-  scrollX: z.number().optional(),
-  scrollY: z.number().optional(),
+  x: coordinate,
+  y: coordinate,
+  scrollX: coordinate.optional(),
+  scrollY: coordinate.optional(),
   zoom: z.number().positive().max(40).optional(),
-  selectedIds: z.array(z.string().max(64)).max(50).optional(),
 });
 
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  const { id: meetingRecordId } = await params;
-  const limit = rateLimit(`workspace-cursor:${clientIp(request)}`, 1200, 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json({ ok: false, code: "rate-limited" }, { status: 429 });
-  }
-  const parsed = bodySchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, code: "invalid" }, { status: 400 });
-  }
+// Pointers move many times a second. The right to be here is looked up once
+// and kept briefly; a cursor shows nothing that needs a stricter check.
+const KEEP_MS = 10_000;
+const known = new Map<string, { until: number; permissions: WorkspacePermissions }>();
+
+/** POST — where the caller points on the whiteboard. Passed on, never stored. */
+export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
+    const { id } = await params;
     const viewer = await resolveWorkspaceViewer();
-    const permissions = await resolveWorkspaceAccess(meetingRecordId, viewer);
-    publishWorkspaceEvent(meetingRecordId, {
-      kind: "presence",
-      actorId: permissions.actorId,
-      actorName: permissions.actorName,
-      presence: { type: "cursor", ...parsed.data },
-    });
+    const key = `${id}:${viewer.userId ?? viewer.guestKey ?? "-"}`;
+    const now = Date.now();
+    let entry = known.get(key);
+    if (!entry || entry.until < now) {
+      entry = { until: now + KEEP_MS, permissions: await resolveWorkspaceAccess(id, viewer) };
+      if (known.size > 2000) for (const [old, value] of known) if (value.until < now) known.delete(old);
+      known.set(key, entry);
+    }
+    const { actorId, actorName } = entry.permissions;
+    if (!rateLimit(`workspace-cursor:${actorId}`, 900, 60_000).allowed) return NextResponse.json({ ok: false }, { status: 429 });
+    const parsed = bodySchema.safeParse(await request.json().catch(() => null));
+    if (!parsed.success) return NextResponse.json({ ok: false, code: "invalid" }, { status: 400 });
+    publishWorkspaceEvent(id, { kind: "presence", actorId, actorName, presence: { type: "cursor", ...parsed.data } });
     return NextResponse.json({ ok: true });
   } catch (error) {
-    if (error instanceof WorkspaceAccessError) {
-      return NextResponse.json({ ok: false, code: error.code }, { status: 403 });
-    }
-    return NextResponse.json({ ok: false }, { status: 500 });
+    return workspaceErrorResponse(error);
   }
 }

@@ -1,27 +1,24 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/server/session";
-import { rateLimit } from "@/lib/server/rate-limit";
-import { createOrganization, listOrganizations } from "@/lib/server/people/organizations";
+import { readBody, reply, signedIn } from "@/lib/server/people/http";
 import { organizationCreateSchema } from "@/lib/server/people/model";
+import { createOrganization, listOrganizations } from "@/lib/server/people/organizations";
 
-/** Contact organizations: GET the user's directory, POST create one. */
-export async function GET() {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const organizations = await listOrganizations(user.id);
-  return NextResponse.json({ ok: true, organizations });
+export async function GET(request: Request) {
+  const { user, denied } = await signedIn("people-list", 120);
+  if (denied) return denied;
+  const query = new URL(request.url).searchParams;
+  const result = await listOrganizations(user.id, {
+    q: query.get("q"),
+    tagId: query.get("tag"),
+    archived: query.get("archived") === "1",
+    page: Number.parseInt(query.get("page") ?? "1", 10) || 1,
+  });
+  return NextResponse.json({ ok: true, ...result });
 }
 
 export async function POST(request: Request) {
-  const user = await getSessionUser();
-  if (!user) return NextResponse.json({ ok: false, message: "Sign in." }, { status: 401 });
-  const limit = rateLimit(`people-write:${user.id}`, 40, 60_000);
-  if (!limit.allowed) return NextResponse.json({ ok: false, message: "Too many requests." }, { status: 429 });
-  const parsed = organizationCreateSchema.safeParse(await request.json().catch(() => null));
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, message: parsed.error.issues[0]?.message ?? "Invalid organization." }, { status: 400 });
-  }
-  const result = await createOrganization(user.id, parsed.data);
-  if (!result.ok) return NextResponse.json(result, { status: result.code === "conflict" ? 409 : 400 });
-  return NextResponse.json({ ok: true, organizationId: result.id });
+  const { user, denied } = await signedIn("people-write", 40);
+  if (denied) return denied;
+  const body = await readBody(request, organizationCreateSchema);
+  return body.denied ?? reply(await createOrganization(user.id, body.data));
 }

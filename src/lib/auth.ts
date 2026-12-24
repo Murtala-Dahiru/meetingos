@@ -16,6 +16,8 @@ export interface SignUpInput {
   name: string;
   email: string;
   password: string;
+  /** Where to go once the address is confirmed. */
+  next?: string;
 }
 
 export interface ResetPasswordInput {
@@ -37,13 +39,16 @@ export type AuthResult<T = undefined> =
   | { ok: false; code: AuthErrorCode | (string & {}); message: string };
 
 export interface AuthGateway {
-  signIn(input: SignInInput): Promise<AuthResult>;
+  /** `setup`: this account was created but never set up. */
+  signIn(input: SignInInput): Promise<AuthResult<{ setup?: boolean; startPage?: string }>>;
+  /** The two-step code, after signIn answered "mfa-required". */
+  answerCode(code: string): Promise<AuthResult<{ setup?: boolean; startPage?: string }>>;
   /** Demo Mode entry — env-gated server-side, isolated sample data only. */
   demoSignIn(): Promise<AuthResult>;
   signUp(input: SignUpInput): Promise<AuthResult>;
   requestPasswordReset(email: string): Promise<AuthResult>;
   resetPassword(input: ResetPasswordInput): Promise<AuthResult>;
-  resendVerification(email: string): Promise<AuthResult>;
+  resendVerification(email: string, next?: string): Promise<AuthResult>;
 }
 
 async function post<T>(path: string, body: unknown): Promise<AuthResult<T>> {
@@ -77,6 +82,9 @@ export const authGateway: AuthGateway = {
   signIn(input) {
     return post("/api/auth/sign-in", input);
   },
+  answerCode(code) {
+    return post("/api/auth/mfa", { code });
+  },
   demoSignIn() {
     return post("/api/auth/demo-sign-in", {});
   },
@@ -89,7 +97,7 @@ export const authGateway: AuthGateway = {
   resetPassword(input) {
     return post("/api/auth/reset-password", input);
   },
-  resendVerification(email) {
-    return post("/api/auth/resend-verification", { email });
+  resendVerification(email, next) {
+    return post("/api/auth/resend-verification", { email, next });
   },
 };

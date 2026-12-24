@@ -1,87 +1,52 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { cancelBooking, getBookingByToken, getBookingSlots, rescheduleBooking } from "@/lib/server/booking/service";
+import { prisma } from "@/lib/server/db";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
-import {
-      cancelBooking,
-      getBookingByToken,
-      getBookingSlots,
-      rescheduleBooking,
-    } from "@/lib/server/booking/service";
-    import { prisma } from "@/lib/server/db";
+import { sharedRateLimit } from "@/lib/server/shared-rate-limit";
 
 /**
- * Booking self-service: guests manage their reservation with the expiring
- * token from their confirmation email. Actions: view, reschedule, cancel.
+ * What a guest can do with the link from their confirmation: see open times,
+ * reschedule, cancel. The token travels in the body so it stays out of logs.
  */
 
+const token = z.string().min(20).max(80);
 const schema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("reschedule"), token: z.string().min(20).max(80), slotStartUtc: z.string().datetime(), slotEndUtc: z.string().datetime() }),
-  z.object({ action: z.literal("cancel"), token: z.string().min(20).max(80) }),
+  z.object({ action: z.literal("slots"), token }),
+  z.object({ action: z.literal("reschedule"), token, slotStartUtc: z.string().datetime(), slotEndUtc: z.string().datetime(), timeZone: z.string().max(60).optional() }),
+  z.object({ action: z.literal("cancel"), token }),
 ]);
 
+const reply = (body: object, status = 200) => NextResponse.json(body, { status, headers: { "Cache-Control": "no-store" } });
+
 export async function POST(request: Request) {
-  const ip = clientIp(request);
-  const limit = rateLimit(`book-manage:${ip}`, 12, 10 * 60_000);
-  if (!limit.allowed) {
-    return NextResponse.json({ ok: false, message: "Too many requests — try again shortly." }, { status: 429 });
+  const key = `book-manage:${clientIp(request)}`;
+  if (!rateLimit(key, 30, 10 * 60_000).allowed || !(await sharedRateLimit(key, 60, 10 * 60_000))) {
+    return reply({ ok: false, message: "Too many requests. Try again in a few minutes." }, 429);
+  }
+  const parsed = schema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return reply({ ok: false, message: "Invalid request." }, 400);
+  const input = parsed.data;
+
+  if (input.action === "cancel") {
+    const result = await cancelBooking(input.token);
+    return reply(result, result.ok ? 200 : 409);
+  }
+  if (input.action === "reschedule") {
+    const result = await rescheduleBooking(input.token, input.slotStartUtc, input.slotEndUtc, input.timeZone);
+    return reply(result, result.ok ? 200 : 409);
   }
 
-  let payload: unknown;
-  try {
-    payload = await request.json();
-  } catch {
-    return NextResponse.json({ ok: false, message: "Invalid request body." }, { status: 400 });
-  }
-  const parsed = schema.safeParse(payload);
-  if (!parsed.success) {
-    return NextResponse.json({ ok: false, message: "Invalid request." }, { status: 400 });
-  }
-
-  if (parsed.data.action === "cancel") {
-    const result = await cancelBooking(parsed.data.token);
-    return NextResponse.json(result, { status: result.ok ? 200 : 409 });
-  }
-
-  const result = await rescheduleBooking(parsed.data.token, parsed.data.slotStartUtc, parsed.data.slotEndUtc);
-  return NextResponse.json(result, { status: result.ok ? 200 : 409 });
-}
-
-/** Booking details for the manage page (also used to fetch fresh slots). */
-export async function GET(request: Request) {
-  const url = new URL(request.url);
-  const token = url.searchParams.get("token") ?? "";
-  const type = url.searchParams.get("type");
-  if (!token) return NextResponse.json({ ok: false, message: "Missing token." }, { status: 400 });
-
-  const context = await getBookingByToken(token);
-  if (!context) {
-    return NextResponse.json({ ok: false, message: "This link is invalid or has expired." }, { status: 404 });
-  }
-
-  let slots: Awaited<ReturnType<typeof getBookingSlots>> | null = null;
-  if (type && context.booking.status === "confirmed") {
-    const preference = await prisma.schedulingPreference.findUnique({
-      where: { userId: context.booking.organizerUserId },
-      select: { bookingSlug: true },
-    });
-    if (preference) {
-      slots = await getBookingSlots(preference.bookingSlug, context.meetingType.slug, 14);
-    }
-  }
-
-  return NextResponse.json({
-    ok: true,
-    booking: {
-      meetingTypeName: context.meetingType.name,
-      status: context.booking.status,
-      startUtc: context.booking.eventStartUtc.toISOString(),
-      durationMinutes: context.meetingType.durationMinutes,
-      location: context.meetingType.location,
-      organizerTimeZone: context.event.timeZone,
-      guestName: context.booking.guestName,
-      cancelNoticeMinutes: context.meetingType.cancelNoticeMinutes,
-      rescheduleNoticeMinutes: context.meetingType.rescheduleNoticeMinutes,
-    },
-    slots: slots?.ok ? slots.data : null,
+  const context = await getBookingByToken(input.token);
+  if (!context || !["confirmed", "pending"].includes(context.booking.status)) return reply({ ok: false, message: "This booking can't be changed any more." }, 404);
+  const preference = await prisma.schedulingPreference.findUnique({
+    where: { userId: context.booking.organizerUserId },
+    select: { bookingSlug: true },
   });
+  if (!preference) return reply({ ok: false, message: "This booking can't be changed any more." }, 404);
+  // The booking being moved must not block the times around itself.
+  const result = await getBookingSlots(preference.bookingSlug, context.meetingType.slug, 120, {
+    replacing: { bookingId: context.booking.id, eventId: context.booking.eventId },
+  });
+  return result.ok ? reply({ ok: true, days: result.data.days }) : reply({ ok: false, message: result.message }, 404);
 }

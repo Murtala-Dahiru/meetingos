@@ -1,15 +1,14 @@
+import type { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/server/db";
-import { organizedMeetingsWhere } from "@/lib/server/tenant";
-import type { ContactSort } from "./model";
-import { labelKey } from "./model";
+import { emailsOf, visibleMeetingsWhere, type Viewer } from "./access";
+import { countDuplicateSuggestions } from "./duplicates";
+import { followUpInclude, followUpView, type FollowUpView } from "./followups";
+import { labelKey, literal, type ContactSort } from "./model";
+import { contactsByEmail, upcomingMeetings, type UpcomingMeeting } from "./upcoming";
 
 /**
- * People directory + overview queries (Phase 8, Parts 2–3).
- *
- * Every query scopes by userId first. Directory search covers name, email,
- * organization, title and tag labels — all values the user already owns.
- * Card enrichment (next meeting, affiliation) is batched: one query per
- * facet, never per-contact.
+ * The directory and the overview. Always one user's own contacts. What cards
+ * show beyond the contact itself is fetched once per page, not per card.
  */
 
 export interface DirectoryFilters {
@@ -19,7 +18,14 @@ export interface DirectoryFilters {
   starred?: boolean;
   archived?: boolean;
   sort?: ContactSort;
+  page?: number;
   take?: number;
+}
+
+export interface TagView {
+  id: string;
+  label: string;
+  colorToken: string;
 }
 
 export interface DirectoryCard {
@@ -37,356 +43,234 @@ export interface DirectoryCard {
   source: string;
   lastInteractionAt: string | null;
   createdAt: string;
-  tags: { id: string; label: string; colorToken: string }[];
-  nextMeetingAt: string | null;
-  nextMeetingTitle: string | null;
+  tags: TagView[];
+  nextMeeting: { title: string; startUtc: string; href: string } | null;
 }
 
-export async function listDirectory(userId: string, filters: DirectoryFilters): Promise<DirectoryCard[]> {
-  const take = Math.min(filters.take ?? 60, 200);
-  const term = filters.q?.trim().toLowerCase() ?? "";
+export interface DirectoryPage {
+  contacts: DirectoryCard[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
 
-  const contacts = await prisma.contact.findMany({
-    where: {
-      userId,
-      mergedIntoId: null,
-      archivedAt: filters.archived ? { not: null } : null,
-      ...(filters.starred ? { isStarred: true } : {}),
-      ...(filters.organizationId
-        ? { affiliations: { some: { organizationId: filters.organizationId } } }
-        : {}),
-      ...(filters.tagId ? { tagAssignments: { some: { tagId: filters.tagId } } } : {}),
-      ...(term
-        ? {
-            OR: [
-              { name: { contains: term, mode: "insensitive" } },
-              { emailAddress: { contains: term, mode: "insensitive" } },
-              { organization: { contains: term, mode: "insensitive" } },
-              { title: { contains: term, mode: "insensitive" } },
-              { identities: { some: { value: { contains: term, mode: "insensitive" } } } },
-              { tagAssignments: { some: { tag: { labelKey: { contains: term, mode: "insensitive" } } } } },
-            ],
-          }
-        : {}),
-    },
-    orderBy: [
-      ...(filters.sort === "name" ? [{ name: "asc" as const }] : []),
-      ...(filters.sort === "added" ? [{ createdAt: "desc" as const }] : []),
-      ...(filters.sort !== "name" && filters.sort !== "added"
-        ? [{ isStarred: "desc" as const }, { lastInteractionAt: { sort: "desc" as const, nulls: "last" as const } }]
-        : []),
-    ],
-    include: {
-      tagAssignments: { include: { tag: true } },
-      affiliations: { where: { endDate: null }, orderBy: [{ isPrimary: "desc" }, { createdAt: "asc" }], take: 1, include: { organization: { select: { id: true, name: true } } } },
-    },
+export const PAGE_SIZE = 50;
+
+const cardInclude = {
+  identities: { where: { kind: "email" }, select: { kind: true, value: true } },
+  tagAssignments: { select: { tag: { select: { id: true, label: true, colorToken: true } } } },
+  affiliations: { where: { isPrimary: true, endDate: null }, take: 1, select: { organizationId: true } },
+} satisfies Prisma.ContactInclude;
+type CardRow = Prisma.ContactGetPayload<{ include: typeof cardInclude }>;
+
+function toCard(row: CardRow, meetings: UpcomingMeeting[]): DirectoryCard {
+  const emails = new Set(emailsOf(row));
+  const next = meetings.find((meeting) => meeting.emails.some((email) => emails.has(email)));
+  return {
+    id: row.id,
+    name: row.name,
+    emailAddress: row.emailAddress,
+    title: row.title || null,
+    organization: row.organization || null,
+    organizationId: row.affiliations[0]?.organizationId ?? null,
+    phone: row.phone || null,
+    location: row.location || null,
+    avatarToken: row.avatarToken,
+    isStarred: row.isStarred,
+    archived: row.archivedAt !== null,
+    source: row.source,
+    lastInteractionAt: row.lastInteractionAt?.toISOString() ?? null,
+    createdAt: row.createdAt.toISOString(),
+    tags: row.tagAssignments.map((item) => item.tag).sort((a, b) => a.label.localeCompare(b.label)),
+    nextMeeting: next ? { title: next.title, startUtc: next.startUtc, href: next.href } : null,
+  };
+}
+
+/** Every word must match somewhere: "maya north" finds Maya at Northwind. */
+export function searchWhere(q: string): Prisma.ContactWhereInput[] {
+  return q
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 6)
+    .map((word) => {
+      const match = { contains: literal(word), mode: "insensitive" as const };
+      const digits = word.replace(/\D/g, "");
+      return {
+        OR: [
+          { name: match },
+          { emailAddress: match },
+          { organization: match },
+          { title: match },
+          { location: match },
+          { identities: { some: { value: match } } },
+          ...(digits.length >= 4 ? [{ identities: { some: { kind: "phone", value: { contains: digits } } } }] : []),
+          { affiliations: { some: { organization: { nameKey: { contains: literal(labelKey(word)) } } } } },
+          { tagAssignments: { some: { tag: { labelKey: { contains: literal(labelKey(word)) } } } } },
+        ],
+      };
+    });
+}
+
+export async function listDirectory(viewer: { id: string; email: string }, filters: DirectoryFilters): Promise<DirectoryPage> {
+  const userId = viewer.id;
+  const pageSize = Math.min(Math.max(filters.take ?? PAGE_SIZE, 1), 100);
+  const page = Math.max(1, Math.floor(filters.page ?? 1));
+  const where: Prisma.ContactWhereInput = {
+    userId,
+    mergedIntoId: null,
+    archivedAt: filters.archived ? { not: null } : null,
+    ...(filters.starred ? { isStarred: true } : {}),
+    ...(filters.organizationId ? { affiliations: { some: { organizationId: filters.organizationId } } } : {}),
+    ...(filters.tagId ? { tagAssignments: { some: { tagId: filters.tagId } } } : {}),
+    ...(filters.q ? { AND: searchWhere(filters.q) } : {}),
+  };
+  const orderBy: Prisma.ContactOrderByWithRelationInput[] =
+    filters.sort === "name"
+      ? [{ name: "asc" }, { id: "asc" }]
+      : filters.sort === "added"
+        ? [{ createdAt: "desc" }, { id: "asc" }]
+        : [{ lastInteractionAt: { sort: "desc", nulls: "last" } }, { name: "asc" }, { id: "asc" }];
+  const [rows, total, meetings] = await Promise.all([
+    prisma.contact.findMany({ where, orderBy, include: cardInclude, skip: (page - 1) * pageSize, take: pageSize }),
+    prisma.contact.count({ where }),
+    upcomingMeetings(viewer),
+  ]);
+  return { contacts: rows.map((row) => toCard(row, meetings)), total, page, pageSize };
+}
+
+/** Name and address only, for pickers. */
+export async function suggestContacts(userId: string, q: string, take: number): Promise<{ id: string; name: string; emailAddress: string; organization: string | null; avatarToken: string }[]> {
+  return prisma.contact.findMany({
+    where: { userId, mergedIntoId: null, archivedAt: null, AND: searchWhere(q) },
+    orderBy: [{ isStarred: "desc" }, { lastInteractionAt: { sort: "desc", nulls: "last" } }],
+    select: { id: true, name: true, emailAddress: true, organization: true, avatarToken: true },
     take,
   });
-
-  // Batch next-meeting enrichment via the calendar contact link (own events).
-  const now = new Date();
-  const participations = await prisma.eventParticipant.findMany({
-    where: {
-      contactId: { in: contacts.map((c) => c.id) },
-      event: { ownerUserId: userId, deletedAt: null, status: "confirmed", startUtc: { gte: now } },
-    },
-    select: { contactId: true, event: { select: { title: true, startUtc: true } } },
-    orderBy: { event: { startUtc: "asc" } },
-    take: 400,
-  });
-  const nextMeeting = new Map<string, { at: Date; title: string }>();
-  for (const p of participations) {
-    if (!p.contactId) continue;
-    if (!nextMeeting.has(p.contactId)) nextMeeting.set(p.contactId, { at: p.event.startUtc, title: p.event.title });
-  }
-
-  return contacts.map((contact) => ({
-    id: contact.id,
-    name: contact.name,
-    emailAddress: contact.emailAddress,
-    title: contact.title || null,
-    organization: contact.affiliations[0]?.organization.name ?? contact.organization ?? null,
-    organizationId: contact.affiliations[0]?.organizationId ?? null,
-    phone: contact.phone || null,
-    location: contact.location || null,
-    avatarToken: contact.avatarToken,
-    isStarred: contact.isStarred,
-    archived: contact.archivedAt != null,
-    source: contact.source,
-    lastInteractionAt: contact.lastInteractionAt?.toISOString() ?? null,
-    createdAt: contact.createdAt.toISOString(),
-    tags: contact.tagAssignments
-      .map((a) => ({ id: a.tag.id, label: a.tag.label, colorToken: a.tag.colorToken }))
-      .sort((a, b) => a.label.localeCompare(b.label)),
-    nextMeetingAt: nextMeeting.get(contact.id)?.at.toISOString() ?? null,
-    nextMeetingTitle: nextMeeting.get(contact.id)?.title ?? null,
-  }));
 }
 
-/* ─── Overview (Part 2) ─────────────────────────────────────────────────── */
+/* ─── Filters ───────────────────────────────────────────────────────────── */
+
+export interface DirectoryOptions {
+  tags: (TagView & { people: number; organizations: number })[];
+  organizations: { id: string; name: string }[];
+}
+
+export async function directoryOptions(userId: string): Promise<DirectoryOptions> {
+  const [tags, organizations] = await Promise.all([
+    prisma.contactTag.findMany({
+      where: { userId },
+      orderBy: { label: "asc" },
+      include: { _count: { select: { assignments: { where: { contact: { mergedIntoId: null } } }, organizations: true } } },
+    }),
+    prisma.contactOrganization.findMany({ where: { userId, archivedAt: null }, orderBy: { name: "asc" }, select: { id: true, name: true }, take: 1000 }),
+  ]);
+  return {
+    tags: tags.map((tag) => ({ id: tag.id, label: tag.label, colorToken: tag.colorToken, people: tag._count.assignments, organizations: tag._count.organizations })),
+    organizations,
+  };
+}
+
+/* ─── Overview ──────────────────────────────────────────────────────────── */
+
+export interface ActivityItem {
+  key: string;
+  kind: "decision" | "completed";
+  title: string;
+  at: string;
+  meetingId: string;
+  meetingTitle: string;
+  people: { id: string; name: string }[];
+}
 
 export interface PeopleOverview {
   totalPeople: number;
-  organizations: number;
-  openFollowUps: number;
   recentlyContacted: DirectoryCard[];
   recentlyAdded: DirectoryCard[];
-  upcomingMeetings: {
-    id: string;
-    title: string;
-    startUtc: string;
-    contactId: string | null;
-    contactName: string | null;
-  }[];
-  pendingFollowUps: {
-    id: string;
-    title: string;
-    dueAt: string | null;
-    status: string;
-    contactId: string | null;
-    contactName: string | null;
-  }[];
-  recentActivity: {
-    kind: "meeting" | "decision" | "action";
-    title: string;
-    at: string;
-    meetingId: string;
-    meetingTitle: string;
-    contactName: string | null;
-  }[];
-  frequentlyContacted: { contactId: string; name: string; count: number }[];
+  upcoming: { key: string; title: string; startUtc: string; href: string; people: { id: string; name: string; avatarToken: string }[] }[];
+  followUps: FollowUpView[];
+  openFollowUps: number;
+  activity: ActivityItem[];
+  /** Threads with each person in the last 90 days. */
+  frequent: { id: string; name: string; avatarToken: string; conversations: number }[];
   duplicates: number;
 }
 
-export async function getPeopleOverview(userId: string): Promise<PeopleOverview> {
-  const now = new Date();
-  const since = new Date(now.getTime() - 90 * 24 * 3600 * 1000);
-
-  const [
-    totalPeople,
-    organizations,
-    openFollowUps,
-    recentlyContactedRows,
-    recentlyAddedRows,
-    upcomingParticipations,
-    followUpRows,
-    recentMeetings,
-    messageParticipants,
-    duplicateCount,
-  ] = await Promise.all([
-    prisma.contact.count({ where: { userId, archivedAt: null, mergedIntoId: null } }),
-    prisma.contactOrganization.count({ where: { userId } }),
-    prisma.followUp.count({ where: { userId, contactId: { not: null }, status: "open" } }),
-    prisma.contact.findMany({
-      where: { userId, archivedAt: null, mergedIntoId: null, lastInteractionAt: { not: null } },
-      orderBy: { lastInteractionAt: "desc" },
-      take: 6,
-    }),
-    prisma.contact.findMany({
-      where: { userId, archivedAt: null, mergedIntoId: null },
-      orderBy: { createdAt: "desc" },
-      take: 6,
-    }),
-    prisma.eventParticipant.findMany({
-      where: {
-        event: { ownerUserId: userId, deletedAt: null, status: "confirmed", startUtc: { gte: now } },
-        contactId: { not: null },
-      },
-      select: { contactId: true, event: { select: { id: true, title: true, startUtc: true } } },
-      orderBy: { event: { startUtc: "asc" } },
-      take: 60,
-    }),
-    prisma.followUp.findMany({
-      where: { userId, contactId: { not: null }, status: { in: ["open", "snoozed"] } },
-      orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }],
-      take: 6,
-      include: { contact: { select: { id: true, name: true } } },
-    }),
+export async function getPeopleOverview(viewer: Viewer): Promise<PeopleOverview> {
+  const userId = viewer.id;
+  const since = new Date(Date.now() - 90 * 86_400_000);
+  const active = { userId, archivedAt: null, mergedIntoId: null };
+  const openFollowUps = { userId, contactId: { not: null }, status: { in: ["open", "snoozed"] }, origin: { not: "ai-suggested" } };
+  const visible = await visibleMeetingsWhere(viewer);
+  const [totalPeople, recent, added, followUps, openCount, known, meetings, changes, senders, duplicates] = await Promise.all([
+    prisma.contact.count({ where: active }),
+    prisma.contact.findMany({ where: { ...active, lastInteractionAt: { not: null } }, orderBy: { lastInteractionAt: "desc" }, include: cardInclude, take: 6 }),
+    prisma.contact.findMany({ where: active, orderBy: { createdAt: "desc" }, include: cardInclude, take: 5 }),
+    prisma.followUp.findMany({ where: openFollowUps, include: followUpInclude, orderBy: [{ dueAt: { sort: "asc", nulls: "last" } }, { createdAt: "desc" }], take: 6 }),
+    prisma.followUp.count({ where: openFollowUps }),
+    contactsByEmail(userId),
+    upcomingMeetings(viewer),
     prisma.meetingRecord.findMany({
-      where: { ...organizedMeetingsWhere(userId), status: "completed", updatedAt: { gte: since } },
-      orderBy: { updatedAt: "desc" },
-      take: 12,
-      include: {
-        decisions: { where: { status: "approved" }, orderBy: { decidedAt: "desc" }, take: 2 },
-        actions: { where: { status: { in: ["accepted", "assigned", "completed"] } }, orderBy: { updatedAt: "desc" }, take: 3 },
-        calendarEvent: { select: { participants: { select: { contactId: true, name: true } } } },
-      },
-    }),
-    prisma.messageParticipant.findMany({
       where: {
-        role: "from",
-        message: { conversation: { userId }, sentAt: { gte: since } },
+        AND: [
+          visible,
+          { OR: [{ decisions: { some: { status: "approved", decidedAt: { gte: since } } } }, { actions: { some: { status: "completed", completedAt: { gte: since } } } }] },
+        ],
       },
-      select: { emailAddress: true },
-      take: 3000,
+      orderBy: { updatedAt: "desc" },
+      take: 20,
+      select: {
+        id: true,
+        title: true,
+        user: { select: { email: true } },
+        decisions: { where: { status: "approved", decidedAt: { gte: since } }, orderBy: { decidedAt: "desc" }, take: 4, select: { id: true, title: true, decidedAt: true } },
+        actions: { where: { status: "completed", completedAt: { gte: since } }, orderBy: { completedAt: "desc" }, take: 4, select: { id: true, title: true, completedAt: true } },
+        calendarEvent: { select: { participants: { select: { emailAddress: true } } } },
+        invitations: { where: { status: { not: "revoked" } }, select: { email: true } },
+      },
     }),
+    prisma.$queryRaw<{ email: string; threads: bigint }[]>`
+      SELECT lower(p."emailAddress") AS email, count(DISTINCT m."conversationId") AS threads
+      FROM "MessageParticipant" p JOIN "Message" m ON m."id" = p."messageId" JOIN "Conversation" c ON c."id" = m."conversationId"
+      WHERE c."userId" = ${userId} AND m."sentAt" >= ${since} AND p."role" IN ('from', 'to')
+      GROUP BY 1 ORDER BY 2 DESC LIMIT 40`,
     countDuplicateSuggestions(userId),
   ]);
 
-  // Upcoming meetings with contacts (deduped per event, first contact wins).
-  const seenEvents = new Set<string>();
-  const upcomingMeetings: PeopleOverview["upcomingMeetings"] = [];
-  for (const p of upcomingParticipations) {
-    if (seenEvents.has(p.event.id)) continue;
-    seenEvents.add(p.event.id);
-    upcomingMeetings.push({
-      id: p.event.id,
-      title: p.event.title,
-      startUtc: p.event.startUtc.toISOString(),
-      contactId: p.contactId,
-      contactName: null,
-    });
-    if (upcomingMeetings.length >= 5) break;
-  }
-  // Resolve participant contact names once.
-  const contactIdsForNames = upcomingMeetings.map((m) => m.contactId).filter((v): v is string => !!v);
-  const nameRows = contactIdsForNames.length
-    ? await prisma.contact.findMany({ where: { id: { in: contactIdsForNames } }, select: { id: true, name: true } })
-    : [];
-  const nameById = new Map(nameRows.map((r) => [r.id, r.name]));
-  for (const m of upcomingMeetings) m.contactName = m.contactId ? (nameById.get(m.contactId) ?? null) : null;
+  const peopleOf = (emails: string[]) => [...new Map(emails.flatMap((email) => known.get(email.toLowerCase()) ?? []).map((person) => [person.id, person])).values()];
+  const activity = changes
+    .flatMap((meeting): ActivityItem[] => {
+      const people = peopleOf([meeting.user.email, ...(meeting.calendarEvent?.participants.map((item) => item.emailAddress) ?? []), ...meeting.invitations.map((item) => item.email)]);
+      if (people.length === 0) return [];
+      const base = { meetingId: meeting.id, meetingTitle: meeting.title, people: people.map(({ id, name }) => ({ id, name })) };
+      return [
+        ...meeting.decisions.map((item) => ({ ...base, key: `d:${item.id}`, kind: "decision" as const, title: item.title, at: item.decidedAt!.toISOString() })),
+        ...meeting.actions.map((item) => ({ ...base, key: `a:${item.id}`, kind: "completed" as const, title: item.title, at: item.completedAt!.toISOString() })),
+      ];
+    })
+    .sort((a, b) => b.at.localeCompare(a.at))
+    .slice(0, 6);
 
-  // Recent relationship activity: approved decisions + active actions from
-  // recent completed meetings, attributed to a participating contact.
-  const recentActivity: PeopleOverview["recentActivity"] = [];
-  for (const meeting of recentMeetings) {
-    const participants = meeting.calendarEvent?.participants ?? [];
-    const contactNames = participants.filter((p) => p.contactId).map((p) => p.name);
-    for (const decision of meeting.decisions) {
-      recentActivity.push({
-        kind: "decision",
-        title: decision.title,
-        at: (decision.decidedAt ?? decision.updatedAt).toISOString(),
-        meetingId: meeting.id,
-        meetingTitle: meeting.title,
-        contactName: contactNames[0] ?? null,
-      });
-    }
-    for (const action of meeting.actions) {
-      recentActivity.push({
-        kind: "action",
-        title: action.title,
-        at: action.updatedAt.toISOString(),
-        meetingId: meeting.id,
-        meetingTitle: meeting.title,
-        contactName: contactNames[0] ?? null,
-      });
-    }
-    if (recentActivity.length >= 24) break;
+  const threads = new Map<string, { id: string; name: string; avatarToken: string; conversations: number }>();
+  for (const row of senders) {
+    const person = known.get(row.email);
+    if (person) threads.set(person.id, { ...person, conversations: (threads.get(person.id)?.conversations ?? 0) + Number(row.threads) });
   }
-  recentActivity.sort((a, b) => b.at.localeCompare(a.at));
-
-  // Frequently contacted: inbound message count per sender email in 90 days,
-  // mapped to contacts — only shown where the count is real.
-  const countsByEmail = new Map<string, number>();
-  for (const p of messageParticipants) {
-    const email = p.emailAddress.toLowerCase();
-    countsByEmail.set(email, (countsByEmail.get(email) ?? 0) + 1);
-  }
-  const topEmails = [...countsByEmail.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8);
-  const frequentRows = topEmails.length
-    ? await prisma.contact.findMany({
-        where: { userId, emailAddress: { in: topEmails.map(([e]) => e) }, archivedAt: null, mergedIntoId: null },
-        select: { id: true, name: true, emailAddress: true },
-      })
-    : [];
-  const frequentlyContacted = frequentRows
-    .map((c) => ({ contactId: c.id, name: c.name, count: countsByEmail.get(c.emailAddress.toLowerCase()) ?? 0 }))
-    .filter((c) => c.count >= 2)
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 5);
-
-  const toCard = async (rows: typeof recentlyContactedRows): Promise<DirectoryCard[]> => {
-    const ids = rows.map((r) => r.id);
-    const [tagRows, affRows, nextRows] = await Promise.all([
-      prisma.contactTagAssignment.findMany({
-        where: { contactId: { in: ids } },
-        include: { tag: true },
-      }),
-      prisma.contactAffiliation.findMany({
-        where: { contactId: { in: ids }, endDate: null },
-        include: { organization: { select: { id: true, name: true } } },
-      }),
-      prisma.eventParticipant.findMany({
-        where: {
-          contactId: { in: ids },
-          event: { ownerUserId: userId, deletedAt: null, status: "confirmed", startUtc: { gte: now } },
-        },
-        select: { contactId: true, event: { select: { title: true, startUtc: true } } },
-        orderBy: { event: { startUtc: "asc" } },
-        take: 200,
-      }),
-    ]);
-    const tagsBy = new Map<string, { id: string; label: string; colorToken: string }[]>();
-    for (const a of tagRows) {
-      const list = tagsBy.get(a.contactId) ?? [];
-      list.push({ id: a.tag.id, label: a.tag.label, colorToken: a.tag.colorToken });
-      tagsBy.set(a.contactId, list);
-    }
-    const orgBy = new Map<string, { id: string; name: string }>();
-    for (const a of affRows) if (!orgBy.has(a.contactId)) orgBy.set(a.contactId, a.organization);
-    const nextBy = new Map<string, { at: Date; title: string }>();
-    for (const p of nextRows) if (p.contactId && !nextBy.has(p.contactId)) nextBy.set(p.contactId, { at: p.event.startUtc, title: p.event.title });
-    return rows.map((contact) => ({
-      id: contact.id,
-      name: contact.name,
-      emailAddress: contact.emailAddress,
-      title: contact.title || null,
-      organization: orgBy.get(contact.id)?.name ?? contact.organization ?? null,
-      organizationId: orgBy.get(contact.id)?.id ?? null,
-      phone: contact.phone || null,
-      location: contact.location || null,
-      avatarToken: contact.avatarToken,
-      isStarred: contact.isStarred,
-      archived: false,
-      source: contact.source,
-      lastInteractionAt: contact.lastInteractionAt?.toISOString() ?? null,
-      createdAt: contact.createdAt.toISOString(),
-      tags: (tagsBy.get(contact.id) ?? []).sort((a, b) => a.label.localeCompare(b.label)),
-      nextMeetingAt: nextBy.get(contact.id)?.at.toISOString() ?? null,
-      nextMeetingTitle: nextBy.get(contact.id)?.title ?? null,
-    }));
-  };
 
   return {
     totalPeople,
-    organizations,
-    openFollowUps,
-    recentlyContacted: await toCard(recentlyContactedRows),
-    recentlyAdded: await toCard(recentlyAddedRows),
-    upcomingMeetings: upcomingMeetings.slice(0, 5),
-    pendingFollowUps: followUpRows.map((f) => ({
-      id: f.id,
-      title: f.title,
-      dueAt: f.dueAt?.toISOString() ?? null,
-      status: f.status,
-      contactId: f.contactId,
-      contactName: f.contact?.name ?? null,
-    })),
-    recentActivity: recentActivity.slice(0, 6),
-    frequentlyContacted,
-    duplicates: duplicateCount,
+    recentlyContacted: recent.map((row) => toCard(row, meetings)),
+    recentlyAdded: added.map((row) => toCard(row, meetings)),
+    upcoming: meetings
+      .map(({ emails, ...meeting }) => ({ ...meeting, people: peopleOf(emails) }))
+      .filter((meeting) => meeting.people.length > 0)
+      .slice(0, 5)
+      .map(({ key, title, startUtc, href, people }) => ({ key, title, startUtc, href, people })),
+    followUps: followUps.map((row) => followUpView(row)),
+    openFollowUps: openCount,
+    activity,
+    // Once is not "frequent".
+    frequent: [...threads.values()].filter((item) => item.conversations >= 2).sort((a, b) => b.conversations - a.conversations).slice(0, 5),
+    duplicates,
   };
-}
-
-/**
- * Duplicate suggestion count (Part 7): pairs of live contacts sharing a
- * normalized name (trailing parenthetical display suffixes like "(Northwind)"
- * are stripped — the same person is often listed with the company appended).
- * Suggestions only — merging is always a manual decision.
- */
-export async function countDuplicateSuggestions(userId: string): Promise<number> {
-  const contacts = await prisma.contact.findMany({
-    where: { userId, archivedAt: null, mergedIntoId: null },
-    select: { id: true, name: true },
-    take: 1000,
-  });
-  const byName = new Map<string, number>();
-  for (const c of contacts) {
-    const key = labelKey(c.name).replace(/\s*\([^)]*\)\s*$/, "").replace(/[^\p{L}\p{N} ]/gu, "").trim();
-    byName.set(key, (byName.get(key) ?? 0) + 1);
-  }
-  let pairs = 0;
-  for (const count of byName.values()) pairs += Math.floor(count / 2);
-  return pairs;
 }

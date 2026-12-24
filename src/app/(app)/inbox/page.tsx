@@ -1,104 +1,89 @@
 import type { Metadata } from "next";
-import {
-  getSessionUser,
-  type SessionUser,
-} from "@/lib/server/session";
-import { getInboxData, getConversationDetail } from "@/lib/server/inbox/queries";
-import { dispatchDueScheduledDrafts } from "@/lib/server/inbox/operations";
-import { maybeSyncStaleAccounts } from "@/lib/server/inbox/sync";
-import { providerRegistrations } from "@/lib/inbox/providers/registry";
-import { isInboxViewId, type InboxViewId } from "@/lib/inbox/model";
 import { InboxWorkspace } from "@/components/inbox/inbox-workspace";
+import { isInboxViewId, type InboxViewId } from "@/lib/inbox/model";
+import { providerRegistrations } from "@/lib/inbox/providers/registry";
+import { parseDay } from "@/lib/inbox/search";
+import { llmAvailable } from "@/lib/server/inbox/ai/engine";
+import { getConversationDetail, getDraft, getInboxData } from "@/lib/server/inbox/queries";
+import { getSessionUser } from "@/lib/server/session";
 
 export const metadata: Metadata = {
   title: "Inbox",
-  description: "Every conversation — email, chat, and follow-ups — in one triage queue.",
+  description: "Your connected mailboxes in one place.",
 };
 
 /**
- * Universal Inbox (Phase 2). Server side: session, due scheduled drafts,
- * activity-triggered reconciliation, then one data pass for the whole
- * workspace. All interaction lives in the client tree below.
+ * Inbox. The page only reads: syncing and scheduled sending run through
+ * /api/inbox/refresh, so a slow mail provider never delays rendering.
  */
 
-interface SearchParams {
-  view?: string | string[];
-  c?: string | string[];
-  q?: string | string[];
-  account?: string | string[];
-  att?: string | string[];
-  unread?: string | string[];
-  starred?: string | string[];
-  from?: string | string[];
-  to?: string | string[];
-  page?: string | string[];
-}
+type SearchParams = Partial<
+  Record<
+    // "conversation", "draft" and "followUp" are deep links from other modules.
+    | "view" | "c" | "conversation" | "draft" | "followUp" | "q" | "account"
+    | "att" | "unread" | "starred" | "from" | "to" | "person" | "page" | "compose",
+    string | string[]
+  >
+>;
 
-function first(value: string | string[] | undefined): string | undefined {
-  return Array.isArray(value) ? value[0] : value;
-}
-
-export default async function InboxPage({
-  searchParams,
-}: {
-  searchParams: Promise<SearchParams>;
-}) {
+export default async function InboxPage({ searchParams }: { searchParams: Promise<SearchParams> }) {
   const params = await searchParams;
+  const get = (key: keyof SearchParams) => {
+    const value = params[key];
+    return (Array.isArray(value) ? value[0] : value) || null;
+  };
   const user = await getSessionUser();
 
-  const viewParam = first(params.view);
-  const view: InboxViewId = viewParam && isInboxViewId(viewParam) ? viewParam : "all";
-  const q = first(params.q) ?? "";
-  const accountId = first(params.account) ?? null;
-  const conversationId = first(params.c) ?? null;
-  const page = Math.max(1, Number.parseInt(first(params.page) ?? "1", 10) || 1);
-  const from = first(params.from) ? new Date(`${first(params.from)}T00:00:00`) : null;
-  const to = first(params.to) ? new Date(`${first(params.to)}T23:59:59`) : null;
+  const requestedView = get("view");
+  const view: InboxViewId = get("followUp")
+    ? "follow-ups"
+    : requestedView && isInboxViewId(requestedView)
+      ? requestedView
+      : get("draft")
+        ? "drafts"
+        : "all";
+  const conversationId = get("c") ?? get("conversation");
+  const draftId = get("draft");
+  // With "compose", "to" is a recipient, not a date.
+  const composing = get("compose") === "1";
+  const searchState = {
+    q: get("q") ?? "",
+    accountId: get("account"),
+    hasAttachment: get("att") === "1",
+    unreadOnly: get("unread") === "1",
+    starredOnly: get("starred") === "1",
+    from: get("from"),
+    to: composing ? null : get("to"),
+    person: get("person"),
+  };
 
-  let data = null;
-  let selected = null;
-
-  if (user) {
-    await dispatchDueScheduledDrafts(user.id);
-    await maybeSyncStaleAccounts(user.id);
-
-    data = await getInboxData(user.id, {
-      view,
-      accountId,
-      q: q || null,
-      hasAttachment: first(params.att) === "1",
-      unreadOnly: first(params.unread) === "1",
-      starredOnly: first(params.starred) === "1",
-      from,
-      to,
-      page,
-    });
-
-    if (conversationId) {
-      selected = await getConversationDetail(user.id, conversationId);
-    }
-  }
-
-  const providers = providerRegistrations();
+  const [data, selected, openDraft, aiEnabled] = user
+    ? await Promise.all([
+        getInboxData(user.id, {
+          view,
+          ...searchState,
+          contactEmail: searchState.person,
+          from: searchState.from ? parseDay(searchState.from) : null,
+          to: searchState.to ? parseDay(searchState.to) : null,
+          page: Number.parseInt(get("page") ?? "1", 10) || 1,
+        }),
+        conversationId ? getConversationDetail(user.id, conversationId) : null,
+        draftId ? getDraft(user.id, draftId) : null,
+        llmAvailable(),
+      ])
+    : [null, null, null, false];
 
   return (
     <InboxWorkspace
-      user={(user as SessionUser | null) ?? null}
-      view={view}
-      searchState={{
-        q,
-        accountId,
-        hasAttachment: first(params.att) === "1",
-        unreadOnly: first(params.unread) === "1",
-        starredOnly: first(params.starred) === "1",
-        from: first(params.from) ?? null,
-        to: first(params.to) ?? null,
-      }}
-      page={page}
       data={data}
+      view={view}
+      searchState={searchState}
       selected={selected}
       requestedConversationId={conversationId}
-      providers={providers}
+      openDraft={openDraft}
+      providers={providerRegistrations()}
+      aiEnabled={aiEnabled}
+      backgroundSending={Boolean(process.env.CRON_SECRET)}
     />
   );
 }

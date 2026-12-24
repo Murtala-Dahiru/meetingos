@@ -22,6 +22,7 @@ export default function AppError({
           description="An unexpected error interrupted this screen. Try again — if it keeps happening, the MeetingOS team will want to know."
           onRetry={reset}
         />
+        {error.digest ? <p className="pb-6 text-center text-[13px] text-muted-foreground">Reference: {error.digest}</p> : null}
       </div>
     </PageContainer>
   );

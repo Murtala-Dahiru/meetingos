@@ -1,3 +1,4 @@
+import { AI_LANGUAGES } from "@/lib/server/ai/gateway";
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUser } from "@/lib/server/session";
@@ -12,7 +13,7 @@ import { prisma } from "@/lib/server/db";
 const patchSchema = z.object({
   responseLength: z.enum(["concise", "standard", "detailed"]).optional(),
   briefingStyle: z.enum(["bullets", "narrative", "hybrid"]).optional(),
-  language: z.enum(["en", "de", "fr", "es", "pt", "zh", "ja"]).optional(),
+  language: z.string().refine((value) => Object.hasOwn(AI_LANGUAGES, value)).optional(),
   memoryEnabled: z.boolean().optional(),
 });
 

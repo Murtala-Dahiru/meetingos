@@ -3,440 +3,298 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import {
-  Archive,
-  ArchiveRestore,
-  Building2,
-  CalendarPlus,
-  Mail,
-  MapPin,
-  MessageSquarePlus,
-  Phone,
-  Star,
-  Trash2,
-  UserRoundPlus,
-  Video,
-} from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Field } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import { Archive, ArchiveRestore, BadgeCheck, CalendarPlus, ChevronLeft, Combine, Handshake, ListPlus, Mail, MapPin, MessagesSquare, MoreHorizontal, Pencil, Phone, Share2, Star, Trash2, Unlink, UserMinus, Video } from "lucide-react";
+import { useChat, useWatch } from "@/components/communicate/chat-provider";
+import { PRESENCE_LABEL } from "@/components/communicate/shared";
+import { AppBreadcrumbs } from "@/components/app/app-breadcrumbs";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/toast";
-import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { PageContainer } from "@/components/app/page-header";
+import type { PersonCard } from "@/lib/people/identity";
+import type { ContactProfile, Continuity } from "@/lib/server/people/profile";
 import { cn } from "@/lib/utils";
-import type { ContactProfile } from "@/lib/server/people/profile";
-import type { DirectoryFilterOptions } from "./people-directory";
-import { ContactAvatar, TagChip, contactOp, formatDateTime, relativeDay } from "./shared";
 import { ContactFormDialog } from "./contact-form-dialog";
-import { ProfileOverviewTab } from "./profile-overview-tab";
-import { ProfileTimelineTab } from "./profile-timeline-tab";
-import { ProfileMeetingsTab, ProfileConversationsTab, ProfileContextTab } from "./profile-sections";
+import { FollowUpDialog } from "./follow-ups";
+import { MergePicker } from "./merge-dialog";
+import { ConnectDialog } from "./invite-dialogs";
+import { usePersonActions } from "./person-actions";
+import { PersonFace } from "./person-identity";
+import { RolesSection } from "./profile-overview-tab";
+import { refreshPeople } from "./person-store";
+import { SharedOrganizations } from "./person-profile";
+import { ShareDialog } from "./share-dialog";
+import { composeHref, scheduleHref } from "./people-directory";
 import { ProfileCommitmentsTab } from "./profile-commitments-tab";
-import { ProfileCopilotTab } from "./profile-copilot-tab";
+import { ProfileOverviewTab } from "./profile-overview-tab";
+import { ProfilePrepareTab } from "./profile-prepare-tab";
+import { ProfileContextTab, ProfileConversationsTab, ProfileMeetingsTab } from "./profile-sections";
+import { ProfileTimelineTab } from "./profile-timeline-tab";
+import { contactOp, Day, linkClass, send, TagChip, TextLink, useSection } from "./shared";
 
-/**
- * The unified contact profile (Part 4): header + quick actions + contextual
- * tabs (Overview, Activity, Meetings, Conversations, Commitments, Context,
- * Copilot). One person, every authorized connection between you and them.
- */
+export const PROFILE_TABS = [
+  ["overview", "Overview"],
+  ["activity", "Activity"],
+  ["meetings", "Meetings"],
+  ["conversations", "Conversations"],
+  ["organizations", "Organizations"],
+  ["commitments", "Commitments"],
+  ["context", "Shared context"],
+  ["prepare", "Prepare"],
+] as const;
+export type ProfileTab = (typeof PROFILE_TABS)[number][0];
 
-export type ProfileTab = "overview" | "activity" | "meetings" | "conversations" | "commitments" | "context" | "copilot";
-
-export interface ProfileSectionData {
-  meetings: Parameters<typeof ProfileMeetingsTab>[0]["meetings"];
-  conversations: Parameters<typeof ProfileConversationsTab>[0]["conversations"];
-  commitments: Parameters<typeof ProfileCommitmentsTab>[0]["commitments"];
-  context: Parameters<typeof ProfileContextTab>[0]["context"];
-}
-
-export function ContactProfileView({
-  profile,
-  sections,
-  filterOptions,
-  initialTab,
-}: {
-  profile: ContactProfile;
-  sections: ProfileSectionData;
-  filterOptions: DirectoryFilterOptions;
-  initialTab?: ProfileTab;
-}) {
+/** One person: who they are, what happened between you, and what is open. */
+export function ContactProfileView({ profile, card, initialTab }: { profile: ContactProfile; card: PersonCard; initialTab: ProfileTab }) {
   const router = useRouter();
   const { toast } = useToast();
-  const [tab, setTab] = React.useState<ProfileTab>(initialTab ?? "overview");
-  const [editOpen, setEditOpen] = React.useState(false);
-  const [followUpOpen, setFollowUpOpen] = React.useState(false);
-  const [confirmArchive, setConfirmArchive] = React.useState(false);
-  const [confirmDelete, setConfirmDelete] = React.useState(false);
-  const contact = profile.contact;
-  const primaryOrg = profile.affiliations.find((a) => a.endDate === null) ?? null;
+  const { contact, affiliations, tags } = profile;
+  const [tab, setTab] = React.useState<ProfileTab>(initialTab);
+  // A link to another tab of the same person arrives as a new initialTab.
+  const [linked, setLinked] = React.useState(initialTab);
+  if (linked !== initialTab) {
+    setLinked(initialTab);
+    setTab(initialTab);
+  }
+  const [dialog, setDialog] = React.useState<"edit" | "follow-up" | "delete" | "merge" | "share" | "connect" | null>(null);
+  const [busy, setBusy] = React.useState(false);
+  const actions = usePersonActions(card);
+  const presence = useChat((chat) => (card.userId ? chat.presence[card.userId]?.state : undefined));
+  useWatch(card.userId ? [card.userId] : []);
+  const continuity = useSection<Continuity>(`/api/people/${contact.id}/sections?section=continuity`);
+  const role = affiliations.find((item) => item.isPrimary && !item.endDate);
+  const close = () => setDialog(null);
+  const changed = () => {
+    router.refresh();
+    continuity.reload();
+  };
 
-  function switchTab(next: string) {
+  function open(next: string) {
     setTab(next as ProfileTab);
-    const params = new URLSearchParams();
-    params.set("tab", next);
-    router.replace(`/people/${contact.id}?${params.toString()}`, { scroll: false });
+    window.history.replaceState(null, "", `/people/${contact.id}${next === "overview" ? "" : `?tab=${next}`}`);
   }
 
-  async function op(payload: Record<string, unknown>, successTitle: string) {
-    const result = await contactOp(contact.id, payload);
-    if (result.ok) {
-      toast({ title: successTitle, variant: "success" });
-      router.refresh();
-    } else {
-      toast({ title: "Couldn't apply the change", description: result.message, variant: "danger" });
-    }
-    return result.ok;
+  async function op(body: Record<string, unknown>, title: string, undo?: Record<string, unknown>) {
+    const result = await contactOp(contact.id, body);
+    toast(result.ok ? { title, variant: "success", ...(undo ? { action: { label: "Undo", onClick: () => void op(undo, "Undone") } } : {}) } : { title: "That didn't work", description: result.message, variant: "danger" });
+    router.refresh();
   }
 
-  async function deleteContact() {
-    const response = await fetch(`/api/people/${contact.id}`, { method: "DELETE" });
-    const data = await response.json();
-    if (data.ok) {
-      toast({ title: "Contact deleted", description: "Related history stays in its source modules.", variant: "success" });
-      router.push("/people?tab=directory");
-    } else {
-      toast({ title: "Couldn't delete", description: data.message, variant: "danger" });
-    }
+  async function unlink() {
+    const result = await send("/api/people/links", { body: { contactId: contact.id, person: `u_${card.userId}`, linked: false } });
+    toast(result.ok ? { title: "Account unlinked", description: `${contact.name} stays in your people.`, variant: "success" } : { title: "That didn't work", description: result.message, variant: "danger" });
+    refreshPeople();
+    router.refresh();
   }
+
+  async function remove() {
+    setBusy(true);
+    const result = await send(`/api/people/${contact.id}`, { method: "DELETE" });
+    setBusy(false);
+    if (!result.ok) return toast({ title: "Couldn't delete", description: result.message, variant: "danger" });
+    toast({ title: `${contact.name} deleted`, variant: "success" });
+    router.push("/people?tab=directory");
+  }
+
+  const otherEmails = profile.identities.filter((item) => item.kind === "email" && !item.isMain).length;
 
   return (
-    <PageContainer>
-      {/* Breadcrumb-ish back link */}
-      <Link href="/people" className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
-        ← People
-      </Link>
-
-      {/* Header */}
-      <div className="mt-4 flex flex-col gap-5 sm:flex-row sm:items-start">
-        <ContactAvatar name={contact.name} token={contact.avatarToken} size="xl" />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <h1 className="text-xl font-semibold tracking-tight text-foreground">{contact.name}</h1>
-            {contact.isStarred ? <Star className="size-4 fill-amber-400 text-amber-400" aria-label="Favorite" /> : null}
-            {contact.archived ? (
-              <span className="rounded-full border border-border bg-surface px-2 py-0 text-2xs font-medium text-muted-foreground">
-                Archived
-              </span>
-            ) : null}
-            {profile.tags.map((tag) => (
-              <TagChip key={tag.id} label={tag.label} colorToken={tag.colorToken} />
-            ))}
-          </div>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {contact.title || "No title recorded"}
-            {primaryOrg ? (
-              <>
-                {" at "}
-                <Link href={`/people/org/${primaryOrg.organizationId}`} className="font-medium text-foreground hover:text-brand-700">
-                  {primaryOrg.organizationName}
-                </Link>
-              </>
-            ) : contact.organization ? (
-              ` at ${contact.organization}`
-            ) : null}
-          </p>
-          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-subtle-foreground">
-            <span className="flex items-center gap-1.5">
-              <Mail className="size-3" aria-hidden="true" />
-              {contact.emailAddress}
-              {profile.identities.filter((i) => i.kind === "email" && !i.isPrimary).length > 0 ? (
-                <span title={profile.identities.filter((i) => i.kind === "email" && !i.isPrimary).map((i) => i.value).join(", ")}>
-                  +{profile.identities.filter((i) => i.kind === "email" && !i.isPrimary).length}
-                </span>
+    <div className="mx-auto w-full max-w-[1400px]">
+      <header className="px-4 pb-5 pt-4 sm:px-6 lg:px-8">
+        <div className="hidden sm:block"><AppBreadcrumbs /></div>
+        <Link href="/people?tab=directory" className={cn("inline-flex items-center gap-1 text-[13px] sm:hidden", linkClass)}><ChevronLeft className="size-4" aria-hidden="true" /> People</Link>
+        <div className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between lg:gap-8">
+          <div className="flex min-w-0 items-start gap-4">
+            <PersonFace name={contact.name} photo={card.photo} avatarToken={contact.avatarToken} userId={card.userId} size="xl" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1">
+                <h1 className="min-w-0 break-words text-title-2 font-semibold text-foreground">{contact.name}</h1>
+                {card.verified ? <span title="Verified account" className="inline-flex shrink-0"><BadgeCheck role="img" aria-label="Verified account" className="size-[18px] text-brand-700" strokeWidth={1.8} /></span> : null}
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-pressed={contact.isStarred}
+                  aria-label={contact.isStarred ? "Remove from favorites" : "Add to favorites"}
+                  onClick={() => void op({ op: "star", value: !contact.isStarred }, contact.isStarred ? "Removed from favorites" : "Added to favorites")}
+                >
+                  <Star aria-hidden="true" className={cn(contact.isStarred && "fill-warning-500 text-warning-500")} />
+                </Button>
+              </div>
+              {card.kind === "account" ? <p className="break-words text-[13px] text-muted-foreground">{[card.handle ? `@${card.handle}` : null, card.name !== contact.name ? `${card.name} on MeetingOS` : null, card.preferredName ? `goes by ${card.preferredName}` : null, card.relation === "connection" ? "Connected" : card.relation === "colleague" ? "Colleague" : null, presence ? PRESENCE_LABEL[presence] : null].filter(Boolean).join(", ")}</p> : null}
+              {contact.title || contact.organization ? (
+                <p className="mt-0.5 break-words text-body text-muted-foreground">
+                  {contact.title}
+                  {contact.title && contact.organization ? ", " : ""}
+                  {role ? <Link href={`/people/org/${role.organizationId}`} className={linkClass}>{role.organizationName}</Link> : contact.organization}
+                </p>
               ) : null}
-            </span>
-            {contact.phone ? (
-              <span className="flex items-center gap-1.5">
-                <Phone className="size-3" aria-hidden="true" />
-                {contact.phone}
-              </span>
-            ) : null}
-            {contact.location ? (
-              <span className="flex items-center gap-1.5">
-                <MapPin className="size-3" aria-hidden="true" />
-                {contact.location}
-              </span>
-            ) : null}
-            <span className="flex items-center gap-1.5">
-              <Building2 className="size-3" aria-hidden="true" />
-              {profile.stats.meetingsTogether} meeting{profile.stats.meetingsTogether === 1 ? "" : "s"} ·{" "}
-              {profile.stats.conversations} thread{profile.stats.conversations === 1 ? "" : "s"} ·{" "}
-              {profile.stats.openCommitments} open commitment{profile.stats.openCommitments === 1 ? "" : "s"}
-            </span>
+              <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Mail className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 break-all">{contact.emailAddress}</span>
+                  {otherEmails > 0 ? <span className="whitespace-nowrap">and {otherEmails} more</span> : null}
+                </span>
+                {contact.phone ? <a href={`tel:${contact.phone.replace(/[^\d+]/g, "")}`} className="inline-flex items-center gap-1.5 hover:text-foreground"><Phone className="size-3.5" aria-hidden="true" />{contact.phone}</a> : null}
+                {contact.location ? <span className="inline-flex items-center gap-1.5"><MapPin className="size-3.5" aria-hidden="true" />{contact.location}</span> : null}
+              </div>
+              {tags.length > 0 ? <div className="mt-2.5 flex flex-wrap gap-1.5">{tags.map((tag) => <Link key={tag.id} href={`/people?tab=directory&tag=${tag.id}`} className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"><TagChip label={tag.label} colorToken={tag.colorToken} /></Link>)}</div> : null}
+            </div>
           </div>
 
-          {/* Quick actions — all connected to existing modules */}
-          <div className="mt-4 flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              onClick={() => router.push(`/inbox?compose=1&to=${encodeURIComponent(contact.emailAddress)}`)}
-            >
-              <Mail aria-hidden="true" />
-              Message
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() =>
-                router.push(
-                  `/calendar?new=1&with=${encodeURIComponent(contact.emailAddress)}&title=${encodeURIComponent(`Meeting with ${contact.name}`)}`,
-                )
-              }
-            >
-              <CalendarPlus aria-hidden="true" />
-              Schedule
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => router.push("/meetings")}>
-              <Video aria-hidden="true" />
-              Start meeting
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setFollowUpOpen(true)}>
-              <UserRoundPlus aria-hidden="true" />
-              Follow-up
-            </Button>
-            <Button size="sm" variant="ghost" onClick={() => setEditOpen(true)}>
-              Edit
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={contact.isStarred ? "Remove from favorites" : "Add to favorites"}
-              onClick={() => void op({ op: "star", value: !contact.isStarred }, contact.isStarred ? "Removed from favorites" : "Added to favorites")}
-            >
-              <Star className={cn(contact.isStarred && "fill-amber-400 text-amber-400")} aria-hidden="true" />
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setConfirmArchive(true)}
-              aria-label={contact.archived ? "Restore contact" : "Archive contact"}
-            >
-              {contact.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
-              <span className="hidden sm:inline">{contact.archived ? "Restore" : "Archive"}</span>
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              className="text-danger-600 hover:text-danger-700"
-              onClick={() => setConfirmDelete(true)}
-              aria-label="Delete contact permanently"
-            >
-              <Trash2 aria-hidden="true" />
-            </Button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2 max-sm:[&>a>svg]:hidden max-sm:[&>button:not([aria-label])>svg]:hidden">
+            <Link href={composeHref(contact.emailAddress)} className={cn(buttonVariants({ size: "sm" }))}><Mail aria-hidden="true" /> Email</Link>
+            {card.can.chat ? <Button size="sm" variant="outline" loading={actions.busy === "chat"} disabled={actions.busy !== null} onClick={() => void actions.chat()}>{actions.busy === "chat" ? null : <MessagesSquare aria-hidden="true" />} Message</Button> : null}
+            {card.can.chat ? <Button size="sm" variant="outline" loading={actions.busy === "call"} disabled={actions.busy !== null || actions.inCall} onClick={() => void actions.chat(true)}>{actions.busy === "call" ? null : <Phone aria-hidden="true" />} Call</Button> : null}
+            <Link href={scheduleHref(contact)} className={cn(buttonVariants({ size: "sm", variant: "outline" }))}><CalendarPlus aria-hidden="true" /> Schedule</Link>
+            <Button size="sm" variant="outline" onClick={() => setDialog("follow-up")}><ListPlus aria-hidden="true" /> Follow up</Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild><Button size="icon-sm" variant="outline" aria-label="More actions" loading={busy || actions.busy === "meet"}>{busy || actions.busy === "meet" ? null : <MoreHorizontal aria-hidden="true" />}</Button></DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-56">
+                <DropdownMenuItem onSelect={() => void actions.meet()}><Video aria-hidden="true" /> Start a meeting now</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => open("conversations")}><MessagesSquare aria-hidden="true" /> View conversations</DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem onSelect={() => setDialog("edit")}><Pencil aria-hidden="true" /> Edit details</DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setDialog("share")}><Share2 aria-hidden="true" /> Share with an organization</DropdownMenuItem>
+                {card.can.connect ? <DropdownMenuItem onSelect={() => setDialog("connect")}><Handshake aria-hidden="true" /> Invite to connect</DropdownMenuItem> : null}
+                {card.relation === "connection" ? <DropdownMenuItem onSelect={() => void actions.disconnect()}><UserMinus aria-hidden="true" /> Disconnect</DropdownMenuItem> : null}
+                {card.kind === "account" && card.userId ? <DropdownMenuItem onSelect={() => void unlink()}><Unlink aria-hidden="true" /> This isn&apos;t their account</DropdownMenuItem> : null}
+                {contact.archived ? null : <DropdownMenuItem onSelect={() => setDialog("merge")}><Combine aria-hidden="true" /> Merge with someone</DropdownMenuItem>}
+                <DropdownMenuItem onSelect={() => void op({ op: "archive", value: !contact.archived }, contact.archived ? "Restored" : "Archived", { op: "archive", value: contact.archived })}>
+                  {contact.archived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />} {contact.archived ? "Restore" : "Archive"}
+                </DropdownMenuItem>
+                <DropdownMenuItem variant="destructive" onSelect={() => setDialog("delete")}><Trash2 aria-hidden="true" /> Delete</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
         </div>
+        {contact.archived ? (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border bg-surface px-4 py-2.5 text-[13px] text-muted-foreground">
+            This person is archived and hidden from your lists.
+            <Button size="xs" variant="outline" onClick={() => void op({ op: "archive", value: false }, "Restored")}>Restore</Button>
+          </div>
+        ) : null}
+      </header>
 
-        {/* Continuity panel — objective signals only */}
-        <Card className="w-full shrink-0 sm:w-64">
-          <CardContent className="pt-5">
-            <h2 className="text-xs font-semibold uppercase tracking-wide text-subtle-foreground">Continuity</h2>
-            <dl className="mt-3 space-y-2.5 text-sm">
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Last interaction</dt>
-                <dd className="font-medium text-foreground">
-                  {profile.lastInteraction ? relativeDay(profile.lastInteraction.at) : "—"}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Next meeting</dt>
-                <dd className="font-medium text-foreground">
-                  {profile.nextMeeting ? relativeDay(profile.nextMeeting.startUtc) : "—"}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Open commitments</dt>
-                <dd className="font-medium text-foreground">{profile.stats.openCommitments}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-3">
-                <dt className="text-muted-foreground">Follow-ups</dt>
-                <dd className="font-medium text-foreground">{profile.continuity.openFollowUps}</dd>
-              </div>
-            </dl>
-            {profile.nextMeeting && (
-              <div className="mt-3 border-t border-border pt-3">
-                <p className="text-xs text-muted-foreground">Next up</p>
-                <p className="mt-0.5 text-sm font-medium text-foreground">{profile.nextMeeting.title}</p>
-                <p className="text-xs text-subtle-foreground">{formatDateTime(profile.nextMeeting.startUtc)}</p>
-                {profile.nextMeeting.meetingRecordId ? (
-                  <Link
-                    href={`/meetings/${profile.nextMeeting.meetingRecordId}`}
-                    className="mt-1 inline-block text-xs font-medium text-brand-700 hover:underline"
-                  >
-                    Open workspace →
-                  </Link>
-                ) : null}
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Tabs */}
-      <Tabs value={tab} onValueChange={switchTab} className="mt-8">
-        <TabsList>
-          <TabsTrigger value="overview">Overview</TabsTrigger>
-          <TabsTrigger value="activity">Activity</TabsTrigger>
-          <TabsTrigger value="meetings">Meetings</TabsTrigger>
-          <TabsTrigger value="conversations">Conversations</TabsTrigger>
-          <TabsTrigger value="commitments">
-            Commitments
-            {profile.stats.openCommitments > 0 ? (
-              <span className="rounded-full bg-brand-100 px-1.5 text-2xs font-semibold text-brand-700">
-                {profile.stats.openCommitments}
-              </span>
-            ) : null}
-          </TabsTrigger>
-          <TabsTrigger value="context">Shared context</TabsTrigger>
-          <TabsTrigger value="copilot">Copilot</TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="overview">
-          <ProfileOverviewTab profile={profile} onChanged={() => router.refresh()} />
-        </TabsContent>
-        <TabsContent value="activity">
-          <ProfileTimelineTab contactId={contact.id} contactName={contact.name} />
-        </TabsContent>
-        <TabsContent value="meetings">
-          <ProfileMeetingsTab meetings={sections.meetings} contactName={contact.name} />
-        </TabsContent>
-        <TabsContent value="conversations">
-          <ProfileConversationsTab conversations={sections.conversations} contactName={contact.name} />
-        </TabsContent>
-        <TabsContent value="commitments">
-          <ProfileCommitmentsTab
-            commitments={sections.commitments}
-            contactId={contact.id}
-            onChanged={() => router.refresh()}
-          />
-        </TabsContent>
-        <TabsContent value="context">
-          <ProfileContextTab context={sections.context} />
-        </TabsContent>
-        <TabsContent value="copilot">
-          <ProfileCopilotTab profile={profile} />
-        </TabsContent>
+      <Tabs value={tab} onValueChange={open}>
+        <div className="overflow-x-auto border-b px-4 [scrollbar-width:none] sm:px-6 lg:px-8">
+          <TabsList className="border-b-0">
+            {PROFILE_TABS.map(([id, label]) => (
+              <TabsTrigger key={id} value={id}>
+                {label}
+                {id === "commitments" && continuity.data?.openCommitments ? <span className="text-caption tabular-nums text-muted-foreground">{continuity.data.openCommitments}</span> : null}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </div>
+        <div className="grid lg:grid-cols-[minmax(0,1fr)_20rem]">
+          <div className="min-w-0 px-4 pb-12 sm:px-6 lg:px-8">
+            <TabsContent value="overview"><ProfileOverviewTab profile={profile} card={card} onEdit={() => setDialog("edit")} /></TabsContent>
+            <TabsContent value="activity"><ProfileTimelineTab contactId={contact.id} name={contact.name} /></TabsContent>
+            <TabsContent value="meetings"><ProfileMeetingsTab contact={contact} /></TabsContent>
+            <TabsContent value="conversations"><ProfileConversationsTab contact={contact} /></TabsContent>
+            <TabsContent value="organizations" className="space-y-9">{card.kind === "account" ? <SharedOrganizations card={card} /> : null}<RolesSection profile={profile} /></TabsContent>
+            <TabsContent value="commitments"><ProfileCommitmentsTab contact={contact} onAdd={() => setDialog("follow-up")} onChanged={continuity.reload} /></TabsContent>
+            <TabsContent value="context"><ProfileContextTab contact={contact} /></TabsContent>
+            <TabsContent value="prepare"><ProfilePrepareTab contact={contact} /></TabsContent>
+          </div>
+          <ContinuityPanel contactId={contact.id} name={contact.name} section={continuity} onOpenTab={open} className={tab === "overview" ? "max-lg:order-first" : "max-lg:hidden"} />
+        </div>
       </Tabs>
 
-      <ContactFormDialog open={editOpen} onOpenChange={setEditOpen} filterOptions={filterOptions} profile={profile} onSaved={() => setEditOpen(false)} />
-      <FollowUpDialog open={followUpOpen} onOpenChange={setFollowUpOpen} contact={profile} onSaved={() => setFollowUpOpen(false)} />
-
+      {dialog === "edit" ? <ContactFormDialog profile={profile} onClose={close} onSaved={changed} /> : null}
+      {dialog === "follow-up" ? (
+        <FollowUpDialog
+          contact={contact}
+          onClose={close}
+          onSaved={() => {
+            toast({ title: "Follow-up added", variant: "success", action: { label: "View", onClick: () => open("commitments") } });
+            changed();
+          }}
+        />
+      ) : null}
+      {dialog === "share" ? <ShareDialog contactId={contact.id} name={contact.name} onClose={close} /> : null}
+      {dialog === "connect" ? <ConnectDialog person={card.ref} name={contact.name} email={contact.emailAddress} onClose={close} onDone={() => router.refresh()} /> : null}
+      {dialog === "merge" ? <MergePicker contact={contact} onClose={close} /> : null}
       <ConfirmDialog
-        open={confirmArchive}
-        onOpenChange={setConfirmArchive}
-        title={contact.archived ? "Restore this contact?" : "Archive this contact?"}
-        description={
-          contact.archived
-            ? "The contact returns to your directory with all its history."
-            : "The contact leaves the directory but keeps all history. Restore any time from the Archived filter."
-        }
-        confirmLabel={contact.archived ? "Restore" : "Archive"}
-        onConfirm={async () => {
-          await op({ op: "archive", value: !contact.archived }, contact.archived ? "Contact restored" : "Contact archived");
-          setConfirmArchive(false);
-        }}
-      />
-      <ConfirmDialog
-        open={confirmDelete}
-        onOpenChange={setConfirmDelete}
-        title="Delete this contact permanently?"
-        description="The contact record, identities, notes and tags are removed. Meetings, emails and actions stay in their source modules — only the person record is deleted."
-        confirmLabel="Delete forever"
+        open={dialog === "delete"}
+        onOpenChange={(value) => (value ? undefined : close())}
+        title={`Delete ${contact.name}?`}
+        description="The details, notes and tags you recorded are deleted and can't be brought back. Mail and meetings stay where they are. If they write again, a new entry appears. Archive instead to keep everything."
+        confirmLabel="Delete for good"
         tone="danger"
-        onConfirm={async () => {
-          setConfirmDelete(false);
-          await deleteContact();
-        }}
+        loading={busy}
+        onConfirm={() => void remove()}
       />
-    </PageContainer>
+    </div>
   );
 }
 
-/* ─── Follow-up dialog (canonical FollowUp record with contact link) ────── */
-
-function FollowUpDialog({
-  open,
-  onOpenChange,
-  contact,
-  onSaved,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  contact: ContactProfile;
-  onSaved: () => void;
-}) {
-  const router = useRouter();
-  const { toast } = useToast();
-  const [title, setTitle] = React.useState("");
-  const [detail, setDetail] = React.useState("");
-  const [dueAt, setDueAt] = React.useState("");
-  const [busy, setBusy] = React.useState(false);
-  const [error, setError] = React.useState<string | null>(null);
-
-  async function submit() {
-    if (busy || !title.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const result = await contactOp(contact.contact.id, {
-        op: "add-follow-up",
-        title: title.trim(),
-        detail: detail.trim() || undefined,
-        dueAt: dueAt ? new Date(dueAt).toISOString() : null,
-      });
-      if (!result.ok) {
-        setError(result.message ?? "The follow-up couldn't be saved.");
-        return;
-      }
-      toast({ title: "Follow-up added", description: "It also appears in your Home priorities.", variant: "success" });
-      onSaved();
-      router.refresh();
-    } finally {
-      setBusy(false);
-    }
-  }
-
+export function ContinuityPanel({ contactId, name, section, onOpenTab, className }: { contactId: string; name: string; section: ReturnType<typeof useSection<Continuity>>; onOpenTab: (tab: string) => void; className: string }) {
+  const { data, error, reload } = section;
+  const rowClass = "flex items-baseline justify-between gap-4 py-2 text-[13px]";
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-md">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <MessageSquarePlus className="size-4 text-brand-500" aria-hidden="true" />
-            Follow up with {contact.contact.name}
-          </DialogTitle>
-          <DialogDescription>
-            Creates the same follow-up record your Home priorities use — nothing separate.
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <Field label="What needs doing" htmlFor="followup-title" required>
-            <Input
-              id="followup-title"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Send the revised timeline"
-              maxLength={200}
-            />
-          </Field>
-          <Field label="Detail" htmlFor="followup-detail">
-            <Input id="followup-detail" value={detail} onChange={(e) => setDetail(e.target.value)} placeholder="Optional context" maxLength={2000} />
-          </Field>
-          <Field label="Due" htmlFor="followup-due" description="Due follow-ups notify through your existing notification bell.">
-            <Input id="followup-due" type="datetime-local" value={dueAt} onChange={(e) => setDueAt(e.target.value)} />
-          </Field>
-          {error && <p className="text-sm text-danger-600">{error}</p>}
+    <aside aria-label="At a glance" className={cn("px-4 pb-2 pt-4 sm:px-6 lg:border-l lg:py-6", className)}>
+      {error && !data ? (
+        <div className="text-[13px] text-muted-foreground">
+          <p>{error}</p>
+          <Button size="xs" variant="outline" className="mt-2" onClick={reload}>Try again</Button>
         </div>
-        <DialogFooter>
-          <Button variant="ghost" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button onClick={() => void submit()} disabled={busy || !title.trim()}>
-            {busy ? "Saving…" : "Add follow-up"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      ) : !data ? (
+        <div role="status" aria-label="Loading" className="space-y-3">{[60, 80, 50, 70].map((width) => <span key={width} className="block h-3.5 animate-pulse rounded bg-surface-strong" style={{ width: `${width}%` }} />)}</div>
+      ) : (
+        <>
+          <dl className="divide-y">
+            <div className={rowClass}>
+              <dt className="shrink-0 text-muted-foreground">Last contact</dt>
+              <dd className="min-w-0 text-right">{data.lastInteraction ? <TextLink href={data.lastInteraction.href} title={data.lastInteraction.title}><Day iso={data.lastInteraction.at} /></TextLink> : <span className="text-muted-foreground">None yet</span>}</dd>
+            </div>
+            <div className={rowClass}>
+              <dt className="shrink-0 text-muted-foreground">Next meeting</dt>
+              <dd className="min-w-0 text-right">{data.nextMeeting ? <TextLink href={data.nextMeeting.href} title={data.nextMeeting.title}><Day iso={data.nextMeeting.startUtc} time /></TextLink> : <span className="text-muted-foreground">None planned</span>}</dd>
+            </div>
+            <div className={rowClass}>
+              <dt className="shrink-0 text-muted-foreground">Open between you</dt>
+              <dd>
+                <button type="button" onClick={() => onOpenTab("commitments")} className={cn("text-[13px]", linkClass)}>
+                  {data.openCommitments === 0 ? "Nothing" : data.openCommitments}
+                  {data.overdueCommitments > 0 ? <span className="text-danger-700">, {data.overdueCommitments} overdue</span> : null}
+                </button>
+              </dd>
+            </div>
+          </dl>
+          {data.insights.length > 0 ? (
+            <section aria-label="From your records" className="mt-6">
+              <h2 className="text-[13px] font-semibold text-foreground">From your records</h2>
+              <ul className="mt-2 space-y-2.5">
+                {data.insights.map((item) => (
+                  <li key={item.key} className="text-[13px] leading-5 text-foreground">
+                    {item.text} {item.href ? <TextLink href={item.href} className="font-normal text-muted-foreground underline">{item.source}</TextLink> : <span className="text-muted-foreground">{item.source}</span>}
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
+          {data.suggestions.length > 0 ? (
+            <section aria-label="Worth doing" className="mt-6">
+              <h2 className="text-[13px] font-semibold text-foreground">Worth doing</h2>
+              <ul className="mt-2 space-y-3">
+                {data.suggestions.map((item) => {
+                  const own = item.href.startsWith(`/people/${contactId}?tab=`) ? item.href.split("tab=")[1]! : null;
+                  return (
+                    <li key={item.key} className="rounded-lg border p-3">
+                      <p className="break-words text-[13px] font-medium leading-5 text-foreground">{item.title}</p>
+                      <p className="mt-0.5 text-caption leading-[18px] text-muted-foreground">{item.reason}</p>
+                      {own ? <Button size="xs" variant="outline" className="mt-2" onClick={() => onOpenTab(own)}>{item.action}</Button> : <Link href={item.href} className={cn(buttonVariants({ size: "xs", variant: "outline" }), "mt-2")}>{item.action}</Link>}
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="mt-3 text-caption leading-[18px] text-muted-foreground">Taken from your mail, meetings and follow-ups. Nothing is sent to {name.split(" ")[0]} unless you send it.</p>
+            </section>
+          ) : null}
+        </>
+      )}
+    </aside>
   );
 }

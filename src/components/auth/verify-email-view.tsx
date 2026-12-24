@@ -7,6 +7,7 @@ import { AuthNotice } from "@/components/auth/auth-notice";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { authGateway } from "@/lib/auth";
 import { routes } from "@/lib/routes";
+import { withNext } from "@/lib/safe-next";
 import { cn } from "@/lib/utils";
 
 /**
@@ -14,14 +15,14 @@ import { cn } from "@/lib/utils";
  * Supabase Auth sends the confirmation email; the account has no session
  * until the link is opened (/auth/callback).
  */
-export function VerifyEmailView({ email }: { email?: string }) {
+export function VerifyEmailView({ email, next }: { email?: string; next?: string }) {
   const [resending, setResending] = React.useState(false);
   const [notice, setNotice] = React.useState<{ tone: "ok" | "error"; text: string } | null>(null);
 
   async function handleResend() {
     if (!email) return;
     setResending(true);
-    const result = await authGateway.resendVerification(email);
+    const result = await authGateway.resendVerification(email, next);
     setResending(false);
     setNotice(
       result.ok
@@ -40,17 +41,23 @@ export function VerifyEmailView({ email }: { email?: string }) {
         {email ? (
           <>
             We sent a confirmation link to{" "}
-            <span className="font-medium text-foreground">{email}</span>. Open it on this device to
-            activate your account — the link works once and expires after a short time.
+            <span className="font-medium text-foreground">{email}</span>. Open it in this browser to
+            activate your account. The link works once and expires after a short time.
           </>
         ) : (
           "Open the confirmation link we emailed you to activate your account. The link works once and expires after a short time."
         )}
       </p>
 
+      <p className="text-sm leading-relaxed text-muted-foreground">
+        Nothing there? Look in the spam folder. If this address already has an account, no email is
+        sent: sign in, or{" "}
+        <Link href={routes.forgotPassword} className="font-medium text-foreground underline decoration-border-strong underline-offset-4 hover:decoration-foreground">reset the password</Link>.
+      </p>
+
       {notice ? (
         notice.tone === "error" ? (
-          <AuthNotice message={notice.text} />
+          <AuthNotice tone="danger" message={notice.text} />
         ) : (
           <p role="status" className="text-sm text-success-700">
             {notice.text}
@@ -65,7 +72,7 @@ export function VerifyEmailView({ email }: { email?: string }) {
           </Button>
         ) : null}
         <Link
-          href={routes.signIn}
+          href={withNext(routes.signIn, next)}
           className={cn(
             buttonVariants({ variant: "ghost" }),
             "w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60 focus-visible:ring-offset-2 focus-visible:ring-offset-background",

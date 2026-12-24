@@ -7,7 +7,7 @@ import {
   Check,
   Copy,
   FileText,
-  MessageSquare,
+  ArrowUpRight,
   RefreshCw,
   Square,
   ThumbsDown,
@@ -15,6 +15,8 @@ import {
   TriangleAlert,
   Sparkles,
 } from "lucide-react";
+import { PersonTrigger } from "@/components/people/person-popover";
+import { personOfHref } from "@/lib/people/identity";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -289,26 +291,26 @@ export function CopilotChat({
       {/* Messages */}
       <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         {empty ? (
-          <div className="mx-auto flex h-full max-w-lg flex-col items-center justify-center gap-4 text-center">
-            <span className="flex size-11 items-center justify-center rounded-xl border bg-surface">
-              <MessageSquare className="size-5 text-brand-500" aria-hidden="true" />
-            </span>
+          <div className="mx-auto flex min-h-full max-w-xl flex-col justify-center gap-6">
             <div>
-              <p className="text-sm font-medium text-foreground">Ask MeetingOS</p>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Every answer is grounded in your authorized meetings, decisions, actions, notes and
-                inbox — with citations you can open.
+              <p className={cn("text-balance font-semibold leading-[1.1] tracking-[-0.03em] text-foreground", compact ? "text-[22px]" : "text-[30px] sm:text-[40px]")}>
+                What do you need to know?
+              </p>
+              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+                Answers are grounded in your authorized meetings, decisions, actions, notes and inbox — with
+                citations you can open.
               </p>
             </div>
-            <div className="grid w-full gap-1.5">
+            <div className={cn("grid w-full gap-2", !compact && "sm:grid-cols-2")}>
               {(suggestions ?? SUGGESTED_QUESTIONS).slice(0, compact ? 3 : 6).map((s) => (
                 <button
                   key={s}
                   type="button"
                   onClick={() => send(s)}
-                  className="rounded-lg border bg-surface px-3 py-2 text-left text-sm text-muted-foreground transition-colors hover:border-brand-300 hover:text-foreground"
+                  className="group flex items-center justify-between gap-3 rounded-lg border bg-background px-3.5 py-2.5 text-left text-sm max-sm:nth-[n+5]:hidden text-foreground transition-colors hover:border-border-strong hover:bg-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
                 >
                   {s}
+                  <ArrowUpRight className="size-3.5 shrink-0 text-subtle-foreground transition-colors group-hover:text-foreground" aria-hidden="true" />
                 </button>
               ))}
             </div>
@@ -390,7 +392,7 @@ export function CopilotChat({
             {/* Safe-action proposals */}
             {proposals.length > 0 && (
               <div className="flex flex-col gap-2">
-                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                <p className="text-xs font-medium text-muted-foreground">
                   Suggested actions — nothing happens until you approve
                 </p>
                 {proposals.map((proposal) => {
@@ -421,7 +423,7 @@ export function CopilotChat({
                         <p
                           className={cn(
                             "mt-2 flex items-center gap-2 text-xs",
-                            result.status === "executed" || result.status === "done" ? "text-success-700" : result.status === "rejected" ? "text-muted-foreground" : "text-danger-600",
+                            result.status === "executed" || result.status === "done" ? "text-success-700" : result.status === "rejected" ? "text-muted-foreground" : "text-danger-700",
                           )}
                         >
                           {result.status === "executed" && <Check className="size-3.5" aria-hidden="true" />}
@@ -451,7 +453,7 @@ export function CopilotChat({
                         ? "Daily AI limit reached"
                         : "Something went wrong"}
                   </p>
-                  <p className="mt-0.5 text-danger-600">{error.message}</p>
+                  <p className="mt-0.5 text-danger-700">{error.message}</p>
                   {lastQuestion && error.code !== "ai-unavailable" && error.code !== "budget-exhausted" && (
                     <Button variant="outline" size="sm" className="mt-2" onClick={() => send(lastQuestion)}>
                       <RefreshCw aria-hidden="true" /> Try again
@@ -611,35 +613,40 @@ function SourceCards({
       </button>
       {open && (
         <div className="grid gap-1.5 sm:grid-cols-2">
-          {sources.map((source) => (
-            <Link
-              key={source.ref}
-              href={source.url}
-              className="group rounded-lg border bg-surface px-3 py-2 transition-colors hover:border-brand-300"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-[11px] font-medium text-brand-600">
-                  {source.ref}
-                  <span className="text-subtle-foreground">·</span>
-                  {source.label}
-                </span>
-                {source.via === "structured" && (
-                  <Badge variant="brand" size="sm">exact</Badge>
-                )}
-              </div>
-              <p className="mt-1 line-clamp-2 text-xs font-medium text-foreground group-hover:underline">
-                {source.title}
-              </p>
-              {source.excerpt && (
-                <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-                  {source.excerpt}
+          {sources.map((source) => {
+            const person = personOfHref(source.url);
+            const card = "group rounded-lg border bg-surface px-3 py-2 text-left transition-colors hover:border-brand-300";
+            const content = (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-[11px] font-medium text-brand-600">
+                    {source.ref}
+                    <span className="text-subtle-foreground">·</span>
+                    {source.label}
+                  </span>
+                  {source.via === "structured" && (
+                    <Badge variant="brand" size="sm">exact</Badge>
+                  )}
+                </div>
+                <p className="mt-1 line-clamp-2 text-xs font-medium text-foreground group-hover:underline">
+                  {source.title}
                 </p>
-              )}
-              {formatDateLabel(source.dateIso) && (
-                <p className="mt-1 text-[11px] text-subtle-foreground">{formatDateLabel(source.dateIso)}</p>
-              )}
-            </Link>
-          ))}
+                {source.excerpt && (
+                  <p className="mt-0.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+                    {source.excerpt}
+                  </p>
+                )}
+                {formatDateLabel(source.dateIso) && (
+                  <p className="mt-1 text-[11px] text-subtle-foreground">{formatDateLabel(source.dateIso)}</p>
+                )}
+              </>
+            );
+            return person ? (
+              <PersonTrigger key={source.ref} person={person} name={source.title} label={`${source.ref}, ${source.title}. Show profile`} className={card}>{content}</PersonTrigger>
+            ) : (
+              <Link key={source.ref} href={source.url} className={card}>{content}</Link>
+            );
+          })}
         </div>
       )}
     </div>
@@ -692,7 +699,7 @@ function FeedbackButtons({
         aria-label="Not helpful"
         title="Not helpful"
         onClick={() => onFeedback(message, "down")}
-        className={message.feedback === "down" ? "text-danger-600" : ""}
+        className={message.feedback === "down" ? "text-danger-700" : ""}
       >
         <ThumbsDown aria-hidden="true" />
       </Button>

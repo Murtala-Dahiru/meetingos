@@ -14,6 +14,7 @@
  * authorization.
  */
 
+import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 import { prisma } from "@/lib/server/db";
 import { organizedMeetingsWhere } from "@/lib/server/tenant";
 import { isActiveOrganizer } from "@/lib/server/tenant";
@@ -417,6 +418,8 @@ async function recheckHit(
     select: { userId: true, organizationId: true },
   });
   if (!record) return false;
+  // An organization that switched AI off keeps its meetings out, wherever the question is asked.
+  if (!(await getOrgPolicy(record.organizationId)).aiEnabled) return false;
   if (await isActiveOrganizer(user.id, record)) return true;
 
   // Foreign meeting: participant row (not removed) or live invitation.

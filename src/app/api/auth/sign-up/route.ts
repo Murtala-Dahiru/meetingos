@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerSupabase } from "@/lib/server/supabase";
 import { writeAudit } from "@/lib/server/audit";
-import { appOrigin, fail, limited } from "@/lib/server/auth-http";
+import { confirmationUrl, fail, limitedEverywhere } from "@/lib/server/auth-http";
 
 const bodySchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -14,6 +14,8 @@ const bodySchema = z.object({
     .refine((value) => /[a-zA-Z]/.test(value) && /[0-9]/.test(value), {
       message: "Include at least one letter and one number.",
     }),
+  /** Where the person was going, such as an invitation. */
+  next: z.string().max(2000).optional(),
 });
 
 /**
@@ -23,7 +25,7 @@ const bodySchema = z.object({
  * already registered, so the endpoint can't be used to enumerate accounts.
  */
 export async function POST(request: Request) {
-  const blocked = limited(request, "sign-up", 10);
+  const blocked = await limitedEverywhere(request, "sign-up", 10);
   if (blocked) return blocked;
 
   const parsed = bodySchema.safeParse(await request.json().catch(() => null));
@@ -37,8 +39,8 @@ export async function POST(request: Request) {
     email,
     password,
     options: {
-      data: { name },
-      emailRedirectTo: `${appOrigin(request)}/auth/callback?next=/onboarding`,
+      data: { name, onboarding: { status: "pending", step: "profile" } },
+      emailRedirectTo: confirmationUrl(request, parsed.data.next),
     },
   });
 

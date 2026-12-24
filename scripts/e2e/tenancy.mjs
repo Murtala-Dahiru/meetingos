@@ -8,6 +8,10 @@
  * sent), two organizations, drives the real HTTP API, queries the Data API with
  * each user's own JWT (RLS), probes the database tenant guards directly, then
  * deletes everything it created.
+ *
+ * For a server on a preview schema (scripts/dev-isolated.mjs) add
+ * `--schema preview_<name>`. The Data API only serves `public`, so the checks
+ * that somebody CAN read their own rows through it are then reported as skipped.
  */
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -22,9 +26,21 @@ const env = Object.fromEntries(
 );
 const admin = createClient(env.SUPABASE_URL, env.SUPABASE_SECRET_KEY, { auth: { persistSession: false } });
 const db = new pg.Client({ connectionString: env.DIRECT_URL, ssl: { rejectUnauthorized: false } });
+// A dropped connection fails the checks that need it instead of ending the run without a result.
+db.on("error", () => {});
+
+const schema = process.argv.includes("--schema") ? process.argv[process.argv.indexOf("--schema") + 1] : "";
+if (schema && !/^preview_[a-z0-9_]+$/.test(schema)) throw new Error("--schema takes a preview_<name> schema");
 
 let failures = 0;
+let skipped = 0;
 const results = [];
+/** For what only a server on the `public` schema can show. */
+const checkLive = (name, ok, detail) => {
+  if (!schema) return check(name, ok, detail);
+  skipped++;
+  results.push(`SKIP  ${name}`);
+};
 function check(name, ok, detail = "") {
   results.push(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? "  — " + detail : ""}`);
   if (!ok) failures++;
@@ -81,6 +97,7 @@ const tokenOf = (url) => url.split("/invite/")[1];
 
 try {
   await db.connect();
+  if (schema) await db.query(`set search_path to "${schema}"`);
   for (const k of ["ownerA", "adminA", "memberA", "ownerB", "outsider"]) await mkUser(k);
   check("five confirmed users signed in", Object.keys(U).length === 5);
 
@@ -170,21 +187,21 @@ try {
   // ── Direct database access with each user's JWT (RLS) ─────────────────────
   let q = await U.memberA.rls.from("Organization").select("id");
   const visibleOrgs = (q.data ?? []).map((o) => o.id);
-  check("RLS: member sees own orgs only (A + personal)", !q.error && visibleOrgs.includes(orgA) && !visibleOrgs.includes(orgB) && visibleOrgs.length === 2, `${visibleOrgs.length} rows`);
+  checkLive("RLS: member sees own orgs only (A + personal)", !q.error && visibleOrgs.includes(orgA) && !visibleOrgs.includes(orgB) && visibleOrgs.length === 2, `${visibleOrgs.length} rows`);
   q = await U.memberA.rls.from("Membership").select("organizationId");
   check("RLS: memberships of other orgs invisible", !q.error && (q.data ?? []).every((m) => m.organizationId !== orgB));
   q = await U.ownerB.rls.from("MeetingRecord").select("id").eq("id", meetingA);
   check("RLS: other org cannot read the meeting", !q.error && q.data.length === 0);
   q = await U.ownerA.rls.from("MeetingRecord").select("id,title").eq("id", meetingA);
-  check("RLS: org owner can read the meeting", !q.error && q.data.length === 1);
+  checkLive("RLS: org owner can read the meeting", !q.error && q.data.length === 1);
   q = await U.memberA.rls.from("MeetingRecord").select("id").eq("id", meetingA);
-  check("RLS: organizer can read own meeting", !q.error && q.data.length === 1);
+  checkLive("RLS: organizer can read own meeting", !q.error && q.data.length === 1);
   q = await U.memberA.rls.from("MeetingRecord").select("prepNotes").eq("id", meetingA);
   check("RLS: private prepNotes column not readable", Boolean(q.error));
   q = await U.memberA.rls.from("OrganizationInvitation").select("id");
   check("RLS: members cannot read invitations", !q.error && q.data.length === 0);
   q = await U.adminA.rls.from("OrganizationInvitation").select("id,email");
-  check("RLS: admins read their org's invitations", !q.error && q.data.length >= 1);
+  checkLive("RLS: admins read their org's invitations", !q.error && q.data.length >= 1);
   q = await U.adminA.rls.from("OrganizationInvitation").select("tokenHash");
   check("RLS: token hash column never readable", Boolean(q.error));
   q = await U.ownerB.rls.from("OrganizationInvitation").select("id").eq("organizationId", orgA);
@@ -254,11 +271,17 @@ try {
     if (r?.status !== 200) check(`cleanup: owner deletes ${name}`, false, `status ${r?.status}`);
   }
   for (const u of Object.values(U)) await admin.auth.admin.deleteUser(u.id).catch(() => {});
-  const left = (await db.query(`select count(*)::int n from "User" where email like $1`, [`%-${tag}@meetingos-test.invalid`])).rows[0].n;
-  const orgsLeft = (await db.query(`select count(*)::int n from "Organization" where name like $1`, [`%${tag}`])).rows[0].n;
-  check("cleanup: no users or orgs left behind", left === 0 && orgsLeft === 0, `users ${left}, orgs ${orgsLeft}`);
-  await db.end();
+  try {
+    // Deleting an account at Supabase clears its rows in `public` only.
+    if (schema) await db.query(`delete from "User" where email like $1`, [`%-${tag}@meetingos-test.invalid`]);
+    const left = (await db.query(`select count(*)::int n from "User" where email like $1`, [`%-${tag}@meetingos-test.invalid`])).rows[0].n;
+    const orgsLeft = (await db.query(`select count(*)::int n from "Organization" where name like $1`, [`%${tag}`])).rows[0].n;
+    check("cleanup: no users or orgs left behind", left === 0 && orgsLeft === 0, `users ${left}, orgs ${orgsLeft}`);
+    await db.end();
+  } catch (e) {
+    check("cleanup: verified in the database", false, e.message);
+  }
   console.log(results.join("\n"));
-  console.log(`\n${results.length - failures}/${results.length} passed`);
+  console.log(`\n${results.length - failures - skipped}/${results.length - skipped} passed${skipped ? `, ${skipped} skipped` : ""}`);
   process.exit(failures ? 1 : 0);
 }

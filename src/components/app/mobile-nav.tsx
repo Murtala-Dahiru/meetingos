@@ -1,11 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { Building2, ExternalLink, LogOut, Settings } from "lucide-react";
 import { NavItem } from "@/components/app/nav-item";
 import { Logo } from "@/components/shared/logo";
 import { Separator } from "@/components/ui/separator";
 import { modules } from "@/lib/config";
+import { beforeSignOut } from "@/lib/communicate/before-sign-out";
 import { routes } from "@/lib/routes";
 import {
   Drawer,
@@ -14,7 +16,7 @@ import {
   DrawerHeader,
   DrawerTitle,
 } from "@/components/ui/drawer";
-import { usePreferences } from "@/lib/preferences";
+import { useAccount } from "@/lib/account-context";
 
 /** Mobile navigation drawer — the full sidebar experience on small screens. */
 export function MobileNav({
@@ -24,8 +26,9 @@ export function MobileNav({
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
-  const { preferences } = usePreferences();
-  const workspaceName = preferences.workspace.name || "Personal Workspace";
+  const router = useRouter();
+  const account = useAccount();
+  const workspaceName = account?.activeOrganization.name ?? "Personal Workspace";
 
   return (
     <Drawer open={open} onOpenChange={onOpenChange} side="left" className="max-w-xs">
@@ -83,14 +86,21 @@ export function MobileNav({
           <ExternalLink className="size-4.5" aria-hidden="true" />
           MeetingOS website
         </Link>
-        <Link
-          href={routes.signIn}
-          onClick={() => onOpenChange(false)}
-          className="flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-surface-strong hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
+        <button
+          type="button"
+          onClick={async () => {
+            // End the Supabase session server-side (not just navigate away).
+            onOpenChange(false);
+            await beforeSignOut();
+            await fetch("/api/auth/sign-out", { method: "POST" }).catch(() => undefined);
+            router.replace(routes.signIn);
+            router.refresh();
+          }}
+          className="flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-left text-sm font-medium text-muted-foreground transition-colors hover:bg-surface-strong hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-500/60"
         >
           <LogOut className="size-4.5" aria-hidden="true" />
           Sign out
-        </Link>
+        </button>
       </DrawerBody>
     </Drawer>
   );

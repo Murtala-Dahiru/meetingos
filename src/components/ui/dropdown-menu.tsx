@@ -20,7 +20,7 @@ export function DropdownMenuContent({
         sideOffset={sideOffset}
         collisionPadding={collisionPadding}
         className={cn(
-          "z-50 min-w-52 overflow-hidden rounded-xl border bg-background p-1 shadow-lg outline-none animate-zoom-in",
+          "z-50 min-w-52 overflow-hidden rounded-xl border bg-elevated p-1 shadow-lg outline-none animate-zoom-in",
           className,
         )}
         {...props}
@@ -44,15 +44,22 @@ export function DropdownMenuItem({
       className={cn(
         "flex cursor-default select-none items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-foreground outline-none transition-colors data-[highlighted]:bg-surface-strong data-[disabled]:pointer-events-none data-[disabled]:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-muted-foreground",
         variant === "destructive" &&
-          "text-danger-700 data-[highlighted]:bg-danger-50 [&_svg]:text-danger-600",
+          "text-danger-700 data-[highlighted]:bg-danger-50 [&_svg]:text-danger-700",
         className,
       )}
       {...props}
     >
-      {children}
-      {shortcut ? (
-        <span className="ml-auto text-2xs tracking-wide text-subtle-foreground">{shortcut}</span>
-      ) : null}
+      {/* With `asChild` the one child is the item; a second one, even null, breaks it. */}
+      {props.asChild ? (
+        children
+      ) : (
+        <>
+          {children}
+          {shortcut ? (
+            <span className="ml-auto text-2xs tracking-wide text-subtle-foreground">{shortcut}</span>
+          ) : null}
+        </>
+      )}
     </DropdownMenuPrimitive.Item>
   );
 }
@@ -88,14 +95,14 @@ export function DropdownMenuCheckboxItem({
     <DropdownMenuPrimitive.CheckboxItem
       checked={checked}
       className={cn(
-        "relative flex cursor-default select-none items-center gap-2.5 rounded-md py-1.5 pl-8 pr-2.5 text-sm text-foreground outline-none transition-colors data-[highlighted]:bg-surface-strong data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+        "relative flex cursor-default select-none items-center gap-2.5 rounded-md py-1.5 pl-8 pr-2.5 text-sm text-foreground [&_svg]:size-4 [&_svg]:shrink-0 [&_svg]:text-subtle-foreground outline-none transition-colors data-[highlighted]:bg-surface-strong data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
         className,
       )}
       {...props}
     >
       <span className="absolute left-2.5 flex size-3.5 items-center justify-center">
         <DropdownMenuPrimitive.ItemIndicator>
-          <span className="size-1.5 rounded-full bg-brand-600" />
+          <span className="block size-1.5 rounded-full bg-brand-600" />
         </DropdownMenuPrimitive.ItemIndicator>
       </span>
       {children}

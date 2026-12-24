@@ -5,7 +5,7 @@ import { connectDevAccount } from "@/lib/server/inbox/accounts";
 import { runSync } from "@/lib/server/inbox/sync";
 import { getConversationDetail, getInboxData } from "@/lib/server/inbox/queries";
 import { saveDraft, sendDraft } from "@/lib/server/inbox/operations";
-import { upsertFollowUpSuggestions } from "@/lib/server/inbox/followups";
+import { syncFollowUpSuggestions } from "@/lib/server/inbox/followups";
 
 /**
  * Pipeline integration tests (Part 12): the development provider runs the
@@ -162,13 +162,13 @@ describe("inbox pipeline", () => {
       })),
     };
 
-    await upsertFollowUpSuggestions(userA.id, input);
+    await syncFollowUpSuggestions(userA.id, [input]);
     const afterFirst = await prisma.followUp.count({
       where: { userId: userA.id, conversationId: conversation.id, origin: "ai-suggested" },
     });
     expect(afterFirst).toBeGreaterThan(0);
 
-    await upsertFollowUpSuggestions(userA.id, input);
+    await syncFollowUpSuggestions(userA.id, [input]);
     const afterSecond = await prisma.followUp.count({
       where: { userId: userA.id, conversationId: conversation.id, origin: "ai-suggested" },
     });
