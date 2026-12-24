@@ -90,6 +90,8 @@ export default async function setup() {
   // Supabase has these from the start; a plain Postgres on this computer or in CI doesn't.
   if (/^(localhost|127\.0\.0\.1)$/.test(new URL(base).hostname)) {
     await runSql(base, "CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA extensions;");
+    // Roles belong to the whole server, and another run may be making them too.
+    await runSql(base, ["anon", "authenticated", "service_role"].map((role) => `DO $$ BEGIN CREATE ROLE ${role} NOLOGIN; EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;`).join("\n"));
   }
   await runSql(base, [`CREATE SCHEMA "${schema}"; SET search_path = "${schema}", extensions;`, tables, ...guards].join("\n"));
 

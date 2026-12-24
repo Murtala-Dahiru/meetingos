@@ -40,6 +40,10 @@ node scripts/db/health.mjs              # reads the state of a database
 - `DATABASE_URL`: transaction pooler, for the app. `connection_limit` × servers must stay below the pooler's size.
 - `DIRECT_URL`: session pooler, for migrations and tools.
 
+## Time zone
+
+The database must run in UTC, as Supabase does. Times are stored without a zone, and SQL that uses `now()` is off by the difference otherwise. Check with `SHOW timezone`.
+
 ## Rules for new queries
 
 - Start from the person or the organization, and use an index. Try it on the load-test data (`scripts/load`), not on ten rows.
