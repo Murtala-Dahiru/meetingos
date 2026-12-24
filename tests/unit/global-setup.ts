@@ -87,6 +87,10 @@ export default async function setup() {
     return migration.slice(migration.indexOf("-- GUARDS START"), migration.indexOf("-- GUARDS END"));
   });
   if (/\bpublic\./.test([tables, ...guards].join("\n").replace(/--.*$/gm, ""))) throw new Error("The test schema's SQL names the public schema. Refusing to run it.");
+  // Supabase has these from the start; a plain Postgres on this computer or in CI doesn't.
+  if (/^(localhost|127\.0\.0\.1)$/.test(new URL(base).hostname)) {
+    await runSql(base, "CREATE SCHEMA IF NOT EXISTS extensions; CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions; CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA extensions;");
+  }
   await runSql(base, [`CREATE SCHEMA "${schema}"; SET search_path = "${schema}", extensions;`, tables, ...guards].join("\n"));
 
   return async () => {
