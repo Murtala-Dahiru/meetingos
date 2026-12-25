@@ -12,7 +12,7 @@ A service without credentials is off, and the interface says so. All names below
 | Address books | `GOOGLE_CONTACTS_*`, `OUTLOOK_CONTACTS_*` | Same |
 | Zoom | `ZOOM_*` | Same |
 | Push messages | `VAPID_*` | Never tried with a real push service |
-| AI | the settings of `z-ai-web-dev-sdk` | No provider |
+| AI | `AI_BASE_URL`, `AI_API_KEY`, `AI_MODEL` | No provider |
 
 ## Two kinds of outgoing mail
 

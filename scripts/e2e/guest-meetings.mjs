@@ -3,7 +3,7 @@
  *
  *   node scripts/e2e/guest-meetings.mjs <chrome|edge> <origin> <part> <host.json> <other.json> <folder>
  *
- * Parts: meeting (everything in the room), door (who gets in and who doesn't), screens (sizes and devices),
+ * Parts: meeting (everything in the room), ending (removing somebody, ending for everybody), door (who gets in and who doesn't), screens (sizes and devices),
  * outage (the media server goes away: OUTAGE_FILE names a file whose number of seconds whoever runs that server obeys).
  * The two accounts come from make-test-user.mjs and must not share an organization.
  */
@@ -187,6 +187,22 @@ if (part === "meeting") {
     await late.says("Guest check");
     await late.close();
     await inRoom(guest, 5);
+  });
+  same("script errors of the guest", guest.errors, []);
+  same("script errors of the host", host.errors, []);
+}
+
+if (part === "ending") {
+  const meeting = await meetingOf(host, { waitingRoomEnabled: false });
+  const guest = await person("guest");
+  await step("the host is in the room, and a guest joins without waiting", async () => {
+    await host.go(`${origin}/meetings/join/${meeting.id}`);
+    await host.press("Start or join");
+    await inRoom(host);
+    await knock(guest, meeting.path, "Gina Guest");
+    await guest.press("Join now");
+    await inRoom(guest);
+    await host.press("People");
   });
   await step("removed by the host, the guest is out, is told so, and can't come back", async () => {
     await host.press("Actions for Gina Guest");

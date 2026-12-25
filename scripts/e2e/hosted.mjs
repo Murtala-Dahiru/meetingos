@@ -207,11 +207,13 @@ try {
     const joined = await api(ben, "/api/invitations/accept", { token: url.split("/").pop() });
     must("not joined", joined.status === 200, joined);
   });
+  let talkId;
   await step("G  a message arrives in the other browser and stays", async () => {
     const people = await api(ben, "/api/people/me");
     const talk = await api(ada, "/api/communicate/conversations", { kind: "direct", userId: people.body?.data?.id ?? (await userId(ben.email)) });
     const id = talk.body?.data?.id ?? talk.body?.data?.conversationId;
     must("no conversation", id, talk);
+    talkId = id;
     await ben.go(`${origin}/communicate/${id}`);
     await wait(4000);
     const start = Date.now();
@@ -223,6 +225,27 @@ try {
     await wait(1500);
     await ben.says(`Good morning ${tag}`, 40);
     return `arrived within ${(took / 1000).toFixed(1)} s`;
+  });
+  await step("G  a file sent in the conversation reaches the other person, and nobody else", async () => {
+    const words = `Attachment ${tag}`;
+    const permit = await api(ada, "/api/communicate/files", { conversationId: talkId, fileName: "notes.txt", sizeBytes: words.length });
+    const { fileId, uploadUrl, contentType } = permit.body?.data ?? {};
+    must("no permission to upload", uploadUrl, permit.status);
+    // The way the browser does it: straight to storage, under the page's security policy.
+    const put = await ada.run(`fetch(${JSON.stringify(uploadUrl)},{method:'PUT',headers:{'Content-Type':${JSON.stringify(contentType)}},body:${JSON.stringify(words)}}).then((r)=>r.status)`);
+    must("storage refused it", put === 200, put);
+    const kept = await api(ada, `/api/communicate/files/${fileId}`, {});
+    must("not kept", kept.status === 200, kept);
+    const sent = await api(ada, `/api/communicate/conversations/${talkId}/messages`, { clientId: randomBytes(12).toString("hex"), body: "", fileIds: [fileId] });
+    must("not sent", sent.status === 200, sent);
+    const read = await ben.run(`fetch("/api/communicate/files/${fileId}").then(async(r)=>[r.status,await r.text()])`);
+    must("the other person can't read it", read[0] === 200 && read[1] === words, read);
+    const eve = await account("Eve");
+    await at(eve, "/onboarding");
+    const refused = [await api(eve, `/api/communicate/files/${fileId}`), await api(eve, `/api/communicate/conversations/${talkId}/messages`)].map((a) => a.status);
+    must("an outsider got in", refused.every((status) => [401, 403, 404].includes(status)), refused);
+    must("a visitor got in", (await fetch(`${origin}/api/communicate/files/${fileId}`, { redirect: "manual" })).status === 401);
+    await eve.close();
   });
   await step("H  somebody else's meeting, event and organization stay shut", async () => {
     const answers = [

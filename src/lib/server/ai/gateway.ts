@@ -46,6 +46,7 @@ export class AiDisabledError extends Error {
 }
 
 type ZaiModule = typeof import("z-ai-web-dev-sdk").default;
+type Provider = Awaited<ReturnType<ZaiModule["create"]>>;
 
 let sdkPromise: Promise<ZaiModule> | null = null;
 
@@ -55,6 +56,24 @@ async function loadSdk(): Promise<ZaiModule> {
   }
   return sdkPromise;
 }
+
+/**
+ * The provider's address and key. From AI_BASE_URL and AI_API_KEY where there
+ * are server settings; the SDK by itself only reads a `.z-ai-config` file,
+ * and a host such as Vercel has no place for one.
+ */
+async function provider(): Promise<Provider> {
+  const ZAI = await loadSdk();
+  const baseUrl = process.env.AI_BASE_URL?.trim().replace(/\/+$/, "");
+  const apiKey = process.env.AI_API_KEY?.trim();
+  if (!baseUrl && !apiKey) return ZAI.create();
+  if (!baseUrl || !apiKey) throw new AiUnavailableError();
+  // The types hide the constructor that `create` itself uses.
+  return new (ZAI as unknown as new (config: { baseUrl: string; apiKey: string }) => Provider)({ baseUrl, apiKey });
+}
+
+/** Providers reached by their own address need to be told which model; the SDK's gateway chooses one. */
+const model = () => (process.env.AI_MODEL?.trim() ? { model: process.env.AI_MODEL.trim() } : {});
 
 export type AiState = "ready" | "not-configured" | "organization-off";
 export const AI_STATE_MESSAGE: Record<Exclude<AiState, "ready">, string> = {
@@ -74,8 +93,7 @@ async function organizationAllows(): Promise<boolean> {
 /** The server has a provider to ask, whoever may use it. */
 export async function aiConfigured(): Promise<boolean> {
   try {
-    const ZAI = await loadSdk();
-    await ZAI.create(); // reads the local provider configuration; no request
+    await provider(); // reads the configuration; no request
     return true;
   } catch {
     return false;
@@ -121,11 +139,11 @@ export async function runLlm(asked: ChatInput, signal?: AbortSignal): Promise<Ll
   const timeoutMs = input.timeoutMs ?? 30_000;
   if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
 
-  const ZAI = await loadSdk();
-  const zai = await ZAI.create();
+  const zai = await provider();
 
   const completion = await raceTimeout(
     zai.chat.completions.create({
+      ...model(),
       messages: [
         { role: "system", content: input.system },
         { role: "user", content: input.user },
@@ -155,10 +173,10 @@ export async function* streamLlm(
   signal?: AbortSignal,
 ): AsyncGenerator<string, void, unknown> {
   const input = await prepare(asked);
-  const ZAI = await loadSdk();
-  const zai = await ZAI.create();
+  const zai = await provider();
 
   const stream = (await zai.chat.completions.create({
+    ...model(),
     messages: [
       { role: "system", content: input.system },
       { role: "user", content: input.user },

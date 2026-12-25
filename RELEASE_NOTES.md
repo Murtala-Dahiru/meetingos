@@ -1,5 +1,16 @@
 # Release notes
 
+## 0.1.2, 25 December 2026: checks on the hosted app
+
+**Repaired**
+- The AI provider could only be set in a file on the server's disk, which Vercel doesn't have, so AI could never be switched on there. Now `AI_BASE_URL`, `AI_API_KEY` and `AI_MODEL` do it.
+
+**New**
+- `scripts/db/schedule-jobs.mjs` lets Supabase call the background jobs every minute. Not switched on yet: it needs `CRON_SECRET`.
+- `scripts/e2e/hosted-booking.mjs` checks public booking on the deployed site; `hosted.mjs` also sends a file and tries to open it as an outsider.
+
+**Still off on the hosted site:** video (`LIVEKIT_*`), registration without a confirmation email, background jobs, AI, outgoing mail.
+
 ## 0.1.1, 25 December 2026: repair of the hosted app
 
 **Why it failed**

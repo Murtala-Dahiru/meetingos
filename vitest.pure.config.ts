@@ -13,7 +13,7 @@ const config = mergeConfig(base, defineConfig({}));
 config.test = {
   ...config.test,
   globalSetup: [],
-  include: ["availability-engine", "calendar-hours", "calendar-layout", "calendar-providers", "calendar-recurrence", "calendar-tz", "communicate-call-people", "communicate-client", "communicate-pure", "communicate-store", "file-storage", "meetings-pure", "meetings-stage", "scheduling-rules", "sanitize", "settings-pure", "public-auth", "display-clock", "operations"].map(
+  include: ["availability-engine", "calendar-hours", "calendar-layout", "calendar-providers", "calendar-recurrence", "calendar-tz", "communicate-call-people", "communicate-client", "communicate-pure", "communicate-store", "file-storage", "meetings-pure", "meetings-stage", "scheduling-rules", "sanitize", "settings-pure", "public-auth", "display-clock", "operations", "ai-provider"].map(
     (name) => `tests/unit/${name}.test.ts`,
   ),
 };

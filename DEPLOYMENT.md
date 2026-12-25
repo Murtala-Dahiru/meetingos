@@ -8,7 +8,7 @@ The app runs on Vercel at <https://meetingos-dusky.vercel.app>, with the Supabas
 - A changed setting counts from the next deployment on.
 - Set `APP_URL` to the address of the site, without a path. If it is missing or a `localhost` address copied from `.env`, the app uses the one Vercel gave it, and treats a local `LIVEKIT_URL` as no video. `VERCEL` turns on the relay between instances by itself.
 - Files over 4.5 MB can't be uploaded to a meeting ([why](PROJECT_ARCHITECTURE.md#known-limits)).
-- Nothing calls the scheduled jobs. They need `CRON_SECRET` and a scheduler that runs every minute.
+- Nothing calls the scheduled jobs until `CRON_SECRET` is set and [a scheduler](#scheduled-jobs) runs.
 
 ## Registration without confirmation emails
 
@@ -48,6 +48,8 @@ On Vercel, or as a long-running Node process (`npm run build`, `npm start`) behi
 ## Scheduled jobs
 
 Every minute, with `Authorization: Bearer <CRON_SECRET>`: `/api/inbox/cron`, `/api/calendar/cron`, `/api/communicate/cron`. They answer 200, or 500 if a part failed; let the scheduler raise an alarm for that.
+
+Supabase can be that scheduler: put the same `CRON_SECRET` on Vercel and into `.env`, deploy, then `node scripts/db/schedule-jobs.mjs https://<site>` says what it would change and `--apply` does it. `--status` shows the last answers, `--remove` stops it.
 
 ## Release checklist
 
