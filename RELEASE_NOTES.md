@@ -5,6 +5,7 @@
 **Why it failed**
 - The code was deployed without its last five migrations. Every screen that reads one of the new tables crashed (Home, Calendar, People, profile settings, setup), and links to meetings couldn't be made. Run `npx prisma migrate deploy` before deploying.
 - Registration waited for an email nobody sends yet ([setting](DEPLOYMENT.md#registration-without-confirmation-emails)).
+- `APP_URL` on Vercel was `http://localhost:3000`, copied from a local `.env`. Confirmation, reset and invitation links led to the reader's own computer.
 - When the state of the setup couldn't be read, the account counted as set up. That is how a refresh skipped it.
 - "Try again" on error pages drew the same failure again without asking the server.
 - The functions ran in Washington, the database in Ireland.
@@ -13,6 +14,7 @@
 - An unfinished setup can't be skipped by address or refresh; "Finish later" still works. If its state can't be read, the page says so and offers to try again.
 - `/api/health` and the log say when the database is behind the code. Failures the app frame used to swallow are logged.
 - Unconfirmed addresses open nothing meant for their owner ([rules](SECURITY.md#addresses-nobody-confirmed)).
+- On Vercel a local `APP_URL` or `LIVEKIT_URL` is never used.
 - Copying a link works in browsers without the clipboard interface, and if all fails the link is shown.
 - Changes in a meeting reach people on other server instances.
 - `scripts/e2e/hosted.mjs` walks through a deployed site as two people and a guest.

@@ -4,6 +4,7 @@ import { cronRoute } from "@/lib/server/cron";
 import { patientFetch } from "@/lib/server/patient-fetch";
 import { rateLimit, rememberedWindows, resetRateLimits } from "@/lib/server/rate-limit";
 import { cleanMessage, reportError } from "@/lib/server/report-error";
+import { correctHostedSettings } from "@/lib/hosted-settings";
 import { startupProblems } from "@/lib/server/startup-check";
 
 /** What keeps the service running and tells its operator when it doesn't. Needs no database. */
@@ -73,6 +74,25 @@ describe("start-up check", () => {
     expect(problems).not.toContain("example.com");
   });
   it("asks for less on somebody's own computer", () => expect(startupProblems({ ...complete, APP_URL: "http://localhost:3000", CRON_SECRET: "" })).toEqual([]));
+});
+
+describe("settings copied from a local computer to Vercel", () => {
+  const local = { VERCEL: "1", VERCEL_ENV: "production", VERCEL_PROJECT_PRODUCTION_URL: "site.example", VERCEL_URL: "one-deployment.example", APP_URL: "http://localhost:3000", LIVEKIT_URL: "ws://localhost:7880" };
+  const after = (env: Record<string, string | undefined>) => {
+    const copy = { ...env };
+    const said = correctHostedSettings(copy).length;
+    return [copy.APP_URL, copy.LIVEKIT_URL, said];
+  };
+  it("don't send anybody to localhost", () => {
+    expect(after(local)).toEqual(["https://site.example", undefined, 2]);
+    expect(after({ ...local, VERCEL_ENV: "preview" })[0]).toBe("https://one-deployment.example");
+    expect(after({ ...local, APP_URL: undefined })[0]).toBe("https://site.example");
+  });
+  it("leaves real addresses, and other hosts, alone", () => {
+    const real = { ...local, APP_URL: "https://own.example", LIVEKIT_URL: "wss://video.example" };
+    expect(after(real)).toEqual(["https://own.example", "wss://video.example", 0]);
+    expect(after({ ...local, VERCEL: undefined })).toEqual(["http://localhost:3000", "ws://localhost:7880", 0]);
+  });
 });
 
 describe("rate limits in memory", () => {

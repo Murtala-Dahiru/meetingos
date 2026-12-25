@@ -6,7 +6,7 @@ The app runs on Vercel at <https://meetingos-dusky.vercel.app>, with the Supabas
 
 - `vercel.json` runs the functions in Dublin (`dub1`), next to the database. In Washington, Vercel's default, every query crossed the ocean.
 - A changed setting counts from the next deployment on.
-- Set `APP_URL` to the address of the site, without a path. `VERCEL` turns on the relay between instances by itself.
+- Set `APP_URL` to the address of the site, without a path. If it is missing or a `localhost` address copied from `.env`, the app uses the one Vercel gave it, and treats a local `LIVEKIT_URL` as no video. `VERCEL` turns on the relay between instances by itself.
 - Files over 4.5 MB can't be uploaded to a meeting ([why](PROJECT_ARCHITECTURE.md#known-limits)).
 - Nothing calls the scheduled jobs. They need `CRON_SECRET` and a scheduler that runs every minute.
 

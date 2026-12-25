@@ -3,8 +3,10 @@ import type { Instrumentation } from "next";
 /** Runs once when the server starts: says what would hurt in production. */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs" || process.env.NODE_ENV !== "production") return;
+  const { correctHostedSettings } = await import("@/lib/hosted-settings");
+  const corrected = correctHostedSettings(process.env);
   const { startupProblems } = await import("@/lib/server/startup-check");
-  for (const problem of startupProblems(process.env)) {
+  for (const problem of [...corrected, ...startupProblems(process.env)]) {
     console.warn(JSON.stringify({ level: "warn", time: new Date().toISOString(), kind: "startup", message: problem }));
   }
   const { databaseBehind } = await import("@/lib/server/schema-check");

@@ -1,6 +1,10 @@
 import { readdirSync } from "node:fs";
 import path from "node:path";
 import type { NextConfig } from "next";
+import { correctHostedSettings } from "./src/lib/hosted-settings";
+
+// Pages made ahead carry the address of the site.
+correctHostedSettings(process.env);
 
 /** Checked against the database by lib/server/schema-check.ts. */
 const latestMigration = readdirSync(path.join(process.cwd(), "prisma", "migrations")).filter((name) => /^\d{14}_/.test(name)).sort().at(-1) ?? "";
