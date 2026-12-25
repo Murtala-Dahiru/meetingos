@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { ExternalLink, Link2 } from "lucide-react";
 import { saveBookingPageAction } from "@/app/(app)/settings/scheduling/actions";
@@ -35,12 +36,8 @@ export function PageSection({ data }: { data: SchedulingData }) {
               variant="outline"
               size="sm"
               onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(link);
-                  toast({ title: "Link copied", variant: "success" });
-                } catch {
-                  toast({ title: "Copy this link", description: link });
-                }
+                if (await copyText(link)) toast({ title: "Link copied", variant: "success" });
+                else toast({ title: "Copy this link", description: link });
               }}
             >
               <Link2 aria-hidden="true" /> <span className="max-sm:sr-only">Copy link</span>

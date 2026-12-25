@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { createServerSupabase } from "@/lib/server/supabase";
+import { addressProved } from "@/lib/server/address-proof";
 import { getSessionUser } from "@/lib/server/session";
 import { writeAudit } from "@/lib/server/audit";
 import { appOrigin, safeNext } from "@/lib/server/auth-http";
@@ -22,16 +23,19 @@ export async function GET(request: Request) {
 
   const supabase = await createServerSupabase();
   let failed = true;
+  let opened: { id: string; email?: string } | null = null;
   let otherBrowser = false;
 
   if (code) {
-    const { error } = await supabase.auth.exchangeCodeForSession(code);
+    const { data, error } = await supabase.auth.exchangeCodeForSession(code);
+    opened = data.user;
     failed = Boolean(error);
     // Supabase hands out a code after it has accepted the link. Only the browser
     // that asked for the email can turn it into a session.
     otherBrowser = error?.name === "AuthPKCECodeVerifierMissingError" || error?.code === "bad_code_verifier";
   } else if (tokenHash && type) {
-    const { error } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type });
+    const { data, error } = await supabase.auth.verifyOtp({ token_hash: tokenHash, type });
+    opened = data.user;
     failed = Boolean(error);
   }
 
@@ -45,6 +49,8 @@ export async function GET(request: Request) {
   }
 
   const user = await getSessionUser().catch(() => null);
+  // The link went to this address, so whoever opened it can read its mail.
+  if (user && opened?.email) await addressProved(user.id, opened.email).catch((error) => console.error("[auth] proof not saved", error instanceof Error ? error.name : "unknown"));
   await writeAudit({ userId: user?.id ?? null, action: "auth.callback", metadata: { next } });
   return NextResponse.redirect(`${origin}${next}`);
 }

@@ -30,6 +30,7 @@ import { createHash } from "node:crypto";
 import { ownedEventsWhere } from "@/lib/server/tenant";
 import { organizedMeetingsWhere } from "@/lib/server/tenant";
 import { isActiveOrganizer } from "@/lib/server/tenant";
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 
 export type MemorySourceType =
@@ -90,7 +91,7 @@ export interface ForeignMeetingAccess {
 
 async function accessibleForeignMeetings(
   userId: string,
-  email: string | null,
+  address: string | null,
 ): Promise<Map<string, ForeignMeetingAccess>> {
   const map = new Map<string, ForeignMeetingAccess>();
 
@@ -112,6 +113,7 @@ async function accessibleForeignMeetings(
     });
   }
 
+  const email = await provenAddress(address);
   if (email) {
     const invitations = await prisma.meetingInvitation.findMany({
       where: { email, status: { in: ["pending", "accepted"] } },

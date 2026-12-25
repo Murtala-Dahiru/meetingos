@@ -22,6 +22,7 @@ Never against real data. `node scripts/dev-isolated.mjs preview_<name> --push` m
 | `people-unified.mjs`, `settings.mjs`, `settings-review.mjs`, `setup-screens.mjs` | People, settings, setup |
 | `guest-meetings.mjs` | Real calls between browsers, with a local LiveKit |
 | `review.mjs` | Every page: WCAG 2.2 AA rules, sideways scrolling, broken pictures, page errors, screenshots |
+| `hosted.mjs https://<site>` | The deployed site, after every deployment. It makes throwaway accounts and deletes them |
 | `landing-speed.mjs` | Start page on a desktop and a slow phone |
 
 Load, on a Postgres on the same computer only: `scripts/load/prepare.mjs`, `run.mjs` (requests), `pages.mjs` (time until a page is ready).

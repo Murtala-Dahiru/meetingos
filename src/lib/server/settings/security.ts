@@ -47,8 +47,8 @@ export async function changePassword(user: SessionUser, current: string, next: s
   return { ok: true };
 }
 
-/** The address changes only when the link sent to it is opened. */
-export async function changeEmail(user: SessionUser, password: string, email: string, origin: string): Promise<SecurityResult<{ pending: string }>> {
+/** The address changes when the link sent to it is opened, or at once where Supabase asks for no confirmation. */
+export async function changeEmail(user: SessionUser, password: string, email: string, origin: string): Promise<SecurityResult<{ pending: string | null }>> {
   const next = email.trim().toLowerCase();
   if (next === user.email.toLowerCase()) return no("invalid", "This is your address already.", "email");
   const known = await checkPassword(user.email, password);
@@ -62,7 +62,13 @@ export async function changeEmail(user: SessionUser, password: string, email: st
     if (error.code === "over_email_send_rate_limit") return no("rate-limited", "Too many emails were sent. Try again in an hour.");
     return authError(error) ?? no("unavailable", "The confirmation couldn't be sent. Try again in a moment.");
   }
-  await writeAudit({ userId: user.id, action: "auth.email-change", metadata: { stage: "requested" } });
+  const changed = data.user.email?.toLowerCase() === next;
+  await writeAudit({ userId: user.id, action: "auth.email-change", metadata: { stage: changed ? "changed" : "requested" } });
+  if (changed) {
+    // Nobody proved the new address, so it counts for nothing yet.
+    await prisma.user.update({ where: { id: user.id }, data: { email: next, emailVerifiedAt: null } });
+    return { ok: true, pending: null };
+  }
   return { ok: true, pending: data.user.new_email ?? next };
 }
 

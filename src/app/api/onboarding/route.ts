@@ -17,7 +17,8 @@ export async function POST(request: Request) {
   const lost = () => refuse(502, "Your answers are saved, but not how far you came. Try again.");
 
   if (input.step === "later") {
-    const state = await getOnboarding();
+    const state = await getOnboarding().catch(() => null);
+    if (!state) return refuse(502, "That couldn't be saved. Try again.");
     return (await setOnboarding({ status: "later", step: state.step })) ? NextResponse.json({ ok: true }) : lost();
   }
   const saved = await saveOnboarding(user, input);

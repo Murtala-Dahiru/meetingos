@@ -2,6 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
 import { authCookie, SESSION_ONLY_COOKIE } from "@/lib/auth-cookies";
 import { contentSecurityPolicy } from "@/lib/content-security";
+import { readOnboarding } from "@/lib/onboarding";
 
 /**
  * Runs before every page request:
@@ -12,7 +13,8 @@ import { contentSecurityPolicy } from "@/lib/content-security";
  *    on: only they can tell a live session from one that was ended elsewhere
  *    and whose token hasn't run out. Deciding it here made the two bounce
  *    each other forever.
- * 3. Says what the page may load and run (lib/content-security.ts).
+ * 3. People who never set up their account are sent to the setup first.
+ * 4. Says what the page may load and run (lib/content-security.ts).
  *
  * This is not the authorization layer. Every route handler, server action and
  * page still resolves the user via getSessionUser() and scopes its queries.
@@ -106,7 +108,24 @@ export async function proxy(request: NextRequest) {
     return withCookies(NextResponse.redirect(target), response);
   }
 
+  if (isProtected && !matches(pathname, "/onboarding") && setupPending(data?.claims?.user_metadata)) {
+    // The token can be an hour behind. Asked only while it says "pending", so it costs nobody else a wait.
+    const { data: now } = await supabase.auth.getUser();
+    if (now.user && !setupPending(now.user.user_metadata)) await supabase.auth.refreshSession();
+    else {
+      const target = request.nextUrl.clone();
+      target.pathname = "/onboarding";
+      target.search = "";
+      return withCookies(NextResponse.redirect(target), response);
+    }
+  }
+
   return response;
+}
+
+/** "Finish later" is an answer; never having answered is not. */
+function setupPending(metadata: unknown): boolean {
+  return readOnboarding((metadata as { onboarding?: unknown } | null | undefined)?.onboarding).status === "pending";
 }
 
 /** Carries refreshed auth cookies onto a redirect response. */

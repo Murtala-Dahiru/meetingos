@@ -9,6 +9,10 @@ import { canReceive } from "@/lib/workspace/protocol";
 
 export const dynamic = "force-dynamic";
 
+/** Hosts end a function after a while. Leaving first lets the window connect again without an error. */
+export const maxDuration = 300;
+const STAY_MS = 285_000;
+
 const RECHECK_MS = 30_000;
 
 /**
@@ -51,11 +55,13 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
           close: () => stop(),
         });
         const timer = setInterval(recheck, RECHECK_MS);
+        const leave = process.env.VERCEL ? setTimeout(() => stop(), STAY_MS) : undefined;
         stop = () => {
           if (!open) return;
           open = false;
           disconnect();
           clearInterval(timer);
+          clearTimeout(leave);
           try {
             controller.close();
           } catch {

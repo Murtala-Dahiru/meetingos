@@ -43,6 +43,8 @@ export async function openBrowser({ exe, profile, port, args = [] }) {
     const contextWide = (permission, setting) => send("Browser.setPermission", { permission: { name: permission }, setting, origin, browserContextId });
     await contextWide("camera", media === "denied" ? "denied" : "granted");
     await contextWide("microphone", media === "denied" ? "denied" : "granted");
+    // To see what a copy button really copied.
+    await contextWide("clipboard-read", "granted").catch(() => undefined);
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const call = (method, params) => send(method, params, sessionId);

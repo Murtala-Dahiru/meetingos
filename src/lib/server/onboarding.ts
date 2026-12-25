@@ -6,6 +6,7 @@ import { sameName } from "@/lib/server/same-name";
 import { ensureDefaultProfile, ensureSchedulingPreference } from "@/lib/server/calendar/context";
 import { photosOf } from "@/lib/server/communicate/photos";
 import { acceptInvitation, createOrganization, invitationsFor } from "@/lib/server/orgs/service";
+import { reportError } from "@/lib/server/report-error";
 import { getOwnProfile, saveOwnProfile } from "@/lib/server/people/profiles";
 import type { SessionUser } from "@/lib/server/session";
 import { listMemberships } from "@/lib/server/tenant";
@@ -40,14 +41,20 @@ export const onboardingSchema = z.discriminatedUnion("step", [
 export type OnboardingInput = z.output<typeof onboardingSchema>;
 type Saved = { ok: true; organizationId?: string } | { ok: false; code: string; message: string };
 
+function without<T>(part: string, error: unknown, instead: T): T {
+  reportError(error, { where: `onboarding ${part}`, kind: "job" });
+  return instead;
+}
+
 export async function loadOnboarding(user: SessionUser) {
   const [profile, preference, hours, memberships, invitations, photos] = await Promise.all([
     getOwnProfile(user),
     ensureSchedulingPreference(user.id),
     ensureDefaultProfile(user.id),
     listMemberships(user.id),
-    invitationsFor(user),
-    photosOf([user.id]),
+    // Nice to have: the setup works without them.
+    invitationsFor(user).catch((error) => without("invitations", error, [])),
+    photosOf([user.id]).catch((error) => without("photo", error, new Map<string, string>())),
   ]);
   const first = hours.rules[0];
   const simple = first !== undefined && hours.rules.every((rule) => rule.startMinute === first.startMinute && rule.endMinute === first.endMinute) && new Set(hours.rules.map((rule) => rule.weekday)).size === hours.rules.length;

@@ -16,6 +16,7 @@
 
 import { loadPerson } from "@/lib/server/people/person";
 import { briefText, getBrief } from "@/lib/server/people/profile";
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 import { isActiveOrganizer } from "@/lib/server/tenant";
 import { AI_STATE_MESSAGE, aiState, assertAiBudget, logAiUsage, runLlm, streamLlm } from "./gateway";
@@ -210,8 +211,10 @@ async function authorizedMeetingContext(
     select: { id: true },
   });
   if (participant) return record.title;
+  const email = await provenAddress(user.email);
+  if (!email) return null;
   const invitation = await prisma.meetingInvitation.findFirst({
-    where: { meetingRecordId: contextId, email: user.email, status: { in: ["pending", "accepted"] } },
+    where: { meetingRecordId: contextId, email, status: { in: ["pending", "accepted"] } },
     select: { id: true },
   });
   return invitation ? record.title : null;

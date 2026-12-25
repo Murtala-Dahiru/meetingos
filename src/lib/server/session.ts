@@ -1,4 +1,5 @@
 import { cache } from "react";
+import { confirmationRequired } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 import { createServerSupabase, supabaseConfigured } from "@/lib/server/supabase";
 
@@ -12,8 +13,8 @@ import { createServerSupabase, supabaseConfigured } from "@/lib/server/supabase"
  * is never trusted.
  *
  * The application `User` row has the same id as `auth.users.id` and is
- * provisioned on the first verified session (Supabase only issues a session
- * once the email address is confirmed).
+ * provisioned on the first verified session. Whether its address counts as
+ * proved is decided in lib/server/address-proof.ts.
  */
 
 export interface SessionUser {
@@ -92,6 +93,7 @@ export async function codeNeeded(): Promise<SessionClaims | null> {
 /** Creates the application profile and personal workspace on first sign-in. */
 async function provisionUser(claims: SessionClaims): Promise<SessionUser> {
   const fallbackName = claims.email.split("@")[0] ?? "MeetingOS user";
+  const proved = await confirmationRequired();
   let user;
   try {
     user = await prisma.user.create({
@@ -99,7 +101,7 @@ async function provisionUser(claims: SessionClaims): Promise<SessionUser> {
         id: claims.sub,
         email: claims.email,
         name: claims.name ?? fallbackName,
-        emailVerifiedAt: new Date(),
+        emailVerifiedAt: proved ? new Date() : null,
         memberships: {
           create: {
             role: "owner",
@@ -139,8 +141,10 @@ export const getSessionUser = cache(async (): Promise<SessionUser | null> => {
   if (user) {
     // Keep the profile email in step with the auth identity (email change flow).
     if (user.email !== claims.email) {
-      await prisma.user.update({ where: { id: user.id }, data: { email: claims.email } }).catch(() => undefined);
-      return { ...user, email: claims.email };
+      // Where Supabase changes an address without asking its owner, the proof was for the old one.
+      const emailVerifiedAt = (await confirmationRequired()) ? user.emailVerifiedAt : null;
+      await prisma.user.update({ where: { id: user.id }, data: { email: claims.email, emailVerifiedAt } }).catch(() => undefined);
+      return { ...user, email: claims.email, emailVerifiedAt };
     }
     return user;
   }

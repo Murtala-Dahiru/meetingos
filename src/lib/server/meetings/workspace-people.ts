@@ -26,7 +26,7 @@ export async function meetingPeople(meetingRecordId: string): Promise<PersonDTO[
   }
   const emails = [...invitations.map((item) => item.email), ...guests.map((item) => item.emailAddress)].map((email) => email.toLowerCase());
   if (emails.length > 0) {
-    const accounts = await prisma.user.findMany({ where: { email: { in: emails } }, select: { id: true, name: true }, take: 200 });
+    const accounts = await prisma.user.findMany({ where: { email: { in: emails }, emailVerifiedAt: { not: null } }, select: { id: true, name: true }, take: 200 });
     for (const account of accounts) {
       if (!people.has(account.id)) people.set(account.id, { actorId: account.id, name: account.name, role: "invited" });
     }

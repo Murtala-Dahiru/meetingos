@@ -1,3 +1,4 @@
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 
 /**
@@ -12,22 +13,27 @@ import { prisma } from "@/lib/server/db";
  *
  * Addresses are compared exactly, in lower case. Compared through ILIKE, _ and
  * % in an address would be wildcards and match other people's invitations.
+ *
+ * An address nobody proved (lib/server/address-proof.ts) finds nothing.
  */
 
 /** Newest first. More than anybody attends, and below the 32,767 values one query can carry. */
 const LIMIT = 15_000;
 
 export async function eventIdsWith(email: string): Promise<string[]> {
+  const proven = await provenAddress(email);
+  if (!proven) return [];
   const rows = await prisma.$queryRaw<{ id: string }[]>`
     SELECT e."id" FROM "EventParticipant" p JOIN "CalendarEvent" e ON e."id" = p."eventId"
-    WHERE p."emailAddress" = ${email.toLowerCase()} AND e."deletedAt" IS NULL
+    WHERE p."emailAddress" = ${proven} AND e."deletedAt" IS NULL
     ORDER BY e."startUtc" DESC LIMIT ${LIMIT}`;
   return rows.map((row) => row.id);
 }
 
 /** Not the meetings a host removed them from. `declined`: also events they said no to. */
 export async function meetingIdsWith(viewer: { id: string; email: string }, { declined }: { declined: boolean }): Promise<string[]> {
-  const email = viewer.email.toLowerCase();
+  // No row has an empty address, so without proof only the meetings they sat in are left.
+  const email = (await provenAddress(viewer.email)) ?? "";
   const rows = await prisma.$queryRaw<{ id: string }[]>`
     WITH found AS (
       SELECT r."meetingRecordId" AS id FROM "MeetingParticipant" p JOIN "MeetingRoom" r ON r."id" = p."meetingRoomId"

@@ -7,6 +7,12 @@ export async function register() {
   for (const problem of startupProblems(process.env)) {
     console.warn(JSON.stringify({ level: "warn", time: new Date().toISOString(), kind: "startup", message: problem }));
   }
+  const { databaseBehind } = await import("@/lib/server/schema-check");
+  // Not waited for: the first visitor shouldn't.
+  void databaseBehind().then(
+    (missing) => missing && console.error(JSON.stringify({ level: "error", time: new Date().toISOString(), kind: "startup", message: `The database is behind this version: migration ${missing} is missing. Run "npx prisma migrate deploy".` })),
+    () => undefined,
+  );
 }
 
 /** Every error a page, route or action didn't handle itself. */

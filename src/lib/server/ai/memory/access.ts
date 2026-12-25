@@ -4,6 +4,7 @@
  * never widen access beyond what the UI already allows.
  */
 
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 import { isActiveOrganizer } from "@/lib/server/tenant";
 
@@ -32,9 +33,10 @@ export async function canSeeMeeting(
     return { allowed: true, role: participant.role as "host" | "cohost" | "participant" };
   }
 
-  if (user.email) {
+  const email = await provenAddress(user.email);
+  if (email) {
     const invitation = await prisma.meetingInvitation.findFirst({
-      where: { meetingRecordId, email: user.email, status: { in: ["pending", "accepted"] } },
+      where: { meetingRecordId, email, status: { in: ["pending", "accepted"] } },
       select: { id: true },
     });
     if (invitation) return { allowed: true, role: "invitee" };

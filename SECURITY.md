@@ -44,3 +44,11 @@ Don't open a public issue. Use GitHub's private report ("Security" → "Report a
 ## Secrets
 
 Only in the host's settings, never in the repository. `npm run check:secrets` looks for them, and CI runs it. If one gets out: replace it at its provider first, then clean up. What each does is in [DEPLOYMENT.md](DEPLOYMENT.md).
+
+## Addresses nobody confirmed
+
+With "Confirm email" off in Supabase, somebody can register with an address that isn't theirs. Supabase still marks it as confirmed, so the app keeps its own record (`User.emailVerifiedAt`, `lib/server/address-proof.ts`). Only opening a link we mailed to the address sets it.
+
+Until then the address opens nothing meant for its owner: no invitation to an organization, a conversation or a contact, no meeting or event somebody invited it to, no place among the people of a meeting. Meeting links and booking pages work, because the link itself is the key there. Changing the address takes the confirmation away again.
+
+Registering with a taken address is refused in this mode, so somebody can find out that it is taken.

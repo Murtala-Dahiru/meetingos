@@ -68,7 +68,7 @@ export function MeetingChatPanel({ meetingId, messages, canWrite, onSend, onRetr
     const response = await fetch(`/api/meetings/${meetingId}/workspace/documents/upload`, { method: "POST", body: form }).catch(() => null);
     const data = (await response?.json().catch(() => null)) as { ok?: boolean; message?: string; result?: { document?: ChatMessageView["document"] } } | null;
     setUploading(false);
-    if (!data?.ok || !data.result?.document) return setProblem(data?.message ?? "The file couldn't be sent. Check your connection.");
+    if (!data?.ok || !data.result?.document) return setProblem(data?.message ?? (response?.status === 413 ? "This file is too large for this server. Files up to 4 MB always work." : "The file couldn't be sent. Check your connection."));
     const { id, name, url, mimeType } = data.result.document;
     atEnd.current = true;
     onSend(draft, { id, name, url, mimeType });

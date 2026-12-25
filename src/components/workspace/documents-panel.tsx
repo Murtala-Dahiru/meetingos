@@ -74,7 +74,7 @@ export function DocumentsPanel({ onStage }: { onStage?: (document: DocumentDTO) 
       });
       const data = (await response.json().catch(() => null)) as { ok: boolean; message?: string } | null;
       if (!data?.ok) {
-        setError(data?.message ?? "The upload failed.");
+        setError(data?.message ?? (response.status === 413 ? "This file is too large for this server. Files up to 4 MB always work." : "The upload failed."));
       } else {
         await refresh();
       }

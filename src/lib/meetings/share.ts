@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { joinPath } from "@/lib/meetings/join";
 
@@ -19,7 +20,7 @@ export async function meetingLink(meetingId: string): Promise<LinkAnswer> {
  * copying starts with the click, so it is given the promise. Returns why not.
  */
 export async function copyWhenReady(text: Promise<LinkAnswer>, wording: (url: string) => string = (url) => url): Promise<string | null> {
-  const blocked = "Your browser doesn't allow copying here.";
+  const blocked = "Your browser doesn't allow copying here. Copy it yourself:";
   let refusal: string | null = null;
   const ready = text.then((answer) => {
     if (answer.ok) return wording(answer.url);
@@ -30,12 +31,13 @@ export async function copyWhenReady(text: Promise<LinkAnswer>, wording: (url: st
     if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
       await navigator.clipboard.write([new ClipboardItem({ "text/plain": ready.then((value) => new Blob([value], { type: "text/plain" })) })]);
     } else {
-      await navigator.clipboard.writeText(await ready);
+      if (!(await copyText(await ready))) return `${blocked} ${await ready}`;
     }
     return null;
   } catch {
     // Browsers that take no promise still take the finished text.
-    return ready.then((value) => navigator.clipboard.writeText(value)).then(() => null, () => refusal ?? blocked);
+    // Nobody is left without the link: if all fails, it is in the message.
+    return ready.then(async (value) => ((await copyText(value)) ? null : `${blocked} ${value}`), () => refusal ?? blocked);
   }
 }
 

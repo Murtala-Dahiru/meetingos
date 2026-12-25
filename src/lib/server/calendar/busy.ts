@@ -29,7 +29,7 @@ export async function loadBusyIntervals(
   // All-day events are re-anchored to `dayZone`, which can move them by a day.
   const from = new Date(rangeStart.getTime() - DAY_MS);
   const to = new Date(rangeEnd.getTime() + DAY_MS);
-  const user = options.email ? { email: options.email } : await tx.user.findUnique({ where: { id: userId }, select: { email: true } });
+  const user = await tx.user.findUnique({ where: { id: userId }, select: { email: true, emailVerifiedAt: true } });
   const rows = await tx.calendarEvent.findMany({
     where: {
       deletedAt: null,
@@ -41,7 +41,7 @@ export async function loadBusyIntervals(
           OR: [
             { ownerUserId: userId },
             // Meetings of other people count once accepted.
-            ...(user ? [{ participants: { some: { emailAddress: user.email.toLowerCase(), rsvp: "accepted" } } }] : []),
+            ...(user?.emailVerifiedAt ? [{ participants: { some: { emailAddress: user.email.toLowerCase(), rsvp: "accepted" } } }] : []),
           ],
         },
         { OR: rangeWhere(from, to) },

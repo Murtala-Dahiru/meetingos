@@ -1,12 +1,31 @@
 # Deployment
 
-No preview or production deployment exists yet. Nothing in this repository deploys by itself; CI only checks.
+The app runs on Vercel at <https://meetingos-dusky.vercel.app>, with the Supabase project in `eu-west-1`. A push to `master` deploys there. **It doesn't migrate the database**: do that first, or `/api/health` answers 503 with `database-behind` and some screens fail.
+
+## Vercel
+
+- `vercel.json` runs the functions in Dublin (`dub1`), next to the database. In Washington, Vercel's default, every query crossed the ocean.
+- A changed setting counts from the next deployment on.
+- Set `APP_URL` to the address of the site, without a path. `VERCEL` turns on the relay between instances by itself.
+- Files over 4.5 MB can't be uploaded to a meeting ([why](PROJECT_ARCHITECTURE.md#known-limits)).
+- Nothing calls the scheduled jobs. They need `CRON_SECRET` and a scheduler that runs every minute.
+
+## Registration without confirmation emails
+
+For the start, until a mail service is connected:
+
+1. Supabase → Authentication → Sign In / Providers → Email: switch **Confirm email** off.
+2. Supabase → Authentication → URL Configuration: Site URL `https://meetingos-dusky.vercel.app`, redirect URL `https://meetingos-dusky.vercel.app/auth/callback**`.
+
+The app needs no change: it reads the setting. New people are signed in at once, and their address counts as **not confirmed** ([what that means](SECURITY.md#addresses-nobody-confirmed)). Limits per address and network slow down mass registration; Supabase → Authentication → Attack Protection offers a CAPTCHA, which the forms don't support yet.
+
+Later: connect a mail service (Resend, for example) as SMTP server in Supabase, set `MAIL_API_KEY` and `MAIL_FROM`, and switch **Confirm email** on again.
 
 ## Where it can run
 
-One long-running Node process (`npm run build`, `npm start`) behind an HTTPS proxy, **in the same region as the database**.
+On Vercel, or as a long-running Node process (`npm run build`, `npm start`) behind an HTTPS proxy, **in the same region as the database**. For your own server:
 
-- One process only, for now ([why](PROJECT_ARCHITECTURE.md#known-limits)).
+- Several processes need `MULTIPLE_INSTANCES=true`.
 - The proxy must allow bodies of 510 MB, must not buffer `text/event-stream`, and must set `X-Forwarded-For`.
 - Use a Supabase project of its own for development, preview and production. Shared, tests and previews once used up every database connection.
 
@@ -46,4 +65,4 @@ Every minute, with `Authorization: Bearer <CRON_SECRET>`: `/api/inbox/cron`, `/a
 - **A migration that failed:** fix the cause, then `npx prisma migrate resolve --rolled-back <name>` and deploy again.
 - **Damaged data:** see [OPERATIONS_AND_RECOVERY.md](OPERATIONS_AND_RECOVERY.md).
 
-A rollback of a real deployment hasn't been tried, because there is none.
+A rollback of the real deployment hasn't been tried. Vercel offers it under Deployments → Promote.

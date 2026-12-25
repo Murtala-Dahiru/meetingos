@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -25,7 +26,7 @@ export function CopyLink({ link }: { link: string }) {
   const input = React.useRef<HTMLInputElement>(null);
   async function copy() {
     input.current?.select();
-    const done = await navigator.clipboard.writeText(link).then(() => true, () => false);
+    const done = await copyText(link);
     setCopied(done);
   }
   return (

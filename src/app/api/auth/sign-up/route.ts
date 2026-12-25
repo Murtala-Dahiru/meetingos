@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { createServerSupabase } from "@/lib/server/supabase";
+import { getSessionUser } from "@/lib/server/session";
 import { writeAudit } from "@/lib/server/audit";
 import { confirmationUrl, fail, limitedEverywhere } from "@/lib/server/auth-http";
 
@@ -19,10 +20,14 @@ const bodySchema = z.object({
 });
 
 /**
- * Registration through Supabase Auth. Email confirmation is required: no
- * session is issued until the user opens the link in the confirmation email
- * (/auth/callback). The response is identical whether or not the address is
- * already registered, so the endpoint can't be used to enumerate accounts.
+ * Registration through Supabase Auth, which decides whether an address has to
+ * be confirmed first (Authentication → Sign In / Providers → Email):
+ *
+ * - On: no session until the link in the email is opened (/auth/callback). The
+ *   response is the same for an address that is registered already.
+ * - Off: the session starts here and the setup follows at once. The address
+ *   counts as unproved (lib/server/address-proof.ts), and an address that is
+ *   taken has to be refused, which tells the caller that it is.
  */
 export async function POST(request: Request) {
   const blocked = await limitedEverywhere(request, "sign-up", 10);
@@ -58,8 +63,9 @@ export async function POST(request: Request) {
     return fail("network", "We couldn't create your account right now. Try again in a moment.", 502);
   }
 
-  // If email confirmation were ever disabled, Supabase returns a session here.
   const confirmed = Boolean(data.session);
+  // Profile and personal workspace before the first page asks for them. The page makes them if this fails.
+  if (confirmed) await getSessionUser().catch((error) => console.error("[auth] profile not made at sign-up", error instanceof Error ? error.message : "unknown"));
   await writeAudit({ userId: confirmed ? data.user?.id : null, action: "auth.sign-up", metadata: { confirmationRequired: !confirmed } });
   return NextResponse.json({ ok: true, data: { confirmationRequired: !confirmed } });
 }

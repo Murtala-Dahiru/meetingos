@@ -117,7 +117,7 @@ async function talkPeople(viewer: Viewer, meetingId: string, organizationId: str
   const people = await prisma.user.findMany({
     where: {
       id: { not: viewer.id },
-      OR: [{ id: record.userId }, { email: { in: emails } }],
+      OR: [{ id: record.userId }, { email: { in: emails }, emailVerifiedAt: { not: null } }],
       AND: { OR: [{ memberships: { some: { organizationId } } }, { chatGuestAccess: { some: { organizationId, revokedAt: null } } }] },
     },
     select: { id: true },

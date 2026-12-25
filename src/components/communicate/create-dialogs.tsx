@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { Copy, Link2 } from "lucide-react";
 import { useChatClient } from "@/components/communicate/chat-provider";
@@ -153,7 +154,7 @@ export function InviteGuestDialog({ target, title, onClose, onInvited }: { targe
         {state.link ? (
           <div className="space-y-3">
             <p className="text-[13px] leading-5">Send this link to <strong className="font-semibold">{form.email}</strong> yourself. It works once, only for that address, and is shown only now.</p>
-            <div className="flex gap-2"><Input readOnly value={state.link} aria-label="Invitation link" onFocus={(event) => event.currentTarget.select()} className="font-mono text-xs" /><Button variant="secondary" onClick={() => void navigator.clipboard.writeText(state.link!).then(() => setCopied(true))}><Copy aria-hidden="true" />{copied ? "Copied" : "Copy"}</Button></div>
+            <div className="flex gap-2"><Input readOnly value={state.link} aria-label="Invitation link" onFocus={(event) => event.currentTarget.select()} className="font-mono text-xs" /><Button variant="secondary" onClick={() => void copyText(state.link!).then(setCopied)}><Copy aria-hidden="true" />{copied ? "Copied" : "Copy"}</Button></div>
             <div className="flex justify-end"><Button onClick={onClose}>Done</Button></div>
           </div>
         ) : (

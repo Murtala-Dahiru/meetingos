@@ -2,6 +2,7 @@ import { getOrgPolicy } from "@/lib/server/settings/org-policy";
 import { cookies } from "next/headers";
 import type { Prisma } from "@prisma/client";
 import { randomKey, verifyPassword } from "@/lib/server/crypto";
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 import { getSessionUser, type SessionUser } from "@/lib/server/session";
 import { getMembership, meetingAuthority } from "@/lib/server/tenant";
@@ -154,9 +155,9 @@ export async function loadMeetingContext(meetingRecordId: string): Promise<Meeti
 
 /** Someone the organizer invited: by event guest list or by invitation. */
 export async function isInvited(meetingRecordId: string, email: string | null | undefined): Promise<boolean> {
-  if (!email) return false;
   // Exactly: compared without regard to capitals, _ and % would be wildcards and let strangers in.
-  const match = email.toLowerCase();
+  const match = await provenAddress(email);
+  if (!match) return false;
   const record = await prisma.meetingRecord.findFirst({
     where: {
       id: meetingRecordId,

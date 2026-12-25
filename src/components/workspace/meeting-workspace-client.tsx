@@ -14,6 +14,7 @@
  * lives in two places.
  */
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -502,7 +503,7 @@ export function OutcomesSection() {
                 <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap font-sans text-[13px] leading-5 text-foreground">{recap.text}</pre>
                 <button
                   type="button"
-                  onClick={() => void navigator.clipboard.writeText(`${recap.subject}\n\n${recap.text}`).then(() => setCopied(true))}
+                  onClick={() => void copyText(`${recap.subject}\n\n${recap.text}`).then(setCopied)}
                   className="rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-surface-strong"
                 >
                   {copied ? "Copied" : "Copy the recap"}

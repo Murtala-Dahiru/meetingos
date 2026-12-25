@@ -36,6 +36,7 @@ beforeAll(async () => {
     data: {
       email: `cal-a-${Date.now()}@test.local`,
       name: "Calendar A",
+      emailVerifiedAt: new Date(),
       memberships: { create: { organizationId: org.id, role: "owner" } },
     },
   });
@@ -43,6 +44,7 @@ beforeAll(async () => {
     data: {
       email: `cal-b-${Date.now()}@test.local`,
       name: "Calendar B",
+      emailVerifiedAt: new Date(),
       memberships: { create: { organizationId: org.id, role: "member" } },
     },
   });

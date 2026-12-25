@@ -12,6 +12,7 @@ export async function makePerson(name: string, options: { organizationId?: strin
     data: {
       email,
       name,
+      emailVerifiedAt: new Date(),
       memberships: {
         create: [
           { role: "owner", organization: { create: { name: "Personal Workspace", personal: true } } },

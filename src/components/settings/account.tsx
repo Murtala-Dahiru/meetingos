@@ -61,7 +61,7 @@ export function AccountSettings({ email, verified, pending, changed, memberships
   return (
     <SettingsPage title="Account" description="What you sign in with, and where you belong.">
       <SettingsSection title="Sign-in">
-        <SettingsRow id="email" title="Email address" description={<><span className="break-all text-foreground">{email}</span>{waiting ? <span className="mt-1 block">Waiting for {waiting} to be confirmed. Open the link in the email we sent. Until then, nothing changes.</span> : changed ? <span className="mt-1 block">If you opened both links, your new address is shown here.</span> : null}</>}>
+        <SettingsRow id="email" title="Email address" description={<><span className="break-all text-foreground">{email}</span>{waiting ? <span className="mt-1 block">Waiting for {waiting} to be confirmed. Open the link in the email we sent. Until then, nothing changes.</span> : changed ? <span className="mt-1 block">If you opened both links, your new address is shown here.</span> : verified ? null : <span className="mt-1 block">Invitations sent to this address open once it is confirmed.</span>}</>}>
           <Badge variant={verified ? "success" : "warning"}>{verified ? "Confirmed" : "Not confirmed"}</Badge>
           <Button type="button" size="sm" variant="outline" onClick={() => setEditing(true)}>Change</Button>
         </SettingsRow>
@@ -79,13 +79,13 @@ export function AccountSettings({ email, verified, pending, changed, memberships
         <SettingsRow id="sign-out" title="Sign out" description="On this device only."><Button type="button" size="sm" variant="outline" onClick={() => void leave()}>Sign out</Button></SettingsRow>
         <SettingsLink id="delete" title="Delete account" description="With everything that belongs to you." href="/settings/privacy#erase" />
       </SettingsSection>
-      {editing ? <EmailDialog onClose={() => setEditing(false)} onSent={(address) => { setWaiting(address); setEditing(false); }} /> : null}
+      {editing ? <EmailDialog onClose={() => setEditing(false)} onSent={(address) => { setWaiting(address); setEditing(false); if (!address) router.refresh(); }} /> : null}
       <ConfirmDialog open={leaving !== null} onOpenChange={(open) => !open && setLeaving(null)} tone="danger" loading={busy} title={`Leave ${leaving?.name}?`} description="You lose access to its meetings, channels and shared contacts at once. Somebody there has to invite you again." confirmLabel="Leave" onConfirm={() => void leaveOrganization()} />
     </SettingsPage>
   );
 }
 
-function EmailDialog({ onClose, onSent }: { onClose: () => void; onSent: (address: string) => void }) {
+function EmailDialog({ onClose, onSent }: { onClose: () => void; onSent: (address: string | null) => void }) {
   const [errors, setErrors] = React.useState<Errors>({});
   const [busy, setBusy] = React.useState(false);
   async function submit(event: React.FormEvent<HTMLFormElement>) {
@@ -93,7 +93,7 @@ function EmailDialog({ onClose, onSent }: { onClose: () => void; onSent: (addres
     const email = String(new FormData(event.currentTarget).get("email") ?? "").trim();
     const password = passwordOf(event);
     setBusy(true);
-    const result = await request<{ pending: string }>("/api/account/email", "POST", { email, password });
+    const result = await request<{ pending: string | null }>("/api/account/email", "POST", { email, password });
     setBusy(false);
     if (result.ok) onSent(result.pending);
     else setErrors({ [result.field ?? "form"]: result.message });

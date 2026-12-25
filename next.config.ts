@@ -1,10 +1,16 @@
+import { readdirSync } from "node:fs";
+import path from "node:path";
 import type { NextConfig } from "next";
+
+/** Checked against the database by lib/server/schema-check.ts. */
+const latestMigration = readdirSync(path.join(process.cwd(), "prisma", "migrations")).filter((name) => /^\d{14}_/.test(name)).sort().at(-1) ?? "";
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   // Lets a second local dev server run from the same folder (separate cache/lock).
   distDir: process.env.NEXT_DIST_DIR || ".next",
   poweredByHeader: false,
+  env: { LATEST_MIGRATION: latestMigration },
   headers: async () => [
     {
       source: "/:path*",

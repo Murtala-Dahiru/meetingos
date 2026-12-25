@@ -90,6 +90,8 @@ async function newPerson() {
   check("A  profile is saved", saved.status === 200, saved.json);
   const resumed = await me.page("/onboarding");
   check("A  after a reload the setup goes on at step two", resumed.text.includes("Where do you work?"), resumed.to);
+  const around = await Promise.all(["/home", "/calendar", "/settings/profile", "/meetings"].map((path) => me.page(path)));
+  check("A  no address leads around an unfinished setup", around.every((answer) => answer.to === "/onboarding"), around.map((answer) => answer.to));
   check("A  finish later is accepted", (await setup(me, { step: "later" })).status === 200);
   const home = await me.page("/home");
   check("A  Home opens and reminds of the setup", home.status === 200 && /Finish it in a minute/.test(home.text), { status: home.status, to: home.to });
@@ -107,6 +109,8 @@ async function newPerson() {
 
 async function returning({ who, me }) {
   const wrong = await new Browser().post("/api/auth/sign-in", { email: who.email, password: "wrong-pass-1", remember: true });
+  const reopened = await Promise.all(["/home", "/calendar", "/settings/profile"].map((path) => me.page(path)));
+  check("B  a finished setup never comes back", reopened.every((answer) => answer.status === 200 && !answer.to), reopened.map((answer) => [answer.status, answer.to]));
   check("B  a wrong password is refused", wrong.status === 401 && wrong.json.code === "invalid-credentials", wrong.json);
   const kept = new Browser(), brief = new Browser();
   const signedIn = await kept.post("/api/auth/sign-in", { ...who, remember: true });

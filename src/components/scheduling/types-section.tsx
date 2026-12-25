@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { Archive, ArchiveRestore, Code2, Copy, ExternalLink, Link2, Mail, MoreHorizontal, Pause, Play, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { duplicateLinkAction, setLinkStateAction, suggestQuestionsAction } from "@/app/(app)/calendar/scheduling/actions";
@@ -105,12 +106,8 @@ export function TypesSection({ data }: { data: SchedulingData }) {
   const archived = data.types.filter((type) => type.status === "archived");
 
   async function copy(text: string, done: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast({ title: done, variant: "success" });
-    } catch {
-      toast({ title: "Copy this", description: text });
-    }
+    if (await copyText(text)) toast({ title: done, variant: "success" });
+    else toast({ title: "Copy this", description: text });
   }
   const setState = (type: MeetingTypeView, state: "live" | "paused" | "archived", done: string) => void save(() => setLinkStateAction(type.id, state), done);
 

@@ -149,6 +149,8 @@ describe("the assistant's memory", () => {
 
 describe("addresses with characters that are wildcards in the database", () => {
   it("don't open meetings somebody else was invited to", async () => {
+    // Everybody here proved their address, so only the comparison decides.
+    await prisma.user.createMany({ data: ["john.smith@example.test", "john_smith@example.test", "%@example.test", "%"].map((email) => ({ email, name: "John", emailVerifiedAt: new Date() })) });
     const event = await prisma.calendarEvent.create({ data: { orgId: w.acme.id, ownerUserId: w.olga.id, title: "Board", startUtc: new Date(), endUtc: new Date(Date.now() + 3_600_000), participants: { create: { emailAddress: "john.smith@example.test", name: "John" } } } });
     const planned = await prisma.meetingRecord.create({ data: { organizationId: w.acme.id, userId: w.olga.id, title: "Board", calendarEventId: event.id } });
     const invited = await prisma.meetingRecord.create({ data: { organizationId: w.acme.id, userId: w.olga.id, title: "Pay", invitations: { create: { email: "john.smith@example.test", invitedByUserId: w.olga.id } } } });

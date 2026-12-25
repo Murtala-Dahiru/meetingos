@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import Link from "next/link";
 import {
@@ -664,7 +665,7 @@ function CopyButton({ text }: { text: string }) {
       aria-label="Copy answer"
       title="Copy"
       onClick={async () => {
-        await navigator.clipboard.writeText(text).catch(() => {});
+        if (!(await copyText(text))) return;
         setCopied(true);
         setTimeout(() => setCopied(false), 1500);
       }}

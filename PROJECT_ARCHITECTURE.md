@@ -44,7 +44,7 @@ Next.js 16 (App Router), React 19, TypeScript (strict), Tailwind 4, Radix, Prism
 
 ## Known limits
 
-- **One server process.** The meeting workspace passes its news through memory (`workspace-bus.ts`). A second process would leave people on different ones out of step until they reload. Sending that news through Realtime or Redis is the first step to more servers.
-- **Long-running host.** Uploads up to 500 MB and open streams don't fit serverless functions.
+- **Several server processes.** The meeting workspace passes its news through memory (`workspace-bus.ts`). On Vercel, or with `MULTIPLE_INSTANCES=true`, `workspace-relay.ts` also sends it, encrypted, through Supabase Realtime to the other instances. Proven with two servers, not under load.
+- **Uploads on Vercel.** Functions there take bodies up to 4.5 MB. Meeting documents (up to 25 MB) and recordings (up to 500 MB) go through one, so larger ones are refused. Chat files go straight to storage and aren't affected.
 - **Keep the database close.** Opening a page takes many short queries, one after another. In the same region pages are ready in under a second; across 130 ms they took 1 to 4 seconds, and an open meeting up to 20.
 - Home, Inbox and Calendar ask again at intervals; only Communicate and meetings are live.

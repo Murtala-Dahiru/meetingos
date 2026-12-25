@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import Image from "next/image";
 import Link from "next/link";
@@ -415,7 +416,7 @@ function InviteDialog({ org, domains, onClose }: { org: OrgSummary; domains: str
         {link ? (
           <div className="space-y-4">
             <Field label="Invitation link" htmlFor="invite-link" description="Shown only now."><Input readOnly value={link} onFocus={(event) => event.currentTarget.select()} /></Field>
-            <DialogFooter><Button type="button" variant="outline" onClick={() => void navigator.clipboard.writeText(link).then(() => toast({ title: "Link copied", variant: "success" }), () => toast({ title: "Not copied", description: "Select the link and copy it yourself.", variant: "danger" }))}><Copy aria-hidden="true" /> Copy</Button><Button type="button" onClick={onClose}>Done</Button></DialogFooter>
+            <DialogFooter><Button type="button" variant="outline" onClick={() => void copyText(link).then((done) => toast(done ? { title: "Link copied", variant: "success" } : { title: "Not copied", description: "Select the link and copy it yourself.", variant: "danger" }))}><Copy aria-hidden="true" /> Copy</Button><Button type="button" onClick={onClose}>Done</Button></DialogFooter>
           </div>
         ) : (
           <form noValidate onSubmit={(event) => void invite(event)} className="space-y-4">

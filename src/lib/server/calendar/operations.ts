@@ -207,7 +207,7 @@ async function notifyMembers(
 ): Promise<void> {
   if (emails.length === 0) return;
   const users = await prisma.user.findMany({
-    where: { email: { in: emails }, id: { not: event.ownerUserId } },
+    where: { email: { in: emails }, emailVerifiedAt: { not: null }, id: { not: event.ownerUserId } },
     select: { id: true },
   });
   if (users.length === 0) return;
@@ -1056,8 +1056,8 @@ export async function setRsvp(
   eventId: string,
   response: "accepted" | "declined" | "tentative",
 ): Promise<OpResult<{ title: string }>> {
-  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true } });
-  const participant = user
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { email: true, emailVerifiedAt: true } });
+  const participant = user?.emailVerifiedAt
     ? await prisma.eventParticipant.findFirst({
         where: { eventId, emailAddress: user.email.toLowerCase(), event: { deletedAt: null } },
         select: { id: true },

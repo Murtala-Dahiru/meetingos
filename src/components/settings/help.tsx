@@ -1,5 +1,6 @@
 "use client";
 
+import { copyText } from "@/lib/copy";
 import * as React from "react";
 import { SettingsLink, SettingsPage, SettingsRow, SettingsSection } from "@/components/settings/ui";
 import { Badge } from "@/components/ui/badge";
@@ -25,7 +26,7 @@ export function HelpSettings({ version, contact, services }: { version: string; 
         <SettingsLink title="Terms" href="/terms" /><SettingsLink title="Privacy" href="/privacy" /><SettingsLink title="Cookies" href="/cookies" />
       </SettingsSection>
       <SettingsSection title="This version"><SettingsRow id="version" title="MeetingOS" wrap={false}><span className="text-body tabular-nums text-muted-foreground">{version}</span></SettingsRow></SettingsSection>
-      <SettingsSection id="system" title="System information" description="Useful when you ask for help. It contains nothing you wrote." action={<Button type="button" size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(text).then(() => setCopied(true), () => setCopied(false))}>{copied ? "Copied" : "Copy"}</Button>}>
+      <SettingsSection id="system" title="System information" description="Useful when you ask for help. It contains nothing you wrote." action={<Button type="button" size="sm" variant="outline" onClick={() => void copyText(text).then(setCopied)}>{copied ? "Copied" : "Copy"}</Button>}>
         {services.map((item) => <SettingsRow key={item.name} title={item.name} description={item.note} wrap={false}><Badge variant={item.ok ? "success" : undefined}>{item.ok ? "Ready" : "Not set up"}</Badge></SettingsRow>)}
         <SettingsRow title="Browser" description={agent} />
         <SettingsRow title="Screen and time zone" description={[screen, zone].filter(Boolean).join(", ")} />

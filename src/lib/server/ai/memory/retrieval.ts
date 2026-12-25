@@ -15,6 +15,7 @@
  */
 
 import { getOrgPolicy } from "@/lib/server/settings/org-policy";
+import { provenAddress } from "@/lib/server/address-proof";
 import { prisma } from "@/lib/server/db";
 import { organizedMeetingsWhere } from "@/lib/server/tenant";
 import { isActiveOrganizer } from "@/lib/server/tenant";
@@ -427,10 +428,11 @@ async function recheckHit(
     where: { meetingRoom: { meetingRecordId: hit.meetingRecordId }, userId: user.id, removedAt: null },
     select: { role: true, userId: true },
   });
-  const invitation = participant
+  const email = participant ? null : await provenAddress(user.email);
+  const invitation = !email
     ? null
     : await prisma.meetingInvitation.findFirst({
-        where: { meetingRecordId: hit.meetingRecordId, email: user.email, status: { in: ["pending", "accepted"] } },
+        where: { meetingRecordId: hit.meetingRecordId, email, status: { in: ["pending", "accepted"] } },
       });
   if (!participant && !invitation) return false;
 
