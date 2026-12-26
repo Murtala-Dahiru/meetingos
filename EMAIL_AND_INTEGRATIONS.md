@@ -1,8 +1,8 @@
 # Email and integrations
 
-A service without credentials is off, and the interface says so. All names below are settings; see `.env.example`.
+A service without credentials is off, and the interface says so. How to set each one up, step by step: [docs/PRODUCTION-SERVICE-SETUP.md](docs/PRODUCTION-SERVICE-SETUP.md). `node scripts/check-services.mjs https://<site>` asks every provider whether it accepts the settings.
 
-| Service | Settings | State on 24 December 2026 |
+| Service | Settings | State on 26 December 2026 |
 |---|---|---|
 | Supabase | `SUPABASE_*`, `NEXT_PUBLIC_SUPABASE_*`, `DATABASE_URL`, `DIRECT_URL` | Works, tested |
 | LiveKit | `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | Works against a server on the same computer. No public server yet |
@@ -41,5 +41,13 @@ Register these redirect addresses, each after `APP_URL`:
 | Contacts | `/api/people/address-books/google/callback` | `/api/people/address-books/outlook/callback` |
 
 Zoom: `/api/conferencing/zoom/callback` and `/api/webhooks/zoom`. LiveKit webhooks: `/api/meetings/livekit-webhook`.
+
+## What the Inbox does with a connected mailbox
+
+- Imports the last 90 days (`INBOX_INITIAL_SYNC_DAYS`), then only changes. A search that finds too little offers to look for older mail at the provider.
+- Sends, answers and forwards with files up to 18 MB together. Files go from the browser straight to private storage, and are deleted once the message is sent or the draft discarded.
+- Shows Gmail's labels and Outlook's categories, and sets or removes them. New ones are made at the provider.
+- Read state, star, archive and trash go to the provider.
+- **Drafts stay in MeetingOS.** They don't appear in Gmail or Outlook, and drafts written there don't appear here.
 
 Google reviews apps that read mail (`gmail.modify` is a restricted scope), which includes an outside security assessment and can take weeks. Start early.

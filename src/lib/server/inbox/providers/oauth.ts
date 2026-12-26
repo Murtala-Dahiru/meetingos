@@ -139,7 +139,7 @@ export function oauthConfigured(provider: OAuthProviderId): boolean {
   return OAUTH[provider].credentials() !== null && Boolean(process.env.APP_URL);
 }
 
-function redirectUri(provider: OAuthProviderId): string {
+export function redirectUri(provider: OAuthProviderId): string {
   const base = process.env.APP_URL;
   if (!base) throw new ProviderError("rejected", "APP_URL is not configured");
   return new URL(OAUTH[provider].callbackPath, base).toString();

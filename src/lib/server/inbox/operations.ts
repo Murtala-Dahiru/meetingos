@@ -10,7 +10,8 @@ import { describeProviderError, ProviderError } from "@/lib/server/inbox/provide
 import { mapLimited } from "@/lib/server/inbox/providers/http";
 import { parseAddressList } from "@/lib/server/inbox/providers/mime";
 import { accountContext } from "@/lib/server/inbox/providers/tokens";
-import { draftToView } from "@/lib/server/inbox/queries";
+import { clearDraftFiles, draftFileKeys, MAX_ATTACHMENTS_BYTES, readDraftFiles, removeObjects } from "@/lib/server/inbox/draft-files";
+import { draftToView, parseLabels } from "@/lib/server/inbox/queries";
 import { refreshThread, type SyncAccount } from "@/lib/server/inbox/sync";
 
 /**
@@ -121,6 +122,26 @@ export async function setSnoozed(userId: string, conversationId: string, until: 
 
 export function setPriorityOverride(userId: string, conversationId: string, override: "boost" | "mute" | null) {
   return applyTriage(userId, [conversationId], { priorityOverride: override });
+}
+
+/** Puts one of the mailbox's own labels on a conversation, or takes it off. */
+export async function setLabel(userId: string, conversationId: string, labelId: string, on: boolean): Promise<OpResult> {
+  const conversation = await prisma.conversation.findFirst({ where: { id: conversationId, userId }, include: { account: true } });
+  if (!conversation) return { ok: false, code: "not-found", message: "Conversation not found." };
+  const adapter = getAdapter(conversation.provider);
+  if (!adapter.modifyThread || !parseLabels(conversation.account.labelsJson).some((label) => label.id === labelId)) {
+    return { ok: false, code: "invalid", message: "This mailbox doesn't have that label anymore." };
+  }
+  try {
+    await adapter.modifyThread(accountContext(conversation.account), conversation.externalThreadId, on ? { addLabel: labelId } : { removeLabel: labelId });
+  } catch (error) {
+    return { ok: false, code: "error", message: describeProviderError(error) };
+  }
+  // Only once the mailbox has it. The array functions keep a sync that runs right now from being overwritten.
+  await (on
+    ? prisma.$executeRaw`UPDATE "Conversation" SET "labels" = array_append(array_remove("labels", ${labelId}), ${labelId}) WHERE "id" = ${conversation.id}`
+    : prisma.$executeRaw`UPDATE "Conversation" SET "labels" = array_remove("labels", ${labelId}) WHERE "id" = ${conversation.id}`);
+  return { ok: true };
 }
 
 export async function deleteConversation(userId: string, conversationId: string): Promise<OpResult> {
@@ -264,9 +285,11 @@ export async function saveDraft(userId: string, input: DraftInput): Promise<OpRe
 }
 
 export async function deleteDraft(userId: string, draftId: string): Promise<OpResult> {
+  const files = await draftFileKeys({ draftId, userId });
   const deleted = await prisma.draft.deleteMany({
     where: { id: draftId, userId, state: { in: [...EDITABLE, "unconfirmed"] } },
   });
+  if (deleted.count === 1) await removeObjects(files);
   return deleted.count === 1
     ? { ok: true }
     : { ok: false, code: "not-found", message: "This draft was already sent or removed." };
@@ -278,7 +301,6 @@ type SendResult = OpResult<{ conversationId: string | null; alreadySent: boolean
 
 const SEND_TIMEOUT_MS = 3 * 60_000;
 const MAX_RECIPIENTS = 100;
-const MAX_ATTACHMENTS_BYTES = 18 * 1024 * 1024; // Gmail's limit is 25 MB after encoding
 
 /** One address list per draft, so a retry produces the same Message-ID. */
 function messageIdFor(sendKey: string, emailAddress: string): string {
@@ -341,6 +363,7 @@ async function markSent(
     targetId: draft.id,
     metadata: { provider: draft.connectedAccount.provider },
   });
+  await clearDraftFiles(draft.id).catch(() => undefined);
   // Showing the sent message is a convenience; the next sync also brings it.
   const conversationId = await refreshThread(draft.connectedAccount, sent.threadExternalId).catch(() => null);
   return { ok: true, data: { conversationId: conversationId ?? draft.conversationId, alreadySent: false } };
@@ -435,10 +458,14 @@ export async function sendDraft(
         })
       : [];
     const target = history.find((message) => message.id === draft.replyToMessageId) ?? history[history.length - 1];
-    const attachments =
-      draft.composeKind === "forward" && draft.replyToMessageId
-        ? await forwardedAttachments(userId, draft.replyToMessageId)
-        : (options.attachments ?? []);
+    const attachments = [
+      ...(draft.composeKind === "forward" && draft.replyToMessageId ? await forwardedAttachments(userId, draft.replyToMessageId) : []),
+      ...(await readDraftFiles(draft.id)),
+      ...(options.attachments ?? []),
+    ];
+    if (attachments.reduce((total, item) => total + item.content.byteLength, 0) > MAX_ATTACHMENTS_BYTES) {
+      throw new ProviderError("rejected", "The attachments are too large together. A message can carry up to 18 MB.");
+    }
     sent = await adapter.send(context, {
       to,
       cc,

@@ -21,6 +21,8 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useToast } from "@/components/ui/toast";
+import { formatBytes } from "@/lib/inbox/model";
+import { removeDraftFile, uploadDraftFile } from "@/lib/inbox/upload";
 import { fromLocalInput, showTime, toLocalInput } from "@/lib/display-clock";
 import { findInvalidAddresses, splitAddresses } from "@/lib/inbox/addresses";
 import type { AccountView, ComposeKind, ConversationDetail, DraftView, MessageView } from "@/lib/inbox/model";
@@ -40,6 +42,8 @@ export interface ComposeRequest {
   draft?: DraftView;
   to?: string[];
   subject?: string;
+  /** The mailbox being looked at: a new message starts from there. */
+  accountId?: string | null;
 }
 
 interface Fields {
@@ -70,7 +74,7 @@ function targetOf(request: ComposeRequest): MessageView | null {
 function initialFields(request: ComposeRequest, accounts: AccountView[]): Fields {
   const { draft, conversation, kind } = request;
   const usable = accounts.filter((account) => account.status !== "needs-reconnect");
-  const fallback = (usable[0] ?? accounts[0])?.id ?? "";
+  const fallback = (usable.find((account) => account.id === request.accountId) ?? usable[0] ?? accounts[0])?.id ?? "";
   if (draft) {
     const { own, quoted } = draft.composeKind === "reply" || draft.composeKind === "reply-all" ? splitQuoted(draft.bodyPlain) : { own: draft.bodyPlain, quoted: "" };
     return { accountId: draft.accountId, to: draft.to, cc: draft.cc, bcc: draft.bcc, subject: draft.subject, body: own, quote: quoted };
@@ -108,6 +112,15 @@ function initialFields(request: ComposeRequest, accounts: AccountView[]): Fields
 
 const fullBody = (fields: Fields) => (fields.quote ? `${fields.body.trimEnd()}\n\n${fields.quote}` : fields.body);
 
+/** `progress` is there while it uploads. */
+interface DraftFileItem {
+  key: string;
+  id: string | null;
+  name: string;
+  sizeBytes: number;
+  progress: number | null;
+}
+
 type SaveState = "idle" | "saving" | "saved" | "error";
 
 export function Composer({
@@ -143,6 +156,13 @@ export function Composer({
   const [confirm, setConfirm] = React.useState<"discard" | "resend" | "no-subject" | null>(null);
   const [writing, setWriting] = React.useState(false);
   const [previousBody, setPreviousBody] = React.useState<string | null>(null);
+  const [files, setFiles] = React.useState<DraftFileItem[]>(() =>
+    (request.draft?.files ?? []).map((file) => ({ key: file.id, id: file.id, name: file.fileName, sizeBytes: file.sizeBytes, progress: null })),
+  );
+  const [filesChanged, setFilesChanged] = React.useState(false);
+  const uploading = files.some((file) => file.progress !== null);
+  const uploads = React.useRef(new Map<string, AbortController>());
+  const filePicker = React.useRef<HTMLInputElement>(null);
   const bodyRef = React.useRef<HTMLTextAreaElement>(null);
   const abortRef = React.useRef<AbortController | null>(null);
   const draftId = React.useRef<string | undefined>(request.draft?.id || undefined);
@@ -166,7 +186,8 @@ export function Composer({
     bcc: [...fields.bcc, ...splitAddresses(pending.bcc)],
   };
   const snapshot = JSON.stringify(current);
-  const changed = snapshot !== JSON.stringify(initial);
+  const edited = snapshot !== JSON.stringify(initial);
+  const changed = edited || filesChanged;
 
   React.useEffect(() => {
     latest.current = JSON.parse(snapshot) as Fields;
@@ -212,10 +233,10 @@ export function Composer({
 
   // Autosave after a pause in typing.
   React.useEffect(() => {
-    if (!changed || busy || locked) return;
+    if (!edited || busy || locked) return;
     const timer = window.setTimeout(() => void save({ background: true }), 1200);
     return () => window.clearTimeout(timer);
-  }, [snapshot, changed, busy, locked, save]);
+  }, [snapshot, edited, busy, locked, save]);
 
   // Leaving the page with unsaved text asks first.
   React.useEffect(() => {
@@ -225,7 +246,48 @@ export function Composer({
     return () => window.removeEventListener("beforeunload", warn);
   }, [changed, saveState]);
 
-  React.useEffect(() => () => abortRef.current?.abort(), []);
+  React.useEffect(() => {
+    const running = uploads.current;
+    return () => {
+      abortRef.current?.abort();
+      running.forEach((upload) => upload.abort());
+    };
+  }, []);
+
+  /** Files belong to the saved draft, so that comes first. */
+  async function addFiles(chosen: File[]) {
+    if (chosen.length === 0 || busy || locked) return;
+    setProblem(null);
+    const added = chosen.map((file) => ({ file, item: { key: crypto.randomUUID(), id: null, name: file.name, sizeBytes: file.size, progress: 0 } as DraftFileItem }));
+    setFiles((list) => [...list, ...added.map(({ item }) => item)]);
+    setFilesChanged(true);
+    const drop = (key: string) => setFiles((list) => list.filter((item) => item.key !== key));
+    const change = (key: string, patch: Partial<DraftFileItem>) => setFiles((list) => list.map((item) => (item.key === key ? { ...item, ...patch } : item)));
+    if (!(await save({ background: true }))) {
+      added.forEach(({ item }) => drop(item.key));
+      return setProblem({ text: "The draft couldn't be saved, so no file was added. Try again.", unconfirmed: false });
+    }
+    // One after another: the limit for all files together is checked with each.
+    for (const { file, item } of added) {
+      const controller = new AbortController();
+      uploads.current.set(item.key, controller);
+      const result = await uploadDraftFile(draftId.current!, file, { signal: controller.signal, onProgress: (progress) => change(item.key, { progress }) });
+      uploads.current.delete(item.key);
+      if (result.ok) change(item.key, { id: result.id, progress: null });
+      else {
+        drop(item.key);
+        if (!controller.signal.aborted) setProblem({ text: result.message, unconfirmed: false });
+      }
+    }
+  }
+
+  async function removeFile(file: DraftFileItem) {
+    if (!file.id) return uploads.current.get(file.key)?.abort();
+    const result = await removeDraftFile(file.id);
+    if (!result.ok) return setProblem({ text: result.message ?? "The file couldn't be removed.", unconfirmed: false });
+    setFilesChanged(true);
+    setFiles((list) => list.filter((item) => item.key !== file.key));
+  }
 
   const update = (patch: Partial<Fields>) => setFields((value) => ({ ...value, ...patch }));
 
@@ -248,7 +310,7 @@ export function Composer({
   }
 
   async function send(options: { withoutSubject?: boolean; resend?: boolean } = {}) {
-    if (busy || !checkRecipients()) return;
+    if (busy || uploading || !checkRecipients()) return;
     if (!current.subject.trim() && !options.withoutSubject && !locked) return setConfirm("no-subject");
     setConfirm(null);
     setProblem(null);
@@ -275,7 +337,7 @@ export function Composer({
   }
 
   async function schedule(at: Date) {
-    if (busy || !checkRecipients()) return;
+    if (busy || uploading || !checkRecipients()) return;
     setProblem(null);
     setBusy("scheduling");
     latest.current = current;
@@ -344,6 +406,12 @@ export function Composer({
               event.preventDefault();
               void send();
             }
+          }}
+          onDragOver={(event) => event.dataTransfer.types.includes("Files") && event.preventDefault()}
+          onDrop={(event) => {
+            if (event.dataTransfer.files.length === 0) return;
+            event.preventDefault();
+            void addFiles([...event.dataTransfer.files]);
           }}
           className="fixed inset-0 z-40 flex flex-col bg-elevated outline-none animate-slide-up md:inset-auto md:bottom-0 md:right-6 md:h-[min(40rem,calc(100svh-5rem))] md:w-[36rem] md:rounded-t-xl md:border md:border-b-0 md:shadow-xl"
         >
@@ -475,6 +543,22 @@ export function Composer({
                   Includes {forwarded.map((file) => file.filename).join(", ")}
                 </p>
               ) : null}
+              {files.length > 0 ? (
+                <ul aria-label="Files of this message" className="flex shrink-0 flex-wrap gap-2 px-4 pb-3">
+                  {files.map((file) => (
+                    <li key={file.key} className="flex h-9 max-w-full items-center gap-2 rounded-lg border border-border pl-2.5 pr-1 text-[13px] text-foreground">
+                      <Paperclip className="size-3.5 shrink-0 text-subtle-foreground" aria-hidden="true" />
+                      <span className="min-w-0 max-w-48 truncate font-medium">{file.name}</span>
+                      <span className="shrink-0 text-caption tabular-nums text-subtle-foreground">
+                        {file.progress === null ? formatBytes(file.sizeBytes) : `${Math.round(file.progress * 100)}%`}
+                      </span>
+                      <Button type="button" variant="ghost" size="icon-xs" className="max-md:size-8" aria-label={`${file.progress === null ? "Remove" : "Stop uploading"} ${file.name}`} onClick={() => void removeFile(file)}>
+                        <X aria-hidden="true" />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
 
             {previousBody !== null || writing ? (
@@ -509,11 +593,25 @@ export function Composer({
 
           <div className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-2.5 max-md:pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
             <div className="flex">
-              <Button className="rounded-r-none max-md:h-11" loading={busy === "sending"} disabled={busy !== null || writing || locked} onClick={() => void send()}>
+              <Button className="rounded-r-none max-md:h-11" loading={busy === "sending"} disabled={busy !== null || writing || uploading || locked} onClick={() => void send()}>
                 Send
               </Button>
-              <SchedulePopover disabled={busy !== null || writing || locked} backgroundSending={backgroundSending} onSchedule={(at) => void schedule(at)} />
+              <SchedulePopover disabled={busy !== null || writing || uploading || locked} backgroundSending={backgroundSending} onSchedule={(at) => void schedule(at)} />
             </div>
+            <input
+              ref={filePicker}
+              type="file"
+              multiple
+              hidden
+              aria-label="Files to add"
+              onChange={(event) => {
+                void addFiles([...(event.target.files ?? [])]);
+                event.target.value = "";
+              }}
+            />
+            <Button variant="ghost" size="icon" className="max-md:size-11" aria-label="Add files" title="Add files" disabled={busy !== null || locked} onClick={() => filePicker.current?.click()}>
+              <Paperclip aria-hidden="true" />
+            </Button>
             {aiEnabled ? (
               <WriteMenu
                 disabled={writing || busy !== null || locked}

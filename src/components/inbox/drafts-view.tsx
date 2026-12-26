@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarClock, CircleAlert, PenLine } from "lucide-react";
+import { CalendarClock, CircleAlert, Paperclip, PenLine } from "lucide-react";
 import { EmptyState } from "@/components/ui/empty-state";
 import { LocalTime } from "@/components/ui/local-time";
 import type { DraftView } from "@/lib/inbox/model";
@@ -43,7 +43,13 @@ export function DraftsView({ drafts, scheduled, onOpen }: { drafts: DraftView[];
                 />
               </span>
               <span className="block truncate text-[13px] font-medium text-foreground/85">{draft.subject || "(no subject)"}</span>
-              <span className="block truncate text-[13px] text-muted-foreground">{draft.bodyPlain.replace(/\s+/g, " ").trim().slice(0, 200) || "Empty"}</span>
+              <span className="block truncate text-[13px] text-muted-foreground">{draft.bodyPlain.replace(/\s+/g, " ").trim().slice(0, 200) || (draft.files.length > 0 ? "No text" : "Empty")}</span>
+              {draft.files.length > 0 ? (
+                <span className="mt-1 flex items-center gap-1.5 text-caption text-subtle-foreground">
+                  <Paperclip className="size-3.5 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{draft.files.map((file) => file.fileName).join(", ")}</span>
+                </span>
+              ) : null}
               {trouble ? (
                 <span className="mt-1 flex items-start gap-1.5 text-caption text-danger-700">
                   <CircleAlert className="mt-px size-3.5 shrink-0" aria-hidden="true" />

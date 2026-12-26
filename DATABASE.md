@@ -1,12 +1,12 @@
 # Database
 
-Postgres 17 on Supabase, through Prisma. The schema is `prisma/schema.prisma`: 128 tables.
+Postgres 17 on Supabase, through Prisma. The schema is `prisma/schema.prisma`: 129 tables.
 
 | Group | Main tables |
 |---|---|
 | Accounts | `User`, `AccountPreference`, `SchedulingPreference`, `Notification` |
 | Organizations | `Organization`, `Membership`, `OrganizationInvitation`, `AuditEvent` |
-| Inbox | connected mailboxes, conversations, messages, drafts, follow-ups |
+| Inbox | connected mailboxes, conversations, messages, drafts and their files, follow-ups |
 | Communicate | conversations, members, messages, files, calls, push subscriptions |
 | Calendar and booking | `CalendarEvent`, attendees, reminders, booking links, `Booking` |
 | Meetings | `MeetingRecord` and about 30 tables below it |
@@ -33,7 +33,7 @@ node scripts/db/restore.mjs <folder>    # rehearsal: restores it in a temporary 
 node scripts/db/health.mjs              # reads the state of a database
 ```
 
-**State on 24 December 2026:** the shared Supabase project has 11 of 16 migrations. Waiting: `unified_identity`, `guest_meetings`, `public_booking`, `settings`, `foreign_key_indexes`. All only add. They ran on a restored copy of the real data with every row kept. The current code needs them, so apply them before starting it on that database.
+**State on 26 December 2026:** the shared Supabase project has 16 of 17 migrations. Waiting: `mail_files_labels`, which adds one table and two columns. Apply it before the code that needs it is deployed.
 
 ## Connections
 

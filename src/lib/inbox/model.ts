@@ -203,6 +203,8 @@ export interface ConversationDetail {
   linkedMeetings: LinkedMeetingView[];
   /** AI results already stored for this version: shown without a new request. */
   readySummaries: AiSummaryKind[];
+  /** Ids of the mailbox's own labels on it. */
+  labels: string[];
   accountStatus: AccountStatus;
   sourceVersion: string;
   lastSyncAt: string | null;
@@ -231,6 +233,12 @@ export interface ContactView {
   lastInteractionAt: string | null;
 }
 
+/** A label (Gmail) or category (Outlook) the owner made at the provider. */
+export interface MailLabel {
+  id: string;
+  name: string;
+}
+
 export interface AccountView {
   id: string;
   provider: ProviderId;
@@ -244,6 +252,7 @@ export interface AccountView {
   isImporting: boolean;
   unreadCount: number;
   conversationCount: number;
+  labels: MailLabel[];
 }
 
 export interface DraftView {
@@ -262,6 +271,7 @@ export interface DraftView {
   errorMessage: string | null;
   updatedAt: string;
   scheduledAt: string | null;
+  files: { id: string; fileName: string; sizeBytes: number }[];
 }
 
 export interface SyncStatusView {

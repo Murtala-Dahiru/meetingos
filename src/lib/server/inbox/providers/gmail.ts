@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import type { SearchQuery } from "@/lib/inbox/search";
 import type {
   AdapterAccountContext,
   AdapterAttachment,
@@ -21,6 +23,7 @@ import { buildMimeMessage, parseAddressList } from "@/lib/server/inbox/providers
  */
 
 const API = "https://gmail.googleapis.com/gmail/v1/users/me";
+const UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 const PAGE_SIZE = 25;
 const PARALLEL = 5;
 
@@ -158,7 +161,8 @@ export function parseGmailThread(thread: GmailThread): AdapterThread | null {
   const incoming = messages.filter((message) => !message.isFromOwner);
   const last = messages[messages.length - 1]!;
   const labels = new Set(visible.flatMap((message) => message.labelIds ?? []));
-  const folder = incoming.length > 0 ? "inbox" : "sent";
+  // Mail to oneself is outgoing, and in the inbox all the same.
+  const folder = incoming.length > 0 || labels.has("INBOX") ? "inbox" : "sent";
   return {
     externalId: thread.id,
     subject: messages[0]!.subject,
@@ -171,6 +175,40 @@ export function parseGmailThread(thread: GmailThread): AdapterThread | null {
       isStarred: labels.has("STARRED"),
       isArchived: folder === "inbox" && !labels.has("INBOX"),
     },
+    // Labels people make have ids like Label_12; all others are Gmail's own.
+    labels: [...labels].filter((label) => label.startsWith("Label_")).sort(),
+  };
+}
+
+/** Our search syntax in Gmail's words. Values are quoted, so they can't add operators. */
+export function gmailQuery(query: SearchQuery): string {
+  const quoted = (value: string) => `"${value.replace(/["\\]/g, " ").trim()}"`;
+  const day = (date: Date) => `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+  return [
+    ...query.terms.map(quoted),
+    ...query.from.map((value) => `from:${quoted(value)}`),
+    ...query.to.map((value) => `to:${quoted(value)}`),
+    ...query.subject.map((value) => `subject:${quoted(value)}`),
+    ...(query.hasAttachment ? ["has:attachment"] : []),
+    ...(query.isRead === null ? [] : [query.isRead ? "is:read" : "is:unread"]),
+    ...(query.isStarred ? ["is:starred"] : []),
+    ...(query.after ? [`after:${day(query.after)}`] : []),
+    // Gmail leaves the named day out, our search includes it.
+    ...(query.before ? [`before:${day(new Date(query.before.getFullYear(), query.before.getMonth(), query.before.getDate() + 1))}`] : []),
+    "-in:chats",
+  ].join(" ");
+}
+
+/** A message with files is too big for JSON: Gmail takes those at its upload address. */
+function uploadBody(mime: Buffer, threadId: string | undefined) {
+  const boundary = `mos_${randomBytes(16).toString("hex")}`;
+  return {
+    type: `multipart/related; boundary="${boundary}"`,
+    content: Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(threadId ? { threadId } : {})}\r\n--${boundary}\r\nContent-Type: message/rfc822\r\n\r\n`),
+      mime,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]),
   };
 }
 
@@ -254,11 +292,17 @@ export const gmailAdapter: EmailProviderAdapter = {
 
   async send(account, input): Promise<AdapterSendResult> {
     const mime = buildMimeMessage({ name: account.displayName, email: account.emailAddress }, input);
-    const sent = await providerJson<{ id: string; threadId: string }>(account, `${API}/messages/send`, {
-      method: "POST",
-      retry: false,
-      json: { raw: mime.toString("base64url"), ...(input.threadExternalId ? { threadId: input.threadExternalId } : {}) },
-    });
+    const sent = await providerJson<{ id: string; threadId: string }>(
+      account,
+      input.attachments?.length ? `${UPLOAD}/messages/send?uploadType=multipart` : `${API}/messages/send`,
+      {
+        method: "POST",
+        retry: false,
+        ...(input.attachments?.length
+          ? { body: uploadBody(mime, input.threadExternalId) }
+          : { json: { raw: mime.toString("base64url"), ...(input.threadExternalId ? { threadId: input.threadExternalId } : {}) } }),
+      },
+    );
     return { externalId: sent.id, threadExternalId: sent.threadId, sentAt: new Date().toISOString() };
   },
 
@@ -286,11 +330,24 @@ export const gmailAdapter: EmailProviderAdapter = {
     if (change.isRead !== undefined) set("UNREAD", !change.isRead);
     if (change.isStarred !== undefined) set("STARRED", change.isStarred);
     if (change.isArchived !== undefined) set("INBOX", !change.isArchived);
+    if (change.addLabel) set(change.addLabel, true);
+    if (change.removeLabel) set(change.removeLabel, false);
     if (addLabelIds.length + removeLabelIds.length === 0) return;
     await providerFetch(account, `${API}/threads/${encodeURIComponent(id)}/modify`, {
       method: "POST",
       json: { addLabelIds, removeLabelIds },
     });
+  },
+
+  async listLabels(account) {
+    const { labels = [] } = await providerJson<{ labels?: { id: string; name: string; type?: string }[] }>(account, `${API}/labels`);
+    return labels.filter((label) => label.type === "user").map(({ id, name }) => ({ id, name }));
+  },
+
+  async searchThreads(account, query) {
+    const params = new URLSearchParams({ maxResults: String(PAGE_SIZE), q: gmailQuery(query) });
+    const page = await providerJson<{ threads?: { id: string }[] }>(account, `${API}/threads?${params.toString()}`);
+    return (await fetchThreads(account, (page.threads ?? []).map((thread) => thread.id))).threads;
   },
 
   async fetchAttachment(account, messageId, partId): Promise<Buffer> {

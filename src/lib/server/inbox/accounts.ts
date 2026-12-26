@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { prisma } from "@/lib/server/db";
 import { writeAudit } from "@/lib/server/audit";
+import { draftFileKeys, removeObjects } from "@/lib/server/inbox/draft-files";
 import { runSync, type SyncOutcome } from "@/lib/server/inbox/sync";
 import { simulateDevIncoming, loadDevSeeds } from "@/lib/inbox/providers/dev/adapter";
 import type { AccountView } from "@/lib/inbox/model";
@@ -226,7 +227,9 @@ export async function disconnectAccount(
   if (account.provider === "dev") {
     await fs.rm(path.join(DEV_STORE_DIR, `${account.id}.json`), { force: true });
   }
+  const files = await draftFileKeys({ connectedAccountId: account.id });
   await prisma.connectedAccount.delete({ where: { id: account.id } });
+  await removeObjects(files);
 
   await writeAudit({
     userId,

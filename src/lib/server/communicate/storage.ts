@@ -15,6 +15,7 @@ export interface ChatStorage {
   put(key: string, bytes: Uint8Array, mimeType: string): Promise<void>;
   /** Size, type and first bytes of what arrived; null if nothing did. */
   inspect(key: string): Promise<{ size: number; mimeType: string; head: Uint8Array } | null>;
+  read(key: string): Promise<Buffer>;
   /** `downloadAs` makes the browser save it under that name. */
   link(key: string, seconds: number, downloadAs?: string): Promise<string>;
   copy(from: string, to: string): Promise<void>;
@@ -58,6 +59,11 @@ const supabaseStorage: ChatStorage = {
     }
     await reader.cancel().catch(() => undefined);
     return { size: info.size ?? 0, mimeType: info.contentType ?? "", head: Buffer.concat(chunks).subarray(0, HEAD_BYTES) };
+  },
+  async read(key) {
+    const { data, error } = await createAdminSupabase().storage.from(BUCKET).download(key);
+    if (error) throw error;
+    return Buffer.from(await data.arrayBuffer());
   },
   async link(key, seconds, downloadAs) {
     const { data, error } = await createAdminSupabase().storage.from(BUCKET).createSignedUrl(key, seconds, downloadAs ? { download: downloadAs } : undefined);

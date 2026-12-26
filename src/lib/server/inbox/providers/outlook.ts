@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { SearchQuery } from "@/lib/inbox/search";
 import type {
   AdapterAccountContext,
   AdapterAttachment,
@@ -9,6 +10,7 @@ import type {
   AdapterSendResult,
   AdapterThread,
   EmailProviderAdapter,
+  OutgoingAttachment,
 } from "@/lib/inbox/providers/types";
 import { ProviderError } from "@/lib/server/inbox/providers/errors";
 import { mapLimited, providerFetch, providerJson, type ProviderRequest } from "@/lib/server/inbox/providers/http";
@@ -26,9 +28,12 @@ import { gmailSyncDays as syncDays } from "@/lib/server/inbox/providers/gmail";
 const ROOT = "https://graph.microsoft.com/v1.0/me";
 const FOLDERS = ["inbox", "sentitems", "archive"] as const;
 const PARALLEL = 4; // Graph allows four concurrent requests per mailbox
+/** Larger files go up in pieces, which Graph wants in multiples of 320 KB. */
 const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
+const PIECE_BYTES = 12 * 320 * 1024;
+const SEARCH_RESULTS = 25;
 const MESSAGE_FIELDS =
-  "id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,flag,hasAttachments,bodyPreview,body,parentFolderId,changeKey";
+  "id,conversationId,internetMessageId,subject,from,toRecipients,ccRecipients,receivedDateTime,sentDateTime,isRead,isDraft,flag,hasAttachments,bodyPreview,body,parentFolderId,changeKey,categories";
 
 interface GraphAddress {
   emailAddress?: { name?: string; address?: string };
@@ -51,6 +56,7 @@ interface GraphMessage {
   body?: { contentType?: string; content?: string };
   parentFolderId?: string;
   changeKey?: string;
+  categories?: string[];
   "@removed"?: { reason?: string };
 }
 interface GraphPage<T> {
@@ -204,12 +210,14 @@ async function getThread(account: AdapterAccountContext, conversationId: string)
   });
 
   const incomingRaw = raw.filter((message) => !isOutgoing(message));
+  const inInbox = raw.some((message) => message.parentFolderId === folders.inbox);
   const incoming = messages.filter((message) => !message.isFromOwner);
   const last = messages[messages.length - 1]!;
   return {
     externalId: conversationId,
     subject: messages[0]!.subject,
-    folder: incoming.length > 0 ? "inbox" : "sent",
+    // Mail to oneself is outgoing, and in the inbox all the same.
+    folder: incoming.length > 0 || inInbox ? "inbox" : "sent",
     counterparty: incoming[incoming.length - 1]?.from ?? last.to[0] ?? last.from,
     messages,
     version: createHash("sha256")
@@ -219,9 +227,9 @@ async function getThread(account: AdapterAccountContext, conversationId: string)
     state: {
       isRead: incomingRaw.every((message) => message.isRead !== false),
       isStarred: raw.some((message) => message.flag?.flagStatus === "flagged"),
-      isArchived:
-        incomingRaw.length > 0 && !incomingRaw.some((message) => message.parentFolderId === folders.inbox),
+      isArchived: incomingRaw.length > 0 && !inInbox,
     },
+    labels: [...new Set(raw.flatMap((message) => message.categories ?? []))].sort(),
   };
 }
 
@@ -229,6 +237,30 @@ async function getThread(account: AdapterAccountContext, conversationId: string)
 
 const recipients = (list: AdapterParticipant[]) =>
   list.map((item) => ({ emailAddress: { address: item.email, name: item.name } }));
+
+/** One file in pieces. The address Graph gives for it is the permission: our token stays here. */
+async function uploadLarge(account: AdapterAccountContext, messageId: string, file: OutgoingAttachment): Promise<void> {
+  const size = file.content.byteLength;
+  const session = await graph<{ uploadUrl: string }>(account, `${messageUrl(messageId)}/attachments/createUploadSession`, {
+    method: "POST",
+    retry: false,
+    json: { AttachmentItem: { attachmentType: "file", name: file.filename, contentType: file.mimeType, size } },
+  });
+  if (!session.uploadUrl?.startsWith("https://")) throw new ProviderError("rejected", "Outlook gave no address for the file");
+  for (let start = 0; start < size; start += PIECE_BYTES) {
+    const piece = file.content.subarray(start, start + PIECE_BYTES);
+    const response = await fetch(session.uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/octet-stream", "Content-Range": `bytes ${start}-${start + piece.byteLength - 1}/${size}` },
+      body: new Uint8Array(piece),
+      signal: AbortSignal.timeout(45_000),
+      redirect: "error",
+    }).catch((cause: unknown) => {
+      throw new ProviderError("unavailable", "The upload to Outlook was interrupted", { cause });
+    });
+    if (!response.ok) throw new ProviderError(response.status >= 500 || response.status === 429 ? "unavailable" : "rejected", `Outlook refused "${file.filename}" (${response.status})`);
+  }
+}
 
 async function prepareDraft(account: AdapterAccountContext, input: AdapterSendInput): Promise<GraphMessage> {
   const content = {
@@ -252,6 +284,10 @@ async function prepareDraft(account: AdapterAccountContext, input: AdapterSendIn
     draft = await graph<GraphMessage>(account, `${ROOT}/messages`, { method: "POST", json: content, retry: false });
   }
   for (const attachment of input.attachments ?? []) {
+    if (attachment.content.byteLength > MAX_ATTACHMENT_BYTES) {
+      await uploadLarge(account, draft.id, attachment);
+      continue;
+    }
     await graph(account, `${messageUrl(draft.id)}/attachments`, {
       method: "POST",
       retry: false,
@@ -264,6 +300,22 @@ async function prepareDraft(account: AdapterAccountContext, input: AdapterSendIn
     });
   }
   return draft;
+}
+
+/** Our search syntax in Graph's (KQL). It can't be combined with a filter, so the rest is checked by our own search. */
+export function graphQuery(query: SearchQuery): string {
+  const word = (value: string) => value.replace(/["\\():]/g, " ").replace(/\s+/g, " ").trim();
+  const day = (date: Date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const parts = [
+    ...query.terms.map(word),
+    ...query.from.map((value) => `from:${word(value)}`),
+    ...query.to.map((value) => `to:${word(value)}`),
+    ...query.subject.map((value) => `subject:${word(value)}`),
+    ...(query.hasAttachment ? ["hasattachments:true"] : []),
+    ...(query.after ? [`received>=${day(query.after)}`] : []),
+    ...(query.before ? [`received<=${day(query.before)}`] : []),
+  ].filter(Boolean);
+  return parts.join(" AND ");
 }
 
 export const outlookAdapter: EmailProviderAdapter = {
@@ -317,10 +369,6 @@ export const outlookAdapter: EmailProviderAdapter = {
   getThread,
 
   async send(account, input): Promise<AdapterSendResult> {
-    const tooLarge = input.attachments?.find((attachment) => attachment.content.byteLength > MAX_ATTACHMENT_BYTES);
-    if (tooLarge) {
-      throw new ProviderError("rejected", `"${tooLarge.filename}" is larger than the 3 MB Outlook allows here`);
-    }
     let draft: GraphMessage;
     try {
       draft = await prepareDraft(account, input);
@@ -388,6 +436,16 @@ export const outlookAdapter: EmailProviderAdapter = {
         patch(message.id, { flag: { flagStatus: change.isStarred ? "flagged" : "notFlagged" } }),
       );
     }
+    if (change.addLabel) {
+      const { addLabel } = change;
+      const targets = messages.filter((message) => !message.categories?.includes(addLabel));
+      await mapLimited(targets, PARALLEL, (message) => patch(message.id, { categories: [...(message.categories ?? []), addLabel] }));
+    }
+    if (change.removeLabel) {
+      const { removeLabel } = change;
+      const targets = messages.filter((message) => message.categories?.includes(removeLabel));
+      await mapLimited(targets, PARALLEL, (message) => patch(message.id, { categories: message.categories!.filter((name) => name !== removeLabel) }));
+    }
     if (change.isArchived !== undefined) {
       const source = change.isArchived ? folders.inbox : folders.archive;
       const targets = incoming.filter((message) => message.parentFolderId === source);
@@ -399,6 +457,17 @@ export const outlookAdapter: EmailProviderAdapter = {
         ),
       );
     }
+  },
+
+  /** Categories in use come with the messages; the full list would need one more permission. */
+  async searchThreads(account, query) {
+    const search = graphQuery(query);
+    if (!search) return [];
+    const params = new URLSearchParams({ $search: `"${search}"`, $select: "id,conversationId", $top: String(SEARCH_RESULTS) });
+    const page = await graph<GraphPage<GraphMessage>>(account, `${ROOT}/messages?${params.toString()}`);
+    const ids = [...new Set(page.value.flatMap((item) => (item.conversationId ? [item.conversationId] : [])))];
+    const threads = await mapLimited(ids, 2, (id) => getThread(account, id));
+    return threads.filter((thread) => thread !== null);
   },
 
   async fetchAttachment(account, messageId, attachmentId): Promise<Buffer> {

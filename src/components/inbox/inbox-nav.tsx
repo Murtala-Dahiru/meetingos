@@ -13,6 +13,7 @@ import {
   Plus,
   Send,
   Star,
+  Tag,
   type LucideIcon,
 } from "lucide-react";
 import { WaitingInCommunicate } from "@/components/communicate/waiting";
@@ -54,6 +55,8 @@ export function InboxNav({
   accountId,
   onSelectView,
   onSelectAccount,
+  label,
+  onSelectLabel,
   onManageAccounts,
   className,
 }: {
@@ -63,9 +66,13 @@ export function InboxNav({
   accountId: string | null;
   onSelectView: (view: InboxViewId) => void;
   onSelectAccount: (accountId: string | null) => void;
+  label: string | null;
+  onSelectLabel: (accountId: string, label: string | null) => void;
   onManageAccounts: () => void;
   className?: string;
 }) {
+  // Labels belong to one mailbox: those of the chosen one, or of all with the address beside them.
+  const labelled = accounts.filter((account) => account.labels.length > 0 && (!accountId || account.id === accountId));
   return (
     <nav aria-label="Inbox" className={cn("flex min-h-0 flex-col overflow-y-auto p-3", className)}>
       <ul className="space-y-0.5">
@@ -119,6 +126,28 @@ export function InboxNav({
           );
         })}
       </ul>
+
+      {labelled.map((account) => (
+        <section key={account.id} aria-label={`Labels of ${account.emailAddress}`} className="mt-6">
+          <h2 className="truncate pl-2.5 text-caption font-semibold text-subtle-foreground">
+            {account.provider === "outlook" ? "Categories" : "Labels"}
+            {labelled.length > 1 ? <span className="font-normal"> · {account.emailAddress}</span> : null}
+          </h2>
+          <ul className="mt-1 space-y-0.5">
+            {account.labels.map((item) => {
+              const active = accountId === account.id && label === item.id;
+              return (
+                <li key={item.id}>
+                  <button type="button" aria-pressed={active} title={item.name} onClick={() => onSelectLabel(account.id, active ? null : item.id)} className={itemClass(active)}>
+                    <Tag className={cn("size-4 shrink-0", active ? "text-brand-600" : "text-subtle-foreground")} aria-hidden="true" />
+                    <span className="min-w-0 flex-1 truncate">{item.name}</span>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
     </nav>
   );
 }

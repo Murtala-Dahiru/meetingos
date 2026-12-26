@@ -15,7 +15,7 @@ export default function PrivacyPage() {
         <ul>
           <li><strong>Your account:</strong> name, email address, a password stored only as a hash by our sign-in provider, and the profile details and picture you add.</li>
           <li><strong>What you make:</strong> messages, files, events, meetings, notes, decisions, commitments and contacts.</li>
-          <li><strong>What you connect:</strong> if you connect a mailbox or calendar, its messages and events are copied so you can work with them here. The access keys are stored encrypted.</li>
+          <li><strong>What you connect:</strong> if you connect a mailbox or calendar, its messages and events are copied so you can work with them here. The access keys are stored encrypted. Files you add to a message are kept until it is sent or discarded.</li>
           <li><strong>Security records:</strong> sign-ins and administrative changes.</li>
         </ul>
       </LegalSection>
@@ -37,6 +37,7 @@ export default function PrivacyPage() {
           <li><strong>An AI provider</strong>, only where one is set up. The text needed for a summary or an answer is sent to it. <ToDecide>name of the provider and its terms, once chosen</ToDecide></li>
         </ul>
         <p>MeetingOS has no advertising and no analytics from other companies.</p>
+        <p>Data received from Google is used and passed on only as the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a> allows, including its Limited Use rules: only for the features you see here, never for advertising, never sold, and never used to train general AI models.</p>
       </LegalSection>
       <LegalSection title="How long it is kept, and your choices">
         <p>You can change your profile, disconnect accounts and delete your own content in the app. <ToDecide>how long each kind of data is kept, how to request a copy or deletion, and the rights that apply in each country</ToDecide></p>

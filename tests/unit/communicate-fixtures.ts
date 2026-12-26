@@ -60,6 +60,11 @@ export function memoryStorage() {
       return file ? { size: file.bytes.length, mimeType: file.mimeType, head: file.bytes.slice(0, 4096) } : null;
     },
     link: async (key, seconds, downloadAs) => `memory://${key}?for=${seconds}${downloadAs ? `&as=${downloadAs}` : ""}`,
+    read: async (key) => {
+      const file = files.get(key);
+      if (!file) throw new Error("not found");
+      return Buffer.from(file.bytes);
+    },
     copy: async (from, to) => void files.set(to, files.get(from)!),
     remove: async (keys) => keys.forEach((key) => files.delete(key)),
   };

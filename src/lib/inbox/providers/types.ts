@@ -1,4 +1,5 @@
 import type { ProviderId } from "@/lib/inbox/model";
+import type { SearchQuery } from "@/lib/inbox/search";
 
 /**
  * The provider-adapter contract. Every email provider implements this
@@ -67,6 +68,13 @@ export interface AdapterThread {
   revision?: number;
   /** Provider-owned triage state (pushState providers only). */
   state?: AdapterThreadState;
+  /** Ids of the owner's own labels (Gmail) or categories (Outlook) on this thread. */
+  labels?: string[];
+}
+
+export interface AdapterLabel {
+  id: string;
+  name: string;
 }
 
 export interface AdapterChangeBatch {
@@ -139,6 +147,8 @@ export interface AdapterStateChange {
   isRead?: boolean;
   isStarred?: boolean;
   isArchived?: boolean;
+  addLabel?: string;
+  removeLabel?: string;
 }
 
 export interface EmailProviderAdapter {
@@ -168,6 +178,12 @@ export interface EmailProviderAdapter {
     threadExternalId: string,
     change: AdapterStateChange,
   ): Promise<void>;
+
+  /** Labels the owner made. */
+  listLabels?(account: AdapterAccountContext): Promise<AdapterLabel[]>;
+
+  /** Threads of the whole mailbox that match, however old. Newest first, a page at most. */
+  searchThreads?(account: AdapterAccountContext, query: SearchQuery): Promise<AdapterThread[]>;
 
   fetchAttachment?(
     account: AdapterAccountContext,

@@ -24,8 +24,10 @@ import {
 import {
   archiveAction,
   deleteConversationAction,
+  labelAction,
   markReadAction,
   priorityOverrideAction,
+  searchMailboxAction,
   snoozeAction,
   starAction,
   syncNowAction,
@@ -277,7 +279,7 @@ function Workspace({
   const fullPage = view === "drafts" || view === "scheduled" || view === "follow-ups";
   const panelInline = roomForPanel && panelPinned && selected !== null && !opening;
   const filtered = Boolean(
-    searchState.q || searchState.hasAttachment || searchState.unreadOnly || searchState.starredOnly || searchState.from || searchState.to || searchState.person || searchState.accountId,
+    searchState.q || searchState.hasAttachment || searchState.unreadOnly || searchState.starredOnly || searchState.from || searchState.to || searchState.person || searchState.accountId || searchState.label,
   );
 
   /* ─── Navigation ─────────────────────────────────────────────────────── */
@@ -432,7 +434,17 @@ function Workspace({
     composeKey.current += 1;
     setCompose({ ...request, key: composeKey.current });
   };
-  const newMessage = () => startCompose({ kind: "to", conversation: null });
+  const newMessage = () => startCompose({ kind: "to", conversation: null, accountId: searchState.accountId });
+
+  async function searchMailbox() {
+    const result = await searchMailboxAction(searchState.q, searchState.accountId).catch((): ActionResult<{ added: number }> => ({ ok: false, message: "You appear to be offline." }));
+    const added = result.data?.added ?? 0;
+    toast(
+      result.ok
+        ? { title: added ? `${added} more conversation${added === 1 ? "" : "s"} found` : "Nothing else in your mailbox", variant: added ? "success" : "info" }
+        : { title: "Couldn't search your mailbox", description: result.message, variant: "danger" },
+    );
+  }
 
   // Links from other modules: a prefilled message or a saved draft.
   const composeParam = searchParams.get("compose") === "1";
@@ -543,6 +555,15 @@ function Workspace({
       act([selected.id], { priorityOverride }, () => priorityOverrideAction(selected.id, priorityOverride), {
         title: priorityOverride === "boost" ? "Always in Priority" : priorityOverride === "mute" ? "Kept out of Priority" : "Priority is automatic again",
       }),
+    onLabel: (labelId, on) => {
+      if (!selected) return;
+      const labels = on ? [...selected.labels, labelId] : selected.labels.filter((item) => item !== labelId);
+      startWork(async () => {
+        patchSelected({ labels });
+        const result = await labelAction(selected.id, labelId, on).catch((): ActionResult => ({ ok: false, message: "You appear to be offline." }));
+        if (!result.ok) toast({ title: "That didn't work", description: result.message, variant: "danger" });
+      });
+    },
     onDelete: () => setOverlay("delete"),
     onCompose: (kind, messageId) => selected && startCompose({ kind, conversation: selected, messageId }),
     onTogglePanel: togglePanel,
@@ -557,7 +578,13 @@ function Workspace({
       onSelectView={selectView}
       onSelectAccount={(accountId) => {
         setOverlay(null);
-        go({ account: accountId, c: null });
+        go({ account: accountId, label: null, c: null });
+      }}
+      label={searchState.label}
+      onSelectLabel={(accountId, label) => {
+        setOverlay(null);
+        clearSelection();
+        go({ view: null, ...NO_FILTERS, account: label ? accountId : searchState.accountId, label, c: null });
       }}
       onManageAccounts={() => setOverlay("accounts")}
       className="min-h-0 flex-1"
@@ -696,13 +723,14 @@ function Workspace({
                   view={view}
                   searchTerms={data.searchTerms}
                   filtered={filtered}
-                  showAccount={data.accounts.length > 1 && !searchState.accountId}
+                  accountName={data.accounts.length > 1 && !searchState.accountId ? (id) => data.accounts.find((account) => account.id === id)?.emailAddress ?? "" : null}
                   hrefFor={(id) => hrefWith({ c: id })}
                   total={data.totalForView}
                   hasMore={data.hasMore}
                   loadingMore={navigating && target?.kind === "more"}
                   onLoadMore={() => go({ page: String(data.page + 1) }, { replace: true, target: { kind: "more" } })}
                   onClearFilters={() => go(NO_FILTERS)}
+                  onSearchMailbox={searchState.q && data.accounts.some((account) => !account.isDevelopment) ? searchMailbox : null}
                   onFocusRow={(id) => {
                     focusedRow.current = id;
                   }}
@@ -719,6 +747,7 @@ function Workspace({
                 <ConversationReader
                   key={selected?.id ?? "none"}
                   conversation={selected}
+                  labels={data.accounts.find((account) => account.id === selected?.accountId)?.labels ?? []}
                   missing={requestedConversationId !== null && selected === null}
                   panelOpen={roomForPanel ? panelPinned : panelDrawer}
                   actions={readerActions}

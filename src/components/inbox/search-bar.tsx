@@ -17,11 +17,12 @@ export interface InboxSearchState {
   from: string | null;
   to: string | null;
   person: string | null;
+  label: string | null;
 }
 
 export type ParamPatch = Record<string, string | null>;
 
-export const NO_FILTERS: ParamPatch = { q: null, att: null, unread: null, starred: null, from: null, to: null, person: null, account: null };
+export const NO_FILTERS: ParamPatch = { q: null, att: null, unread: null, starred: null, from: null, to: null, person: null, account: null, label: null };
 
 export function SearchBar({
   state,

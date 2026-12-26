@@ -24,6 +24,7 @@ Never against real data. `node scripts/dev-isolated.mjs preview_<name> --push` m
 | `review.mjs` | Every page: WCAG 2.2 AA rules, sideways scrolling, broken pictures, page errors, screenshots |
 | `hosted.mjs https://<site>` | The deployed site, after every deployment. It makes throwaway accounts and deletes them |
 | `hosted-booking.mjs https://<site>` | Public booking on the deployed site: link, booking, double booking, moving, cancelling. One minute |
+| `scripts/check-services.mjs https://<site>` | Whether each provider accepts the site's settings. Needs `CRON_SECRET` |
 | `landing-speed.mjs` | Start page on a desktop and a slow phone |
 
 Load, on a Postgres on the same computer only: `scripts/load/prepare.mjs`, `run.mjs` (requests), `pages.mjs` (time until a page is ready).
@@ -43,6 +44,8 @@ Load, on a Postgres on the same computer only: `scripts/load/prepare.mjs`, `run.
 | People / settings | 40 of 40 / 52 of 52 |
 | Guest meetings | 17 of 17 in a call (Chrome), 8 of 8 at the door (Edge) |
 | Pages at 390 and 1440 pixels, app also at 820 | No WCAG finding, no sideways scrolling, no page error |
+
+**26 December 2026:** 735 of 735 tests; 17 migrations, RLS on 129 of 129 tables; real calls with a local LiveKit 26 of 26 (15 in the room, 3 ending, 8 at the door).
 
 Automatic WCAG rules find only part of the problems. No screen reader user has tried the app, and neither have Safari, an iPhone or a real Android phone.
 

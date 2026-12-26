@@ -1,11 +1,14 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { prisma } from "@/lib/server/db";
 import { completeConnection } from "@/lib/server/inbox/accounts";
-import { deleteConversation, saveDraft, sendDraft, setArchived, setReadState } from "@/lib/server/inbox/operations";
+import { deleteConversation, deleteDraft, saveDraft, sendDraft, setArchived, setLabel, setReadState } from "@/lib/server/inbox/operations";
 import { timing } from "@/lib/server/inbox/providers/http";
 import { startAuthorization } from "@/lib/server/inbox/providers/oauth";
 import { recordEvent } from "@/lib/server/inbox/providers/watch";
-import { runSync } from "@/lib/server/inbox/sync";
+import { beginDraftFile, completeDraftFile, removeDraftFile } from "@/lib/server/inbox/draft-files";
+import { getDraft } from "@/lib/server/inbox/queries";
+import { runSync, searchMailboxes } from "@/lib/server/inbox/sync";
+import { memoryStorage } from "./communicate-fixtures";
 
 /**
  * Connection, sync, triage and sending against a fake Gmail server that keeps
@@ -28,6 +31,8 @@ const gmail = {
   sends: 0,
   refreshes: 0,
   validToken: "access-1",
+  lastMime: "",
+  labels: [{ id: "Label_1", name: "Work", type: "user" }],
 };
 const reply = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
@@ -42,7 +47,7 @@ vi.stubGlobal("fetch", async (input: string | URL, init: RequestInit = {}) => {
   }
   if (url.hostname === "openidconnect.googleapis.com") return reply({ sub: "google-1", email: "owner@example.com", name: "Owner" });
   if (new Headers(init.headers).get("authorization") !== `Bearer ${gmail.validToken}`) return reply({}, 401);
-  const path = url.pathname.replace("/gmail/v1/users/me", "");
+  const path = url.pathname.replace(/^(\/upload)?\/gmail\/v1\/users\/me/, "");
   const refused = gmail.refuse?.(path);
   if (refused) return refused;
   const view = (id: string) => ({
@@ -66,8 +71,11 @@ vi.stubGlobal("fetch", async (input: string | URL, init: RequestInit = {}) => {
       },
     })),
   });
+  if (path === "/labels") return reply({ labels: gmail.labels });
   if (path === "/profile") return reply({ historyId: String(gmail.history) });
   if (path === "/threads") {
+    const words = /^"([^"]+)"/.exec(url.searchParams.get("q") ?? "")?.[1];
+    if (words) return reply({ threads: [...gmail.threads].filter(([, items]) => items.some((item) => item.subject.includes(words))).map(([id]) => ({ id })) });
     const ids = [...gmail.threads.keys()];
     const offset = Number(url.searchParams.get("pageToken") ?? 0);
     return reply({ threads: ids.slice(offset, offset + 2).map((id) => ({ id })), nextPageToken: offset + 2 < ids.length ? String(offset + 2) : undefined });
@@ -75,8 +83,17 @@ vi.stubGlobal("fetch", async (input: string | URL, init: RequestInit = {}) => {
   if (path === "/history") return reply({ history: gmail.changed.map((threadId) => ({ messages: [{ threadId }] })), historyId: String(gmail.history) });
   if (path === "/messages/send") {
     gmail.sends += 1;
-    const { raw, threadId } = JSON.parse(String(init.body)) as { raw: string; threadId?: string };
-    const mime = Buffer.from(raw, "base64url").toString("utf8");
+    let threadId: string | undefined;
+    let mime: string;
+    if (url.pathname.startsWith("/upload/")) {
+      mime = Buffer.from(init.body as Uint8Array).toString("utf8");
+      threadId = (JSON.parse(mime.split("\r\n\r\n")[1]!.split("\r\n")[0]!) as { threadId?: string }).threadId;
+    } else {
+      const body = JSON.parse(String(init.body)) as { raw: string; threadId?: string };
+      threadId = body.threadId;
+      mime = Buffer.from(body.raw, "base64url").toString("utf8");
+    }
+    gmail.lastMime = mime;
     const id = threadId ?? `sent-${gmail.sends}`;
     const sent = { id: `s${gmail.sends}`, labels: ["SENT"], messageId: /^Message-ID: (.*)$/m.exec(mime)![1]!.trim(), subject: /^Subject: (.*)$/m.exec(mime)![1]!.trim(), from: "owner@example.com" };
     gmail.threads.set(id, [...(gmail.threads.get(id) ?? []), sent]);
@@ -284,6 +301,71 @@ describe("sending", () => {
     gmail.refuse = (path) => (path === "/messages/send" ? reply({}, 400) : null);
     expect(await sendDraft(owner.id, id)).toMatchObject({ ok: false, code: "send-failed" });
     expect(await prisma.draft.findUniqueOrThrow({ where: { id } })).toMatchObject({ state: "failed", bodyPlain: "Hi" });
+  });
+});
+
+describe("files, labels and older mail", () => {
+  const draftOf = async (userId = owner.id) => (await saveDraft(userId, { composeKind: "to", to: ["ada@example.com"], subject: "With a file", bodyPlain: "See this" })) as { ok: true; data: { id: string } };
+
+  it("carries an uploaded file to the provider and removes it afterwards", async () => {
+    const store = memoryStorage();
+    const { data: draft } = await draftOf();
+    const permit = await beginDraftFile(owner.id, draft.id, { fileName: "plan.txt", sizeBytes: 5 });
+    if (!permit.ok) throw new Error(permit.message);
+    // Not there yet: doesn't count, isn't shown.
+    expect(await completeDraftFile(owner.id, permit.data.fileId)).toMatchObject({ ok: false });
+    expect((await getDraft(owner.id, draft.id))!.files).toEqual([]);
+    store.put(permit.data.uploadUrl, Buffer.from("bytes"), "text/plain");
+    expect(await completeDraftFile(other.id, permit.data.fileId)).toMatchObject({ ok: false, status: 404 });
+    expect(await completeDraftFile(owner.id, permit.data.fileId)).toMatchObject({ ok: true });
+    expect((await getDraft(owner.id, draft.id))!.files).toMatchObject([{ fileName: "plan.txt", sizeBytes: 5 }]);
+
+    expect((await sendDraft(owner.id, draft.id)).ok).toBe(true);
+    expect(gmail.lastMime).toContain('filename="plan.txt"');
+    expect(gmail.lastMime).toContain(Buffer.from("bytes").toString("base64"));
+    expect(store.files.size).toBe(0);
+    expect(await prisma.draftFile.count({ where: { draftId: draft.id } })).toBe(0);
+  });
+
+  it("keeps the file when sending fails, and lets nobody else near a draft", async () => {
+    const store = memoryStorage();
+    const { data: draft } = await draftOf();
+    expect(await beginDraftFile(other.id, draft.id, { fileName: "x.txt", sizeBytes: 1 })).toMatchObject({ ok: false, status: 404 });
+    expect(await beginDraftFile(owner.id, draft.id, { fileName: "big.zip", sizeBytes: 19 * 1024 * 1024 })).toMatchObject({ ok: false, status: 400 });
+    const permit = await beginDraftFile(owner.id, draft.id, { fileName: "x.txt", sizeBytes: 1 });
+    if (!permit.ok) throw new Error(permit.message);
+    store.put(permit.data.uploadUrl, Buffer.from("x"), "text/plain");
+    await completeDraftFile(owner.id, permit.data.fileId);
+    gmail.refuse = (path) => (path === "/messages/send" ? reply({}, 400) : null);
+    expect((await sendDraft(owner.id, draft.id)).ok).toBe(false);
+    gmail.refuse = null;
+    expect(store.files.size).toBe(1);
+    expect(await removeDraftFile(other.id, permit.data.fileId)).toMatchObject({ ok: false });
+    expect((await deleteDraft(owner.id, draft.id)).ok).toBe(true);
+    expect(store.files.size).toBe(0);
+  });
+
+  it("knows the mailbox's labels and sets them there first", async () => {
+    gmail.threads.set("lab", [{ id: "m-lab", labels: ["INBOX", "Label_1"], messageId: "<lab@x>", subject: "Labelled", from: "Ada <ada@example.com>" }]);
+    gmail.history += 1;
+    gmail.changed = ["lab"];
+    await runSync(account, "incremental");
+    expect(JSON.parse((await load()).labelsJson)).toEqual([{ id: "Label_1", name: "Work" }]);
+    const conversation = await conversationOf("lab");
+    expect(conversation.labels).toEqual(["Label_1"]);
+    expect((await setLabel(other.id, conversation.id, "Label_1", false)).ok).toBe(false);
+    expect((await setLabel(owner.id, conversation.id, "TRASH", true)).ok).toBe(false);
+    expect((await setLabel(owner.id, conversation.id, "Label_1", false)).ok).toBe(true);
+    expect(gmail.threads.get("lab")![0]!.labels).toEqual(["INBOX"]);
+    expect((await conversationOf("lab")).labels).toEqual([]);
+  });
+
+  it("finds mail that was never imported", async () => {
+    gmail.threads.set("old", [{ id: "m-old", labels: [], messageId: "<old@x>", subject: "Ancient contract", from: "Ada <ada@example.com>" }]);
+    expect(await searchMailboxes(other.id, "Ancient")).toEqual({ added: 0, failed: null });
+    expect(await searchMailboxes(owner.id, "Ancient")).toEqual({ added: 1, failed: null });
+    expect((await conversationOf("old")).subject).toBe("Ancient contract");
+    expect(await searchMailboxes(owner.id, "Ancient")).toEqual({ added: 0, failed: null });
   });
 });
 

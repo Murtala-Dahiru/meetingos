@@ -1,5 +1,6 @@
 import { storage } from "@/lib/server/communicate/storage";
 import { prisma } from "@/lib/server/db";
+import { draftFileKeys } from "@/lib/server/inbox/draft-files";
 import { deleteFile } from "@/lib/server/meetings/files";
 
 /**
@@ -20,15 +21,16 @@ const names = (rows: (string | null | undefined)[]) => rows.filter((name): name 
 export async function filesOf({ organizationIds, userId }: { organizationIds: string[]; userId?: string }): Promise<StoredFiles> {
   const within = { organizationId: { in: organizationIds } };
   const meetings = userId ? { OR: [{ userId }, within] } : within;
-  const [photo, logos, chatFiles, recordings, documents] = await Promise.all([
+  const [photo, logos, chatFiles, recordings, documents, mailFiles] = await Promise.all([
     userId ? prisma.personPhoto.findUnique({ where: { userId }, select: { storageKey: true } }) : null,
     prisma.organizationProfile.findMany({ where: { ...within, logoKey: { not: null } }, select: { logoKey: true } }),
     prisma.chatFile.findMany({ where: { conversation: within, removedAt: null }, select: { storageKey: true } }),
     prisma.meetingRecording.findMany({ where: { storagePath: { not: null }, meetingRoom: { meetingRecord: meetings } }, select: { storagePath: true } }),
     prisma.meetingDocument.findMany({ where: { storageKey: { not: null }, meetingRecord: meetings }, select: { storageKey: true } }),
+    userId ? draftFileKeys({ userId }) : [],
   ]);
   return {
-    objects: names([photo?.storageKey, ...logos.map((row) => row.logoKey), ...chatFiles.map((row) => row.storageKey)]),
+    objects: names([photo?.storageKey, ...logos.map((row) => row.logoKey), ...chatFiles.map((row) => row.storageKey), ...mailFiles]),
     recordings: names(recordings.map((row) => row.storagePath)),
     documents: names(documents.map((row) => row.storageKey)),
   };

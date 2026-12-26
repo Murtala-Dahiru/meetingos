@@ -17,6 +17,7 @@ import {
   saveDraft,
   sendDraft,
   setArchived,
+  setLabel,
   setPriorityOverride,
   setReadState,
   setSnoozed,
@@ -24,6 +25,8 @@ import {
   updateFollowUp,
   type OpResult,
 } from "@/lib/server/inbox/operations";
+import { searchMailboxes } from "@/lib/server/inbox/sync";
+import { rateLimit } from "@/lib/server/rate-limit";
 import { getSessionUser } from "@/lib/server/session";
 
 /**
@@ -130,6 +133,21 @@ export async function snoozeAction(conversationId: string, untilIso: string | nu
   return run(z.object({ id, until: iso.nullable() }), { id: conversationId, until: untilIso }, (userId, value) =>
     setSnoozed(userId, value.id, value.until ? new Date(value.until) : null),
   );
+}
+
+export async function labelAction(conversationId: string, labelId: string, on: boolean): Promise<ActionResult> {
+  return run(z.object({ id, label: z.string().min(1).max(300), on: z.boolean() }), { id: conversationId, label: labelId, on }, (userId, value) =>
+    setLabel(userId, value.id, value.label, value.on),
+  );
+}
+
+/** Looks for older mail at the provider, beyond what was imported. */
+export async function searchMailboxAction(q: string, accountId: string | null): Promise<ActionResult<{ added: number }>> {
+  return run(z.object({ q: z.string().min(1).max(400), accountId: id.nullable() }), { q, accountId }, async (userId, value) => {
+    if (!rateLimit(`inbox-search:${userId}`, 10, 60_000).allowed) return { ok: false, code: "error", message: "Too many searches. Wait a minute." };
+    const { added, failed } = await searchMailboxes(userId, value.q, value.accountId);
+    return failed && added === 0 ? { ok: false, code: "error", message: failed } : { ok: true, data: { added } };
+  });
 }
 
 export async function deleteConversationAction(conversationId: string): Promise<ActionResult> {

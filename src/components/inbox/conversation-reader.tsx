@@ -27,6 +27,7 @@ import { Avatar } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
+  DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
@@ -38,13 +39,14 @@ import { Kbd } from "@/components/ui/kbd";
 import { LocalTime } from "@/components/ui/local-time";
 import { Tooltip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { formatBytes, type ComposeKind, type ConversationDetail, type MessageView } from "@/lib/inbox/model";
+import { formatBytes, type ComposeKind, type ConversationDetail, type MailLabel, type MessageView } from "@/lib/inbox/model";
 
 export interface ReaderActions {
   onBack: () => void;
   onStar: () => void;
   onUnread: () => void;
   onArchive: () => void;
+  onLabel: (labelId: string, on: boolean) => void;
   onSnooze: (untilIso: string | null) => void;
   onPriority: (override: "boost" | "mute" | null) => void;
   onDelete: () => void;
@@ -54,11 +56,13 @@ export interface ReaderActions {
 
 export function ConversationReader({
   conversation,
+  labels,
   missing,
   panelOpen,
   actions,
 }: {
   conversation: ConversationDetail | null;
+  labels: MailLabel[];
   /** A conversation was requested but isn't available to this user. */
   missing: boolean;
   panelOpen: boolean;
@@ -90,19 +94,23 @@ export function ConversationReader({
       </div>
     );
   }
-  return <Reader conversation={conversation} panelOpen={panelOpen} actions={actions} />;
+  return <Reader conversation={conversation} labels={labels} panelOpen={panelOpen} actions={actions} />;
 }
 
 function Reader({
   conversation,
+  labels,
   panelOpen,
   actions,
 }: {
   conversation: ConversationDetail;
+  /** The mailbox's own labels. */
+  labels: MailLabel[];
   panelOpen: boolean;
   actions: ReaderActions;
 }) {
   const { messages } = conversation;
+  const own = labels.filter((label) => conversation.labels.includes(label.id));
   const last = messages[messages.length - 1];
   const canReplyAll = last ? last.to.length + last.cc.length > 1 : false;
   const muted = conversation.priorityOverride === "mute";
@@ -135,6 +143,19 @@ function Reader({
               <Forward aria-hidden="true" />
               Forward
             </DropdownMenuItem>
+            {labels.length > 0 ? (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuLabel>{conversation.provider === "outlook" ? "Categories" : "Labels"}</DropdownMenuLabel>
+                <div className="max-h-48 overflow-y-auto">
+                  {labels.map((label) => (
+                    <DropdownMenuCheckboxItem key={label.id} checked={conversation.labels.includes(label.id)} onCheckedChange={(on) => actions.onLabel(label.id, on === true)}>
+                      <span className="truncate">{label.name}</span>
+                    </DropdownMenuCheckboxItem>
+                  ))}
+                </div>
+              </>
+            ) : null}
             <DropdownMenuSeparator />
             <DropdownMenuLabel>Priority</DropdownMenuLabel>
             {pinned ? null : (
@@ -186,6 +207,7 @@ function Reader({
               {conversation.isDevelopment ? <SampleTag /> : null}
               <span className="min-w-0 truncate">{conversation.accountEmailAddress}</span>
               {conversation.isArchived ? <span>Archived</span> : null}
+              {own.map((label) => <span key={label.id} className="max-w-40 truncate rounded-[5px] border border-border px-1.5 text-muted-foreground">{label.name}</span>)}
               {conversation.snoozedUntil ? (
                 <span>
                   Snoozed until{" "}

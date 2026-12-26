@@ -17,9 +17,9 @@ Don't open a public issue. Use GitHub's private report ("Security" → "Report a
 | Requests from other sites | SameSite=Lax cookies, which browsers leave out of writes started by other sites; Next.js also compares the origin on server actions |
 | Scripts put into pages | Mail and rich text are cleaned; a content security policy with a number used once on signed-in and meeting pages |
 | Guest links | Long random secrets, stored as a hash, replaceable, with an expiry |
-| Files | Private buckets, access check, safe content types |
+| Files | Private buckets, access check, safe content types. Files for a message can only be uploaded with a permit for one draft of one's own |
 | Connected accounts | Tokens encrypted at rest |
-| Webhooks and jobs | Signature or secret, compared in constant time |
+| Webhooks and jobs | Signature or secret, compared in constant time. `/api/health/services` needs the same secret and names settings, never values |
 | Logs | No bodies, cookies, query strings or links; addresses and keys are blanked |
 
 ## Tests

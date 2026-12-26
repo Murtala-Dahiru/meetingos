@@ -1,5 +1,25 @@
 # Release notes
 
+## 0.1.3, 26 December 2026: mail and outside services
+
+**Needs a migration first:** `20261226120000_mail_files_labels`.
+
+**New**
+- Files can be added to a message: button, drag and drop, up to 18 MB together.
+- Gmail's labels and Outlook's categories: seen, filtered by, set and removed.
+- A search can look for older mail at the provider.
+- With several mailboxes, each row names the one it belongs to, and a new message starts from the mailbox you are looking at.
+- `/api/health/services` and `scripts/check-services.mjs` ask each provider whether it accepts the settings.
+- [Setup of every outside service](docs/PRODUCTION-SERVICE-SETUP.md).
+
+**Repaired**
+- Outlook refused files over 3 MB, and Gmail got large files in a form it may refuse.
+- Mail to oneself only appeared under Sent.
+- Large attachments could exceed Vercel's limit when opened.
+- A refusal by the video server is now logged as an error.
+
+**Still off on the hosted site:** video, Gmail, Outlook, background jobs, AI, outgoing mail. Each waits for an account only the owner can create.
+
 ## 0.1.2, 25 December 2026: checks on the hosted app
 
 **Repaired**

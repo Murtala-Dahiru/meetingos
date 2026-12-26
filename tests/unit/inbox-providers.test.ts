@@ -6,11 +6,11 @@ import { hasCriteria, matchExcerpt, parseDay, parseSearch, splitMatches } from "
 import { splitQuoted } from "@/components/inbox/message-body";
 import { buildDigest, neutralize, parseItems } from "@/lib/server/inbox/ai/service";
 import { ProviderError } from "@/lib/server/inbox/providers/errors";
-import { gmailAdapter, parseGmailThread } from "@/lib/server/inbox/providers/gmail";
+import { gmailAdapter, gmailQuery, parseGmailThread } from "@/lib/server/inbox/providers/gmail";
 import { providerFetch, timing } from "@/lib/server/inbox/providers/http";
 import { buildMimeMessage, parseAddressList } from "@/lib/server/inbox/providers/mime";
 import { missingScopes } from "@/lib/server/inbox/providers/oauth";
-import { outlookAdapter } from "@/lib/server/inbox/providers/outlook";
+import { graphQuery, outlookAdapter } from "@/lib/server/inbox/providers/outlook";
 import { resetGoogleKeyCache, verifyGooglePush } from "@/lib/server/inbox/providers/watch";
 
 /**
@@ -228,7 +228,68 @@ function graphServer(messages: object[], delta: (url: URL) => object) {
   });
 }
 
+describe("Gmail: files, labels, whole mailbox", () => {
+  it("sends files to the upload address, in the thread, byte for byte", async () => {
+    serve(() => json({ id: "s1", threadId: "t1" }));
+    const content = Buffer.alloc(4 * 1024 * 1024, 7);
+    await gmailAdapter.send(account, { ...message, threadExternalId: "t1", attachments: [{ filename: "plan.pdf", mimeType: "application/pdf", content }] });
+    const { url, init } = calls[0]!;
+    expect(url.href).toBe("https://gmail.googleapis.com/upload/gmail/v1/users/me/messages/send?uploadType=multipart");
+    const boundary = /boundary="(.+)"/.exec(new Headers(init.headers).get("content-type")!)![1]!;
+    const [, meta, mail] = Buffer.from(init.body as Uint8Array).toString("latin1").split(`--${boundary}`);
+    expect(JSON.parse(meta!.split("\r\n\r\n")[1]!)).toEqual({ threadId: "t1" });
+    expect(mail).toContain("Content-Type: message/rfc822");
+    const file = mail!.split('filename="plan.pdf"')[1]!.split("\r\n\r\n")[1]!.split("\r\n--")[0]!;
+    expect(Buffer.from(file, "base64").equals(content)).toBe(true);
+  });
+
+  it("keeps mail to oneself in the inbox and reads the owner's labels only", () => {
+    const thread = parseGmailThread({ id: "t", historyId: "1", messages: [{ id: "m", threadId: "t", labelIds: ["SENT", "INBOX", "Label_7", "CATEGORY_PERSONAL"], payload: { headers: [{ name: "From", value: "owner@example.com" }] } }] })!;
+    expect(thread).toMatchObject({ folder: "inbox", labels: ["Label_7"], state: { isArchived: false } });
+  });
+
+  it("lists and sets labels", async () => {
+    serve((url) => json(url.pathname.endsWith("/labels") ? { labels: [{ id: "INBOX", name: "INBOX", type: "system" }, { id: "Label_7", name: "Work", type: "user" }] } : {}));
+    expect(await gmailAdapter.listLabels!(account)).toEqual([{ id: "Label_7", name: "Work" }]);
+    await gmailAdapter.modifyThread!(account, "t", { addLabel: "Label_7" });
+    expect(JSON.parse(String(calls[1]!.init.body))).toEqual({ addLabelIds: ["Label_7"], removeLabelIds: [] });
+  });
+
+  it("asks in the provider's words, and a value can't add an operator", () => {
+    expect(gmailQuery(parseSearch('plan from:ada before:2026-12-31'))).toBe('"plan" from:"ada" before:2027/1/1 -in:chats');
+    expect(gmailQuery({ ...parseSearch("x"), terms: ['a" in:trash "b'] })).toBe('"a  in:trash  b" -in:chats');
+    expect(graphQuery(parseSearch("plan from:ada has:attachment after:2026-01-05"))).toBe("plan AND from:ada AND hasattachments:true AND received>=2026-01-05");
+  });
+});
+
 describe("Outlook adapter", () => {
+  it("uploads a large file in pieces, without our token", async () => {
+    serve((url, init) => {
+      if (url.hostname === "outlook.office.com") return json({}, 201);
+      return json(url.pathname.endsWith("/createUploadSession") ? { uploadUrl: "https://outlook.office.com/up?permit=1" } : { id: "draft1", conversationId: "c1" }, init.method === "PATCH" ? 200 : 201);
+    });
+    const size = 8 * 1024 * 1024;
+    await outlookAdapter.send(account, { ...message, attachments: [{ filename: "a.zip", mimeType: "application/zip", content: Buffer.alloc(size, 1) }, { filename: "b.txt", mimeType: "text/plain", content: Buffer.from("b") }] });
+    const pieces = calls.filter((call) => call.url.hostname === "outlook.office.com");
+    expect(pieces.map((call) => new Headers(call.init.headers).get("content-range"))).toEqual([`bytes 0-3932159/${size}`, `bytes 3932160-7864319/${size}`, `bytes 7864320-8388607/${size}`]);
+    expect(pieces.every((call) => !new Headers(call.init.headers).has("authorization"))).toBe(true);
+    expect(calls.filter((call) => call.url.pathname.endsWith("/attachments"))).toHaveLength(1);
+    expect(calls.at(-1)!.url.pathname).toMatch(/\/send$/);
+  });
+
+  it("does not send when a file didn't get there", async () => {
+    serve((url) => (url.hostname === "outlook.office.com" ? json({}, 500) : json(url.pathname.endsWith("/createUploadSession") ? { uploadUrl: "https://outlook.office.com/up" } : { id: "draft1" })));
+    await expect(outlookAdapter.send(account, { ...message, attachments: [{ filename: "a.zip", mimeType: "application/zip", content: Buffer.alloc(4 * 1024 * 1024) }] })).rejects.toMatchObject({ ambiguous: false });
+    expect(calls.some((call) => call.url.pathname.endsWith("/send"))).toBe(false);
+  });
+
+  it("keeps mail to oneself in the inbox, with its categories", async () => {
+    graphServer([graphMessage("m1", "id-inbox", { from: { emailAddress: { address: "owner@example.com" } }, categories: ["Work"] })], () => ({ value: [] }));
+    expect(await outlookAdapter.getThread(account, "c1")).toMatchObject({ folder: "inbox", labels: ["Work"], state: { isArchived: false } });
+    await outlookAdapter.modifyThread!(account, "c1", { addLabel: "Later" });
+    expect(JSON.parse(String(calls.at(-1)!.init.body))).toEqual({ categories: ["Work", "Later"] });
+  });
+
   it("walks inbox, sent and archive, then stores one position per folder", async () => {
     graphServer([graphMessage("m1", "id-inbox")], (url) => ({
       value: url.pathname.includes("/inbox/") ? [{ id: "m1", conversationId: "c1" }, { id: "old", "@removed": {} }] : [],

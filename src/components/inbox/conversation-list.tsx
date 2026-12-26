@@ -16,7 +16,7 @@ import {
   Sparkles,
   Star,
 } from "lucide-react";
-import { Highlight, PROVIDER_NAMES, RelativeTime } from "@/components/inbox/shared";
+import { Highlight, RelativeTime } from "@/components/inbox/shared";
 import { Button } from "@/components/ui/button";
 import { EmptyState } from "@/components/ui/empty-state";
 import { cn } from "@/lib/utils";
@@ -43,13 +43,14 @@ export function ConversationList({
   view,
   searchTerms,
   filtered,
-  showAccount,
+  accountName,
   hrefFor,
   total,
   hasMore,
   loadingMore,
   onLoadMore,
   onClearFilters,
+  onSearchMailbox,
   onFocusRow,
   actions,
 }: {
@@ -61,16 +62,20 @@ export function ConversationList({
   searchTerms: string[];
   /** A search or filter narrows the list. */
   filtered: boolean;
-  showAccount: boolean;
+  /** Which mailbox a row belongs to; null when there is only one to see. */
+  accountName: ((accountId: string) => string) | null;
   hrefFor: (id: string) => string;
   total: number;
   hasMore: boolean;
   loadingMore: boolean;
   onLoadMore: () => void;
   onClearFilters: () => void;
+  /** Looks for older mail at the provider. Null when nothing is searched for. */
+  onSearchMailbox: (() => Promise<void>) | null;
   onFocusRow: (id: string) => void;
   actions: RowActions;
 }) {
+  const [searching, setSearching] = React.useState(false);
   return (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
       {filtered ? (
@@ -97,7 +102,7 @@ export function ConversationList({
               isSelected={selectedIds.has(item.id)}
               selecting={selecting}
               searchTerms={searchTerms}
-              showAccount={showAccount}
+              account={accountName?.(item.accountId) ?? null}
               href={hrefFor(item.id)}
               onFocusRow={onFocusRow}
               actions={actions}
@@ -116,6 +121,23 @@ export function ConversationList({
           </p>
         </div>
       ) : null}
+
+      {onSearchMailbox && !hasMore ? (
+        <div className="p-3 text-center">
+          <Button
+            variant="outline"
+            size="sm"
+            loading={searching}
+            onClick={() => {
+              setSearching(true);
+              void onSearchMailbox().finally(() => setSearching(false));
+            }}
+          >
+            Look for older mail
+          </Button>
+          <p className="mt-1.5 text-caption text-subtle-foreground">Searches your whole mailbox at the provider.</p>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -126,7 +148,7 @@ function Row({
   isSelected,
   selecting,
   searchTerms,
-  showAccount,
+  account,
   href,
   onFocusRow,
   actions,
@@ -136,7 +158,7 @@ function Row({
   isSelected: boolean;
   selecting: boolean;
   searchTerms: string[];
-  showAccount: boolean;
+  account: string | null;
   href: string;
   onFocusRow: (id: string) => void;
   actions: RowActions;
@@ -223,7 +245,7 @@ function Row({
           <p className={cn("min-w-0 flex-1 truncate text-[13px] leading-5", unread ? "font-medium text-foreground" : "text-foreground/85")}>
             <Highlight text={item.subject || "(no subject)"} terms={searchTerms} />
           </p>
-          {showAccount ? <span className="shrink-0 text-caption text-subtle-foreground">{PROVIDER_NAMES[item.provider]}</span> : null}
+          {account ? <span className="max-w-32 shrink-0 truncate text-caption text-subtle-foreground" title={account}>{account}</span> : null}
         </div>
 
         <div className="flex items-center gap-2">

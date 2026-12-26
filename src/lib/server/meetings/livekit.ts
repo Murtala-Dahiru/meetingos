@@ -20,9 +20,10 @@ import { prisma } from "@/lib/server/db";
  * server. A client therefore cannot impersonate anyone inside a room.
  */
 
-const URL = process.env.LIVEKIT_URL ?? "";
-const API_KEY = process.env.LIVEKIT_API_KEY ?? "";
-const API_SECRET = process.env.LIVEKIT_API_SECRET ?? "";
+// Pasted values often bring a space or line break along, which breaks every signature.
+const URL = (process.env.LIVEKIT_URL ?? "").trim().replace(/\/+$/, "");
+const API_KEY = (process.env.LIVEKIT_API_KEY ?? "").trim();
+const API_SECRET = (process.env.LIVEKIT_API_SECRET ?? "").trim();
 
 /** Only used to connect; the media server renews it while connected. */
 const TOKEN_TTL_SECONDS = 10 * 60;

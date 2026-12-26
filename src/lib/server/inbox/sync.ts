@@ -2,11 +2,13 @@ import { notifyPeople } from "@/lib/server/settings/notices";
 import { randomUUID } from "node:crypto";
 import type { AdapterAccountContext, EmailProviderAdapter } from "@/lib/inbox/providers/types";
 import { PRIORITY_THRESHOLD } from "@/lib/inbox/model";
+import { hasCriteria, parseSearch } from "@/lib/inbox/search";
 import { writeAudit } from "@/lib/server/audit";
 import { prisma } from "@/lib/server/db";
 import { upsertContactsFromSightings } from "@/lib/server/inbox/contacts";
 import { syncFollowUpSuggestions } from "@/lib/server/inbox/followups";
 import { ingestThreads } from "@/lib/server/inbox/ingest";
+import { parseLabels } from "@/lib/server/inbox/queries";
 import { recomputePriority } from "@/lib/server/inbox/priority";
 import { getAdapter } from "@/lib/server/inbox/providers";
 import { describeProviderError, ProviderError } from "@/lib/server/inbox/providers/errors";
@@ -179,6 +181,25 @@ async function refreshDerivedSafely(...args: Parameters<typeof refreshDerived>):
   }
 }
 
+/**
+ * Names of the owner's labels. Gmail is asked for its list after a full pass,
+ * and when a label turns up that isn't known. Outlook's categories are their
+ * own names, so those in use are the list.
+ */
+async function refreshLabels(account: SyncAccount, adapter: EmailProviderAdapter, context: AdapterAccountContext, full: boolean): Promise<void> {
+  const [row, used] = await Promise.all([
+    prisma.connectedAccount.findUnique({ where: { id: account.id }, select: { labelsJson: true } }),
+    prisma.$queryRaw<{ label: string }[]>`SELECT DISTINCT unnest("labels") AS "label" FROM "Conversation" WHERE "connectedAccountId" = ${account.id}`,
+  ]);
+  if (!row) return;
+  const known = parseLabels(row.labelsJson);
+  let labels = known;
+  if (!adapter.listLabels) labels = used.map(({ label }) => ({ id: label, name: label }));
+  else if (full || used.some(({ label }) => !known.some((item) => item.id === label))) labels = await adapter.listLabels(context);
+  const next = JSON.stringify([...labels].sort((a, b) => a.name.localeCompare(b.name)).slice(0, 500));
+  if (next !== row.labelsJson) await prisma.connectedAccount.updateMany({ where: { id: account.id }, data: { labelsJson: next } });
+}
+
 /* ─── Runs ────────────────────────────────────────────────────────────────── */
 
 async function removeThreads(account: SyncAccount, externalIds: string[]): Promise<number> {
@@ -308,6 +329,7 @@ export async function runSync(account: SyncAccount, kind: SyncKind): Promise<Syn
 
     outcome.upserted = changed.size;
     await refreshDerivedSafely(account, [...changed], [...received], !full);
+    if (full || changed.size > 0) await refreshLabels(account, adapter, context, full).catch(() => undefined); // names only; the next run asks again
     await prisma.$transaction([
       prisma.connectedAccount.updateMany({
         where: { id: account.id, syncLeaseToken: lease },
@@ -412,6 +434,34 @@ export async function refreshThread(account: SyncAccount, threadExternalId: stri
     select: { id: true },
   });
   return conversation?.id ?? null;
+}
+
+/**
+ * Looks in the mailboxes themselves, for mail older than what was imported.
+ * What is found is stored like any other mail, so it can be opened and
+ * answered, and our own search finds it from then on.
+ */
+export async function searchMailboxes(userId: string, text: string, accountId?: string | null): Promise<{ added: number; failed: string | null }> {
+  const query = parseSearch(text);
+  if (!hasCriteria(query)) return { added: 0, failed: null };
+  const accounts = await prisma.connectedAccount.findMany({
+    where: { userId, ...(accountId ? { id: accountId } : {}), status: { notIn: ["disconnected", "needs-reconnect"] } },
+  });
+  let failed: string | null = null;
+  const added = await mapLimited(accounts, 2, async (account) => {
+    const adapter = getAdapter(account.provider);
+    if (!adapter.searchThreads) return 0;
+    try {
+      const threads = await adapter.searchThreads(accountContext(account), query);
+      const { changedIds } = await ingestThreads(account, threads);
+      await refreshDerivedSafely(account, changedIds, [], false);
+      return changedIds.length;
+    } catch (error) {
+      failed = `${account.emailAddress}: ${describeProviderError(error)}`;
+      return 0;
+    }
+  });
+  return { added: added.reduce((sum, count) => sum + count, 0), failed };
 }
 
 /* ─── Scheduling ──────────────────────────────────────────────────────────── */

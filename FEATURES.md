@@ -1,6 +1,6 @@
 # Features
 
-State on 24 December 2026. **Verified** means a real request, a browser run or a test on a real Postgres proved it. **Not proven** means the code and its tests exist, but the real outside service never answered.
+State on 26 December 2026. **Verified** means a real request, a browser run or a test on a real Postgres proved it. **Not proven** means the code and its tests exist, but the real outside service never answered.
 
 | Module | Verified | Not proven, partial or missing |
 |---|---|---|
@@ -8,7 +8,7 @@ State on 24 December 2026. **Verified** means a real request, a browser run or a
 | Accounts | Sign-up, sign-in, reset, two-step sign-in, ending other sessions, deleting an account | Delivery of the emails (links were made with the admin key). No sign-in with Google or Microsoft, no single sign-on |
 | Setup | Three steps, resumable, phone and desktop | |
 | Home | What needs you, next meeting, today, layout choices | Dismissed suggestions are remembered per device |
-| Inbox | Reading, sorting, search, drafts, snoozing, follow-ups, scheduled sending with the sample mailbox | Gmail and Outlook |
+| Inbox | Reading, sorting, search, drafts, snoozing, follow-ups, scheduled sending, files and labels with the sample mailbox | Gmail and Outlook. Drafts aren't shared with the provider |
 | Communicate | Direct messages, channels, threads, files, presence, search, calls between browsers | Push while closed; phones and Safari |
 | Calendar | Events, repeats, time zones, reminders, conflicts, free/busy for colleagues | Google and Outlook sync |
 | Booking | Public pages, holds, changes and cancellation by the guest, organization pages | Emails to guests; Zoom |

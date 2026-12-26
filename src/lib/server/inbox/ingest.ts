@@ -135,6 +135,7 @@ async function writeBatch(account: IngestAccount, threads: AdapterThread[]): Pro
       firstMessageAt: new Date(Math.min(...times)),
       folder: thread.folder,
       sourceVersion: thread.version,
+      labels: thread.labels ?? [],
     };
     const received = fresh.some((message) => !isFromOwner(account, message));
     result.changedIds.push(conversationId);

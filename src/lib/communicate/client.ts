@@ -76,7 +76,7 @@ export async function uploadFile(conversationId: string, file: Blob, name: strin
 }
 
 /** XMLHttpRequest, because fetch can't report how far an upload is. */
-function put(url: string, file: Blob, contentType: string, { onProgress, signal }: UploadOptions): Promise<"ok" | "failed" | "aborted"> {
+export function put(url: string, file: Blob, contentType: string, { onProgress, signal }: UploadOptions): Promise<"ok" | "failed" | "aborted"> {
   return new Promise((resolve) => {
     if (signal?.aborted) return resolve("aborted");
     const request = new XMLHttpRequest();

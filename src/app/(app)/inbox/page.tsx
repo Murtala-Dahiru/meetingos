@@ -21,7 +21,7 @@ type SearchParams = Partial<
   Record<
     // "conversation", "draft" and "followUp" are deep links from other modules.
     | "view" | "c" | "conversation" | "draft" | "followUp" | "q" | "account"
-    | "att" | "unread" | "starred" | "from" | "to" | "person" | "page" | "compose",
+    | "att" | "unread" | "starred" | "from" | "to" | "person" | "page" | "compose" | "label",
     string | string[]
   >
 >;
@@ -55,6 +55,7 @@ export default async function InboxPage({ searchParams }: { searchParams: Promis
     from: get("from"),
     to: composing ? null : get("to"),
     person: get("person"),
+    label: get("label"),
   };
 
   const [data, selected, openDraft, aiEnabled] = user

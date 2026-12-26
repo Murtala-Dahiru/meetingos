@@ -31,7 +31,7 @@ On Vercel, or as a long-running Node process (`npm run build`, `npm start`) behi
 
 ## Settings
 
-`.env.example` lists all. On a public server the app writes a line to its log for each of these that is missing or dangerous:
+Step by step for each outside service: [docs/PRODUCTION-SERVICE-SETUP.md](docs/PRODUCTION-SERVICE-SETUP.md). `.env.example` lists all. On a public server the app writes a line to its log for each of these that is missing or dangerous:
 
 | Setting | |
 |---|---|

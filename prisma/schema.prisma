@@ -362,6 +362,8 @@ model ConnectedAccount {
   // Backoff after failed runs; background sync skips the account until then.
   syncFailures      Int       @default(0)
   nextSyncAt        DateTime?
+  // [{ id, name }] of the labels the owner made at the provider.
+  labelsJson        String    @default("[]")
 
   user          User                @relation(fields: [userId], references: [id], onDelete: Cascade)
   connection    ProviderConnection?
@@ -489,6 +491,8 @@ model Conversation {
   // Sum of PrioritySignal weights, kept in step by the priority engine so the
   // Priority view can be filtered and paged in the database.
   priorityScore      Int      @default(0)
+  // Ids of the owner's labels (Gmail) or categories (Outlook).
+  labels             String[] @default([])
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
 
@@ -630,10 +634,29 @@ model Draft {
   user             User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   connectedAccount ConnectedAccount @relation(fields: [connectedAccountId], references: [id], onDelete: Cascade)
   conversation     Conversation?    @relation(fields: [conversationId], references: [id], onDelete: SetNull, onUpdate: SetNull)
+  files            DraftFile[]
 
   @@index([userId, state, updatedAt])
   @@index([connectedAccountId])
   @@index([conversationId])
+}
+
+/// A file somebody added to a message they are writing. It lies in private
+/// storage until the message is sent or thrown away.
+model DraftFile {
+  id         String   @id @default(cuid())
+  draftId    String
+  fileName   String
+  mimeType   String
+  sizeBytes  Int
+  storageKey String   @unique
+  // False until the server has seen what arrived.
+  ready      Boolean  @default(false)
+  createdAt  DateTime @default(now())
+
+  draft Draft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+
+  @@index([draftId])
 }
 
 /**

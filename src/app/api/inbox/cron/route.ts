@@ -1,5 +1,6 @@
 import { cronRoute } from "@/lib/server/cron";
 import { prisma } from "@/lib/server/db";
+import { tidyDraftFiles } from "@/lib/server/inbox/draft-files";
 import { dispatchDueScheduledDrafts } from "@/lib/server/inbox/operations";
 import { renewDueWatches } from "@/lib/server/inbox/providers/watch";
 import { syncDueAccounts } from "@/lib/server/inbox/sync";
@@ -25,4 +26,5 @@ export const GET = cronRoute("inbox", {
   sync: () => syncDueAccounts({ limit: 25, budgetMs: 35_000 }),
   watches: () => renewDueWatches(),
   tidied: () => tidy(),
+  files: () => tidyDraftFiles(),
 });

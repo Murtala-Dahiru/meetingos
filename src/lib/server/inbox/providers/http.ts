@@ -9,6 +9,8 @@ import { ProviderError } from "@/lib/server/inbox/providers/errors";
  */
 
 const TIMEOUT_MS = 20_000;
+/** Files of up to 25 MB take longer than questions. */
+const UPLOAD_TIMEOUT_MS = 45_000;
 const MAX_ATTEMPTS = 4;
 const MAX_WAIT_MS = 15_000;
 
@@ -16,6 +18,8 @@ export interface ProviderRequest {
   method?: "GET" | "POST" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   json?: unknown;
+  /** Sent as it is, for uploads. */
+  body?: { content: Uint8Array; type: string };
   /** Writes that must not be repeated blindly (sending) set this to false. */
   retry?: boolean;
 }
@@ -72,11 +76,11 @@ export async function providerFetch(
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
-          ...(request.json !== undefined ? { "Content-Type": "application/json" } : {}),
+          ...(request.body ? { "Content-Type": request.body.type } : request.json !== undefined ? { "Content-Type": "application/json" } : {}),
           ...request.headers,
         },
-        body: request.json !== undefined ? JSON.stringify(request.json) : undefined,
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        body: request.body ? new Uint8Array(request.body.content) : request.json !== undefined ? JSON.stringify(request.json) : undefined,
+        signal: AbortSignal.timeout(request.body ? UPLOAD_TIMEOUT_MS : TIMEOUT_MS),
         redirect: "error",
       });
     } catch (cause) {

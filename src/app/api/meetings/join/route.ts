@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/server/db";
 import { meetingAuthority } from "@/lib/server/tenant";
+import { reportError } from "@/lib/server/report-error";
 import { clientIp, rateLimit } from "@/lib/server/rate-limit";
 import { sharedRateLimit } from "@/lib/server/shared-rate-limit";
 import { entryOf, findLink, giveGrant, linkExpired } from "@/lib/server/meetings/guest-access";
@@ -119,6 +120,8 @@ export async function POST(request: Request) {
     [{ startedAtMs }, seat] = await Promise.all([ensureProviderRoom(ctx.id), findSeat(ctx.room!.id, requester)]);
   } catch (error) {
     const detail = error instanceof Error ? error.message : "unknown";
+    // Wrong keys or a server that is down stop every meeting, so somebody has to hear of it.
+    reportError(error, { kind: "request", where: "/api/meetings/join (video server)", method: "POST" });
     await meetingAudit(ctx.room?.id ?? null, requester.userId, "join.failure", "failure", { step: "ensure-room", error: detail }, ip);
     return refuse("media-error", 502, "The video room couldn't be reached. Try again in a moment.");
   }

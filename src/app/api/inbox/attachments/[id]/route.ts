@@ -59,7 +59,14 @@ export async function GET(
     metadata: { inline: wantsInline },
   });
 
-  return new NextResponse(new Uint8Array(content), {
+  // In pieces: Vercel refuses an answer of more than 4.5 MB in one.
+  const pieces = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let at = 0; at < content.byteLength; at += 256 * 1024) controller.enqueue(new Uint8Array(content.subarray(at, at + 256 * 1024)));
+      controller.close();
+    },
+  });
+  return new NextResponse(pieces, {
     headers: {
       "Content-Type": wantsInline ? attachment.mimeType : "application/octet-stream",
       "Content-Disposition": `${wantsInline ? "inline" : "attachment"}; filename="${fallbackName}"; filename*=UTF-8''${encodeURIComponent(attachment.filename).replace(/['()*]/g, "_")}`,

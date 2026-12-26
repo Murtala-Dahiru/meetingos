@@ -11,6 +11,7 @@ import {
   type DraftView,
   type FollowUpView,
   type InboxViewId,
+  type MailLabel,
   type MessageView,
   type PriorityReasonView,
   type ProviderId,
@@ -25,6 +26,8 @@ import {
 export interface InboxListParams {
   view: InboxViewId;
   accountId?: string | null;
+  /** One of the mailbox's own labels; shows all mail that has it. */
+  label?: string | null;
   q?: string | null;
   hasAttachment?: boolean;
   unreadOnly?: boolean;
@@ -62,7 +65,18 @@ type AccountRow = {
   isDevelopment: boolean;
   lastSyncAt: Date | null;
   lastSyncError: string | null;
+  labelsJson: string;
 };
+
+/** Labels as stored on a mailbox. */
+export function parseLabels(json: string): MailLabel[] {
+  try {
+    const list = JSON.parse(json) as unknown;
+    return Array.isArray(list) ? list.filter((item): item is MailLabel => typeof item?.id === "string" && typeof item?.name === "string") : [];
+  } catch {
+    return [];
+  }
+}
 
 function mapAccount(account: AccountRow, counts: { unread: number; total: number }): AccountView {
   return {
@@ -77,6 +91,7 @@ function mapAccount(account: AccountRow, counts: { unread: number; total: number
     isImporting: account.lastSyncAt === null && account.status !== "needs-reconnect" && account.status !== "error",
     unreadCount: counts.unread,
     conversationCount: counts.total,
+    labels: parseLabels(account.labelsJson),
   };
 }
 
@@ -332,7 +347,7 @@ export async function getInboxData(userId: string, params: InboxListParams): Pro
     userId,
     AND: [
       // Searching from the inbox covers all mail, archived and snoozed included.
-      ...(searching && params.view === "all" ? [] : [viewWhere(userId, params.view, now)]),
+      ...((searching || params.label) && params.view === "all" ? [] : [viewWhere(userId, params.view, now)]),
       ...searchWhere(userId, {
         ...query,
         hasAttachment: query.hasAttachment || Boolean(params.hasAttachment),
@@ -342,6 +357,7 @@ export async function getInboxData(userId: string, params: InboxListParams): Pro
         before: params.to ?? query.before,
       }),
       ...(params.accountId ? [{ connectedAccountId: params.accountId }] : []),
+      ...(params.label ? [{ labels: { has: params.label } }] : []),
       ...(params.contactEmail
         ? [{ messages: { some: { participants: { some: { emailAddress: params.contactEmail.toLowerCase() } } } } }]
         : []),
@@ -368,6 +384,7 @@ export async function getInboxData(userId: string, params: InboxListParams): Pro
       where: { userId, state: { in: [...DRAFT_STATES.drafts, ...DRAFT_STATES.scheduled] } },
       orderBy: { updatedAt: "desc" },
       take: 200,
+      include: draftFiles,
     }),
     prisma.followUp.findMany({
       where: {
@@ -427,9 +444,11 @@ export async function getInboxData(userId: string, params: InboxListParams): Pro
   };
 }
 
+const draftFiles = { files: { where: { ready: true }, orderBy: { createdAt: "asc" }, select: { id: true, fileName: true, sizeBytes: true } } } satisfies Prisma.DraftInclude;
+
 /** One draft for a deep link (`/inbox?draft=…`). */
 export async function getDraft(userId: string, draftId: string): Promise<DraftView | null> {
-  const draft = await prisma.draft.findFirst({ where: { id: draftId, userId, state: { not: "sent" } } });
+  const draft = await prisma.draft.findFirst({ where: { id: draftId, userId, state: { not: "sent" } }, include: draftFiles });
   return draft ? draftToView(draft) : null;
 }
 
@@ -448,6 +467,7 @@ export function draftToView(draft: {
   errorMessage: string | null;
   updatedAt: Date;
   scheduledAt: Date | null;
+  files?: { id: string; fileName: string; sizeBytes: number }[];
 }): DraftView {
   return {
     id: draft.id,
@@ -464,6 +484,7 @@ export function draftToView(draft: {
     errorMessage: draft.errorMessage,
     updatedAt: draft.updatedAt.toISOString(),
     scheduledAt: draft.scheduledAt?.toISOString() ?? null,
+    files: draft.files ?? [],
   };
 }
 
@@ -627,6 +648,7 @@ export async function getConversationDetail(
     readySummaries: conversation.aiSummaries
       .filter((summary) => summary.sourceVersion === conversation.sourceVersion)
       .map((summary) => summary.kind as ConversationDetail["readySummaries"][number]),
+    labels: conversation.labels,
     accountStatus: conversation.account.status as AccountView["status"],
     sourceVersion: conversation.sourceVersion,
     lastSyncAt: conversation.account.lastSyncAt?.toISOString() ?? null,
