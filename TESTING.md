@@ -20,7 +20,7 @@ Never against real data. `node scripts/dev-isolated.mjs preview_<name> --push` m
 | `tenancy.mjs … --schema preview_<name>` | Two organizations trying to reach each other. Run it alone: others use up the sign-in limit |
 | `auth-isolation.mjs`, `infrastructure.mjs`, `direct-access.mjs` | Sessions, visitors at every private route, Supabase directly |
 | `people-unified.mjs`, `settings.mjs`, `settings-review.mjs`, `setup-screens.mjs` | People, settings, setup |
-| `guest-meetings.mjs` | Real calls between browsers, with a local LiveKit |
+| `guest-meetings.mjs` | Real calls between browsers, with a local LiveKit or on the deployed site |
 | `review.mjs` | Every page: WCAG 2.2 AA rules, sideways scrolling, broken pictures, page errors, screenshots |
 | `hosted.mjs https://<site>` | The deployed site, after every deployment. It makes throwaway accounts and deletes them |
 | `hosted-booking.mjs https://<site>` | Public booking on the deployed site: link, booking, double booking, moving, cancelling. One minute |

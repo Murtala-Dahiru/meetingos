@@ -5,6 +5,7 @@
  *
  * Parts: meeting (everything in the room), ending (removing somebody, ending for everybody), door (who gets in and who doesn't), screens (sizes and devices),
  * outage (the media server goes away: OUTAGE_FILE names a file whose number of seconds whoever runs that server obeys).
+ * On the deployed site it proves the real video service; outage works only with a server of your own.
  * The two accounts come from make-test-user.mjs and must not share an organization.
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +14,7 @@ import path from "node:path";
 import { openBrowser, wait } from "./browser.mjs";
 
 const [which, origin, part, hostFile, otherFile, folder] = process.argv.slice(2);
-if (!/^http:\/\/localhost:\d+$/.test(origin ?? "") || origin.endsWith(":3000")) throw new Error("Name a preview server on this computer, not port 3000.");
+if (!/^http:\/\/localhost:\d+$|^https:\/\/[a-z0-9.-]+$/.test(origin ?? "") || origin.endsWith(":3000")) throw new Error("Name a preview server on this computer (not port 3000) or the https address of the deployed site, without a path.");
 const exe = { chrome: "C:/Program Files/Google/Chrome/Application/chrome.exe", edge: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe" }[which];
 const profile = mkdtempSync(path.join(tmpdir(), "guest-e2e-"));
 const browser = await openBrowser({ exe, profile, port: which === "chrome" ? 9341 : 9342, args: ["--auto-select-tab-capture-source-by-title=Shared page"] });
